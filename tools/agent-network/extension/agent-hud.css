@@ -195,3 +195,14 @@ button:focus-visible { outline: 2px solid #58e1cf; outline-offset: 2px; }
   .hud-chat-header{padding:12px}
   .hud-chat-bubbles{padding:12px}
 }
+
+/* Active jobs occupy their own full-width section. */
+.jobs-section{border-top:1px solid #25394d;padding-top:9px;margin-top:9px}
+#jobs{max-height:220px;overflow:auto}
+.job-list{display:grid;gap:8px;min-width:0;color:#a3b8cb;font-size:11px;overflow:auto;align-content:start}
+.job-card{min-width:0;background:#0e1b2b;border:1px solid #31475d;border-left:3px solid #53dccc;border-radius:8px;padding:9px 10px}
+.job-name{font-size:12px;line-height:1.45;font-weight:650;color:#e8f1ff;overflow-wrap:anywhere}
+.job-running{font-size:10px;color:#6be8d8;margin-top:4px}
+.job-details{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 9px;border-top:1px solid #293c53;padding-top:7px;margin-top:7px;line-height:1.4}
+.job-label{color:#8fa6bc;font-size:10px}
+.job-value{color:#d9e7f6;text-align:right;font-size:11px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}

@@ -144,6 +144,20 @@
       </article>
     </section>
 
+    <section class="panel jobs-panel" aria-label="Локальные команды агентов">
+      <div class="panel-heading">
+        <div><div class="section-overline">LOCAL COMMAND JOBS</div><h3>Jobs агентов</h3></div>
+        <span id="jobs-count" class="counter">0</span>
+      </div>
+      <p class="audit-note">Запущенные и завершённые команды всех агентов · сначала активные, затем последние завершённые.</p>
+      <div class="table-scroll jobs-scroll">
+        <table>
+          <thead><tr><th>КОМАНДА</th><th>АГЕНТ</th><th>СТАТУС</th><th>EXIT CODE</th><th>ЗАПУСК</th><th>ДЛИТЕЛЬНОСТЬ</th><th>ТАЙМАУТ</th><th>ДЕДЛАЙН</th><th>ЛОГ</th></tr></thead>
+          <tbody id="jobs-body"><tr><td colspan="9" class="table-empty">Команд пока нет.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="panel notes-panel" aria-label="Временные записки агентов">
       <div class="panel-heading">
         <div><div class="section-overline">TEMPORARY NOTES · 48 HOURS</div><h3>Заметки агентов</h3></div>
@@ -433,6 +447,7 @@
   </div>
 
   <script src="/dashboard-assets/graph-utils.js" defer></script>
+  <script src="/dashboard-assets/dashboard-jobs.js" defer></script>
   <script src="/dashboard-assets/dashboard.js" defer></script>
   <script src="/dashboard-assets/dashboard-registry.js" defer></script>
   <script src="/dashboard-assets/dashboard-interactions.js" defer></script>

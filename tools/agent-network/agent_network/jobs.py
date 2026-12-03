@@ -1,0 +1,114 @@
+"""Local command jobs and atomic inbox notifications."""
+from __future__ import annotations
+
+import json
+import math
+import time
+import uuid
+
+JOB_RETENTION = 7 * 86400
+TERMINAL = frozenset(("succeeded", "failed", "cancelled", "timed_out", "lost"))
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS command_jobs (
+    job_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    host TEXT NOT NULL,
+    log_path TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    created_at REAL NOT NULL,
+    finished_at REAL,
+    exit_code INTEGER,
+    notification_id TEXT,
+    timeout_seconds REAL,
+    timeout_known INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS command_jobs_owner ON command_jobs(agent_id,created_at);
+CREATE INDEX IF NOT EXISTS command_jobs_status ON command_jobs(status,created_at);
+"""
+
+
+def public_job(row):
+    job = dict(row)
+    job["timeout_known"] = bool(job["timeout_known"])
+    timeout = job["timeout_seconds"]
+    job["deadline_at"] = job["created_at"] + timeout if timeout is not None else None
+    return job
+
+
+class JobsMixin:
+    def register_job(self, agent_id, token, job_id, name, host, log_path, timeout=None, *, created_at=None):
+        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("Timeout must be positive and finite")
+        with self.lock:
+            self.verify(agent_id, token)
+            with self.db:
+                count = self.db.execute(
+                    "SELECT count(*) FROM command_jobs WHERE agent_id=? AND status='running'", (agent_id,)
+                ).fetchone()[0]
+                if count >= 100:
+                    raise ValueError("Too many active jobs")
+                self.db.execute(
+                    "INSERT INTO command_jobs(job_id,agent_id,name,host,log_path,created_at,timeout_seconds,timeout_known) VALUES(?,?,?,?,?,?,?,1)",
+                    (job_id, agent_id, name, host, log_path, time.time() if created_at is None else created_at, timeout))
+                return public_job(self._job(job_id))
+
+    def _job(self, job_id):
+        row = self.db.execute("SELECT * FROM command_jobs WHERE job_id=?", (job_id,)).fetchone()
+        if row is None:
+            raise PermissionError("Unknown job")
+        return row
+
+    def _finish_job(self, row, status, exit_code, stamp):
+        if row["status"] != "running":
+            return public_job(row)
+        mid = str(uuid.uuid4())
+        self.db.execute("UPDATE command_jobs SET status=?,finished_at=?,exit_code=?,notification_id=? WHERE job_id=?",
+                        (status, stamp, exit_code, mid, row["job_id"]))
+        body = "[Agent Network job completed]\n" + json.dumps({
+            "job_id": row["job_id"], "name": row["name"], "status": status,
+            "exit_code": exit_code, "duration_seconds": round(stamp-row["created_at"], 2),
+            "host": row["host"], "log_path": row["log_path"],
+            "created_at": row["created_at"], "finished_at": stamp,
+            "timeout_seconds": row["timeout_seconds"], "timeout_known": bool(row["timeout_known"]),
+            "deadline_at": public_job(row)["deadline_at"],
+        }, ensure_ascii=False) + "\nCheck the job result and local log. Do not automatically rerun."
+        # Atomic terminal transition and one durable self-addressed notification.
+        # Neither changes last_mcp_activity or task_status.
+        self.db.execute("INSERT INTO messages(message_id,sender_id,recipient_id,body,task_id,created_at) VALUES(?,?,?,?,?,?)",
+                        (mid, row["agent_id"], row["agent_id"], body, row["job_id"], time.time()))
+        return public_job(self._job(row["job_id"]))
+
+    def finish_job(self, job_id, status, exit_code=None, *, finished_at=None):
+        """Internal supervisor operation, never a remotely callable tool."""
+        if status not in TERMINAL:
+            raise ValueError("Invalid terminal status")
+        with self.lock, self.db:
+            return self._finish_job(self._job(job_id), status, exit_code, time.time() if finished_at is None else finished_at)
+
+    def recover_jobs(self):
+        """The previous in-process supervisor disappeared. Never restart commands."""
+        with self.lock, self.db:
+            rows = self.db.execute("SELECT * FROM command_jobs WHERE status='running'").fetchall()
+            for row in rows:
+                self._finish_job(row, "lost", None, time.time())
+            return len(rows)
+
+    def prune_jobs(self, at=None):
+        with self.lock, self.db:
+            return self.db.execute("DELETE FROM command_jobs WHERE finished_at<=?",
+                                   ((time.time() if at is None else at)-JOB_RETENTION,)).rowcount
+
+    def jobs_for_owner(self, agent_id):
+        with self.lock:
+            return [public_job(row) for row in self.db.execute(
+                "SELECT * FROM command_jobs WHERE agent_id=? ORDER BY (status='running') DESC,created_at DESC LIMIT 200",
+                (agent_id,))]
+
+    def get_job(self, agent_id, token, job_id):
+        with self.lock:
+            self.verify(agent_id, token)
+            row = self._job(job_id)
+            if row["agent_id"] != agent_id:
+                raise PermissionError("Unknown job")
+            return public_job(row)

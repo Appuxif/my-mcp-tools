@@ -22,6 +22,7 @@
     constructor(options = {}) {
       this.active = new Map();
       this.endedAt = new Map();
+      this.startedAt = new Map();
       this.settleMs = options.settleMs ?? 1600;
       this.staleMs = options.staleMs ?? 10 * 60_000;
     }
@@ -29,6 +30,7 @@
       if (!completionRequest(details)) return false;
       if (!this.active.has(details.tabId)) this.active.set(details.tabId, new Map());
       this.active.get(details.tabId).set(details.requestId, at);
+      this.startedAt.set(details.tabId, at);
       return true;
     }
     finished(details, at = Date.now()) {
@@ -41,9 +43,11 @@
       this.endedAt.set(details.tabId, at);
       return true;
     }
+    lastStarted(tabId) { return this.startedAt.get(tabId) ?? -Infinity; }
     clear(tabId) {
       this.active.delete(tabId);
       this.endedAt.delete(tabId);
+      this.startedAt.delete(tabId);
     }
     snapshot(tabId, at = Date.now()) {
       const requests = this.active.get(tabId);

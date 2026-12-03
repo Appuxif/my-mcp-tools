@@ -274,6 +274,23 @@
     });
   }
 
+  function renderJobs(box, jobs, now) {
+    box.replaceChildren();
+    add(box, 'span', '', 'ЛОКАЛЬНЫЕ КОМАНДЫ · JOBS');
+    const labels={running:'Выполняется',succeeded:'Готово',failed:'Ошибка',
+      cancelled:'Отменена',timed_out:'Таймаут',lost:'Связь потеряна'};
+    if (!jobs?.length) {add(box,'p','','Нет команд');return;}
+    for (const job of jobs) {
+      const line=add(box,'p','');
+      const times=globalThis.AgentNetworkJobTiming(job,now);
+      line.textContent=job.name+' · '+(labels[job.status]||job.status)+
+        (job.exit_code==null?'':' · exit '+job.exit_code)+
+        ' · Запуск: '+times.start+' · Длительность: '+times.elapsed+
+        ' · Таймаут: '+times.timeout+' · Дедлайн: '+times.deadline;
+      line.title=job.job_id+' · '+job.host+' · '+job.log_path;
+    }
+  }
+
   function inspector(data) {
     const el = $('inspector');
     if (!selectedId && data.agents.length === 1) selectedId = data.agents[0].agent_id;
@@ -333,6 +350,7 @@
         view.fieldValues[index].title = value;
       });
       view.taskValue.textContent = agent.current_task || agent.purpose || 'Нет активной задачи';
+      renderJobs(view.jobs,agent.jobs,data.server?.now);
       if (!view.draft.dirty && JSON.stringify(view.draft.names) !== JSON.stringify(original)) {
         view.draft.names = [...original];
         view.renderChips();
@@ -532,8 +550,10 @@
     const task = add(el, 'div', 'inspect-task');
     add(task, 'span', '', 'ТЕКУЩАЯ ЗАДАЧА');
     const taskValue = add(task, 'p', '', agent.current_task || agent.purpose || 'Нет активной задачи');
+    const jobs=add(el,'div','inspect-task');
+    renderJobs(jobs,agent.jobs,data.server?.now);
     inspectorView = {agentId:agent.agent_id, headerName, headerRole, fieldValues,
-      taskValue, draft, renderChips, updateOptions};
+      taskValue, jobs, draft, renderChips, updateOptions};
   }
 
   function agentsTable(data) {

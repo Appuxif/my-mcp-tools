@@ -23,6 +23,28 @@ Verified against `tools/agent-network/agent_network/server.py` and `store.py`. I
 | `read_note` | `agent_id`, `token`, `note_id` | Read parent metadata, author, and ordered `subnotes`. Author sees drafts; shared-team agents only finalized Notes. |
 
 
+### Optional local Jobs (trusted stdio only)
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `run_job` | `agent_id`, `token`, `command`; optional `cwd`, `name`, `timeout` in seconds | Registered job with `job_id`, `status` and `log_path`. Returns without waiting. |
+| `get_job` | `agent_id`, `token`, `job_id` | Owner-scoped job metadata and terminal outcome, including exit code. |
+| `cancel_job` | `agent_id`, `token`, `job_id` | Job metadata and `cancellation_requested`; wait for completion notification. |
+
+These tools require the operator's `--enable-local-jobs` stdio flag.
+All terminal outcomes send an ordinary self-addressed inbox notification.
+Jobs are independent of task_status and do not require heartbeat calls.
+Do not replay an uncertain submission. Use the normal MCP inbox and PUSH.
+
+The `command` argument accepts a compound Bash script, including sequential
+chains, pipelines and parallel children. To receive one completion message
+for several commands, call `run_job` once, wait for all started children
+inside that script, and propagate an aggregate exit code. The agent does
+not perform the waits itself. See
+[composition examples](../SKILL.md#combine-commands-into-one-job-one-completion-notification).
+The server tracks one Job and its overall timeout/cancellation, not separate
+child jobs or dependencies.
+
 Schematic My MCP Tools invocation:
 
 ```text

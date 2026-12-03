@@ -65,7 +65,9 @@ function createPage(registered=true, {delayInitialStatus=false}={}) {
       lastInbound:{peer:'Chopper-Reviewer',time:Date.now()/1000-92,status:'pending'},
       task:'Building avatar editor',taskStatus:'working',
       lastMcp:Date.now()/1000-15,lastWake:Date.now()/1000-100,
-      adapter:{state:'busy'}
+      adapter:{state:'busy'},
+      serverNow:175,
+      jobs:[{name:"Timing",status:"running",createdAt:100,timeoutKnown:true,timeoutSeconds:120,deadlineAt:220}, {name:"Finished job",status:"succeeded",createdAt:100,finishedAt:110}]
     }
   };
   const location={href:chatUrl,pathname:'/c/aaa'};
@@ -142,6 +144,7 @@ function createPage(registered=true, {delayInitialStatus=false}={}) {
   return {
     flush,els,preferences,requests,location,intervalCallbacks,
     setRegistered(value){isRegistered=value;},
+    setJobs(jobs){response.status.jobs=jobs;},
     releaseInitialStatus(value={ok:true,visible:false}){
       assert.ok(resolveInitialStatus,'No pending status request');
       resolveInitialStatus(value);
@@ -346,4 +349,24 @@ test('Explicit Show cannot be hidden by a stale status poll',async()=>{
   await page.flush();
   assert.equal(page.host.hidden,false);
   assert.equal(page.els.get('pending').textContent,'3');
+});
+
+test('HUD shows active job cards and hides section when all jobs finish',async()=>{
+  const page=createPage();
+  await page.notify({type:'network:hud-show',agentId:'a',name:'Chopper-Developer',chatUrl:page.location.href});
+  await page.flush();
+  const text=page.els.get('jobs').textContent;
+  assert.match(text,/Timing/);
+  assert.match(text,/1 мин 15 сек/);
+  assert.match(text,/Таймаут2 мин 0 сек/);
+  assert.ok(text.includes(new Date(220000).toLocaleString('ru-RU')));
+  assert.doesNotMatch(text,/Finished job/);
+  assert.equal(page.els.get('jobs').children.length,1);
+  assert.equal(page.els.get('jobs').children[0].className,'job-card');
+  assert.equal(page.els.get('jobs-row').hidden,false);
+  page.setJobs([{name:'Done',status:'succeeded'}]);
+  for(const callback of page.intervalCallbacks)callback();
+  await page.flush();
+  assert.equal(page.els.get('jobs-row').hidden,true);
+  assert.equal(page.els.get('jobs').children.length,0);
 });

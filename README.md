@@ -130,8 +130,10 @@ The optional `agent-network` upstream is documented in
 [`tools/agent-network/README.md`](tools/agent-network/README.md), with its
 [agent skill](skills/agent-network/SKILL.md). Human administrators create
 identities through the authenticated Dashboard or Chrome Extension; there
-is **no `register_agent` native MCP tool**. Existing agents use 14
-message/task/context/Notes tools. The temporary 48-hour Notes mechanism lets
+is **no `register_agent` native MCP tool**. Existing agents use 15
+message/task/context/Notes tools. The optional `--enable-local-jobs` stdio
+flag adds `run_job`, `get_job`, and `cancel_job` for trusted local command
+execution with completion notifications through the existing inbox and PUSH. The temporary 48-hour Notes mechanism lets
 agents collect multiple findings before sharing a single completed report:
 finalizing a Note sends nothing; the author must explicitly send its
 `note_id` as message text. An administrator can rotate a lost token without

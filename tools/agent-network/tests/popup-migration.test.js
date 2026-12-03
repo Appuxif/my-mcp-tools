@@ -4,6 +4,7 @@ const fs=require('node:fs');
 const vm=require('node:vm');
 const path=require('node:path');
 
+const AgentNetworkStatus=require('../extension/agent-status.js');
 const code=fs.readFileSync(path.join(__dirname,'../extension/popup.js'),'utf8');
 const html=fs.readFileSync(path.join(__dirname,'../extension/popup.html'),'utf8');
 const SOURCE='https://chatgpt.com/c/old-chat';
@@ -14,15 +15,17 @@ const EXISTING={
 };
 function createPopup({migrateFails=false,registered=false,agents=[EXISTING],
   deletedBound=false,bindConflictOnce=false,legacyPrimary=false,
-  takeover=false,allowTakeover=true,deferred=null,deferredCancelBlocked=false}={}) {
+  takeover=false,allowTakeover=true,deferred=null,deferredCancelBlocked=false,clipboardFails=false,pendingTransfer=null,jobs=[]}={}) {
   const elements=new Map();
   const el=id=>{
     if(!elements.has(id)){
       const element={
-        id,value:'',textContent:'',disabled:false,hidden:id==='migration-confirm',
+        id,value:'',_text:'',disabled:false,hidden:id==='migration-confirm',
+        set textContent(v){this._text=String(v);this.children=[];},
+        get textContent(){return this._text+this.children.map(c=>c.textContent).join('');},
         listeners:{},children:[],label:'',
         addEventListener(name,callback){this.listeners[name]=callback;},
-        replaceChildren(){this.children=[];},
+        replaceChildren(...nodes){this._text='';this.children=nodes;},
         append(...nodes){this.children.push(...nodes);},
       };
       elements.set(id,element);
@@ -34,7 +37,7 @@ function createPopup({migrateFails=false,registered=false,agents=[EXISTING],
   const copied=[];
   let current=registered?{
     name:'Existing-Worker',role:'Developer',purpose:'Build apps',description:'3D + Python',
-    active:true,agentId:'agent-uuid',bootstrapDone:true,
+    active:true,agentId:'agent-uuid',chatUrl:SOURCE,bootstrapDone:true,
   }:null;
   let adminConfigured=false;
   let pendingDeferred=deferred;
@@ -48,12 +51,13 @@ function createPopup({migrateFails=false,registered=false,agents=[EXISTING],
       switch(msg.type){
         case 'network:status':return {
           ok:true,server:'http://127.0.0.1:8787',
-          entry:current,deferredBinding:pendingDeferred,
+          entry:current,deferredBinding:pendingDeferred,pendingTransfer,
           connected:!!current,ui:{state:'idle',network:'idle'},
         };
         case 'network:available-agents':
           if(deletedBound && current) {current=null;return {ok:true,items:[],removedCurrent:true};}
           return {ok:true,items:current?[]:agents};
+        case 'network:jobs':return {ok:true,jobs,serverNow:175};
         case 'network:schedule-get':
           return {ok:true,schedule};
         case 'network:schedule-set':
@@ -104,6 +108,8 @@ function createPopup({migrateFails=false,registered=false,agents=[EXISTING],
         case 'network:unlink':
           current=null;
           return {ok:true,unlinked:true};
+        case 'network:copy-bootstrap':
+          return {ok:true,text:'agent_id: agent-uuid\ntoken: PRIVATE_TEST_TOKEN'};
         case 'network:repeat-bootstrap':
           return {ok:true,sent:true,agentId:current?.agentId};
         case 'network:update-token':
@@ -121,15 +127,18 @@ function createPopup({migrateFails=false,registered=false,agents=[EXISTING],
   const document={
     getElementById:el,
     createElement:()=>({
-      value:'',label:'',textContent:'',disabled:false,listeners:{},
+      value:'',label:'',_text:'',disabled:false,listeners:{},children:[],
+      set textContent(v){this._text=String(v);this.children=[];},
+      get textContent(){return this._text+this.children.map(c=>c.textContent).join('');},
+      append(...nodes){this.children.push(...nodes);},
       addEventListener(name,callback){this.listeners[name]=callback;},
     }),
     addEventListener(name,callback){
       if(name==='DOMContentLoaded')onDOMContentLoaded=callback;
     },
   };
-  vm.runInNewContext(code,{document,chrome,URL,console,
-    navigator:{clipboard:{async writeText(value){copied.push(value);}}},
+  vm.runInNewContext(code,{document,chrome,URL,console,AgentNetworkStatus,setInterval(){},
+    navigator:{clipboard:{async writeText(value){if(clipboardFails)throw Error('Clipboard denied');copied.push(value);}}},
     confirm(){return allowTakeover;},
   });
   const click=async id=>{
@@ -415,6 +424,39 @@ test('popup displays agent_id and offers safe reminder and rotated-token import'
   assert.match(ui.el('status').textContent,/обновлён/);
 });
 
+test('copy instructions writes the full bootstrap to clipboard without sending it',async()=>{
+  const ui=createPopup({registered:true});
+  await ui.ready();
+  assert.equal(ui.el('copy-bootstrap').disabled,false);
+  await ui.click('copy-bootstrap');
+  assert.deepEqual(ui.copied,['agent_id: agent-uuid\ntoken: PRIVATE_TEST_TOKEN']);
+  const request=ui.messages.find(m=>m.type==='network:copy-bootstrap');
+  assert.equal(request.expectedAgentId,'agent-uuid');
+  assert.equal(request.expectedChatUrl,SOURCE);
+  assert.equal(ui.messages.some(m=>m.type==='network:repeat-bootstrap'),false);
+  assert.match(ui.el('status').textContent,/скопированы/);
+  assert.equal(ui.el('status').textContent.includes('PRIVATE_TEST_TOKEN'),false);
+});
+
+test('copy instructions is disabled while a transfer awaits confirmation',async()=>{
+  const ui=createPopup({registered:true,pendingTransfer:{toChatUrl:DEST}});
+  await ui.ready();
+  assert.equal(ui.el('copy-bootstrap').disabled,true);
+  await ui.click('copy-bootstrap');
+  assert.equal(ui.messages.some(m=>m.type==='network:copy-bootstrap'),false);
+  assert.deepEqual(ui.copied,[]);
+});
+
+test('clipboard failure reports failure without exposing the token',async()=>{
+  const ui=createPopup({registered:true,clipboardFails:true});
+  await ui.ready();
+  await ui.click('copy-bootstrap');
+  assert.deepEqual(ui.copied,[]);
+  assert.match(ui.el('status').textContent,/Не удалось скопировать/);
+  assert.equal(ui.el('copy-bootstrap').disabled,false);
+  assert.equal(ui.el('status').textContent.includes('PRIVATE_TEST_TOKEN'),false);
+});
+
 test('popup resets binding after authoritative cleanup deletes current agent',async()=>{
   const ui=createPopup({registered:true,deletedBound:true});
   await ui.ready();
@@ -428,6 +470,7 @@ test('unbound popup hides agent ID and disables reminder',async()=>{
   assert.equal(ui.el('agent-id-row').hidden,true);
   assert.equal(ui.el('agent-token-row').hidden,true);
   assert.equal(ui.el('repeat-bootstrap').disabled,true);
+  assert.equal(ui.el('copy-bootstrap').disabled,true);
 });
 
 test('popup can enable and disable per-agent scheduling and send a test wake',async()=>{
@@ -508,4 +551,34 @@ test('popup requires human confirmation to reclaim a remotely bound agent',async
   assert.equal(requests[0].profile.rebind,undefined);
   assert.equal(requests[1].profile.rebind,true);
   assert.equal(requests[1].profile.agentId,candidate.agentId);
+});
+
+test('popup shows separate running job cards and removes completed jobs on refresh',async()=>{
+  const jobs=[
+    {name:'Timing',status:'running',createdAt:100,timeoutKnown:true,timeoutSeconds:120,deadlineAt:220},
+    {name:'Another active',status:'running',createdAt:150,timeoutKnown:true},
+    ...['succeeded','failed','cancelled','timed_out','lost'].map(status=>({
+      name:'Terminal '+status,status,createdAt:100,finishedAt:110,timeoutKnown:true
+    }))
+  ];
+  const p=createPopup({registered:true,jobs});
+  await p.ready();
+  const list=p.el('jobs-list');
+  const text=list.textContent;
+  assert.equal(list.children.length,2);
+  assert.equal(list.children[0].className,'job-card');
+  assert.equal(list.children[0].children[0].className,'job-name');
+  assert.equal(list.children[0].children[2].children.length,8);
+  assert.match(text,/Timing/);
+  assert.ok(text.includes(new Date(100000).toLocaleString('ru-RU')));
+  assert.match(text,/1 мин 15 сек/);
+  assert.match(text,/Таймаут2 мин 0 сек/);
+  assert.ok(text.includes(new Date(220000).toLocaleString('ru-RU')));
+  assert.match(text,/Без ограничения/);
+  assert.doesNotMatch(text,/Terminal/);
+  jobs[0].status='succeeded';
+  jobs[1].status='failed';
+  await p.click('jobs-refresh');
+  assert.equal(list.children.length,0);
+  assert.equal(list.textContent,'Нет выполняющихся Jobs');
 });

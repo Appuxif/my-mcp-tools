@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Отложенные сообщения</title>
+<style>
+:root{font:13px/1.5 system-ui,sans-serif;color:#e8f1ff;background:#0c1421}
+*{box-sizing:border-box}body{width:390px;margin:0;padding:16px}
+[hidden]{display:none!important}
+header{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+header a{color:#9ab7d8;text-decoration:none;font-size:20px;padding:4px 8px}
+h1{font-size:17px;margin:0;flex:1}#count{font-size:11px;color:#9ab7d8;white-space:nowrap}
+.panel{background:#121f31;border:1px solid #293c53;border-radius:11px;padding:12px;margin-bottom:12px}
+.toggle{display:flex;align-items:center;gap:9px;font-weight:650}
+input[type=checkbox]{accent-color:#53dccc;width:17px;height:17px;margin:0}
+.hint{font-size:11px;color:#98afc9;margin:7px 0 0;overflow-wrap:anywhere}
+#status{font-size:12px;color:#b3d1eb;margin-top:8px;overflow-wrap:anywhere}
+#error{font-size:12px;color:#ffc3ad;white-space:pre-wrap;margin:0 0 10px}
+#target{font-size:10px;color:#8096af;overflow-wrap:anywhere;max-height:3em;overflow:auto}
+textarea{width:100%;min-height:82px;max-height:240px;resize:vertical;background:#0d1827;border:1px solid #374c63;border-radius:7px;padding:9px;color:#eaf1fc;font:inherit}
+textarea:focus,button:focus-visible,a:focus-visible{outline:2px solid #53dccc;outline-offset:1px}
+button{background:#1d3149;border:1px solid #345472;border-radius:7px;padding:7px 10px;color:#cee1f4;font:600 11px system-ui;cursor:pointer}
+button.primary{background:#267e89;border-color:#267e89;color:white}
+button:disabled{opacity:.4;cursor:default}
+.actions{display:flex;gap:5px;align-items:center;margin-top:8px;flex-wrap:wrap}
+.actions .spacer{flex:1}
+#items{display:flex;flex-direction:column;gap:8px;max-height:295px;overflow-y:auto;padding:1px}
+.item{border:1px solid #304861;background:#111e2f;border-radius:9px;padding:10px}
+.item header{font-size:11px;color:#91acc8;margin:0 0 5px;font-weight:600}
+.item p{white-space:pre-wrap;overflow-wrap:anywhere;max-height:105px;overflow:auto;margin:0}
+.item .warn{color:#ffc3ad}.item .sending{color:#53dccc}
+#empty{color:#8096af;font-size:12px;text-align:center;padding:14px}
+</style>
+</head>
+<body>
+<header><a href="popup.html" title="Назад" aria-label="Назад">‹</a><h1>Отложенные сообщения</h1><span id="count">0 / 100</span></header>
+<div class="panel">
+  <label class="toggle"><input type="checkbox" id="enabled" disabled>Автоматическая отправка</label>
+  <p class="hint">По одному сообщению, когда чат свободен. При перезагрузке страницы или переходе в другой чат выключается. Сообщения остаются в этой вкладке до её закрытия.</p>
+  <div id="status" role="status">Загрузка очереди…</div>
+  <div id="target"></div>
+</div>
+<div id="error" role="alert" hidden></div>
+<div class="panel">
+  <label for="text" id="text-label" class="hint">Новое сообщение</label>
+  <textarea id="text" maxlength="100000" placeholder="Что отправить следующим сообщением?"></textarea>
+  <div class="actions"><button id="cancel" hidden>Отменить</button><span class="spacer"></span><button id="save" class="primary" disabled>Добавить в очередь</button></div>
+</div>
+<div id="items" aria-label="Сообщения очереди"></div>
+<div id="empty">Очередь пуста</div>
+<script src="queue.js"></script>
+</body>
+</html>

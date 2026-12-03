@@ -461,3 +461,12 @@ body.instructions-open{overflow:hidden}
 #instructions-save:disabled{opacity:.45;cursor:not-allowed}
 .registry-form textarea.registry-instructions{min-height:105px;max-height:280px}
 @media(max-width:700px){.instructions-text{padding:14px;font-size:12px}}
+
+/* Read-only local command overview. */
+.jobs-panel{margin-bottom:18px}
+.jobs-scroll{max-height:420px}
+.jobs-scroll th{position:sticky;top:0;background:#101e30;z-index:1}
+.jobs-log-path{display:block;max-width:360px;font-size:11px;overflow-wrap:anywhere;user-select:all}
+.job-status.running{color:#85baff}
+.job-status.succeeded{color:#69dace}
+.job-status.failed,.job-status.timed_out,.job-status.lost{color:#f8a4a4}

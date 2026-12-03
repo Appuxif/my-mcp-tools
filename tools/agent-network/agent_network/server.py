@@ -24,10 +24,11 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Requ
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import MCPServer, Context
 from pydantic import BaseModel
 
 from .store import Store, opaque_id
+from .job_runner import JobRunner
 
 
 @dataclass
@@ -38,6 +39,7 @@ class Config:
     wake_scan_seconds: float = 2.0
     maintenance_seconds: float = 300.0
     admin_token_file: str = ""  # default: alongside the private SQLite database
+    enable_local_jobs: bool = False
 
 
 class AgentCreate(BaseModel):
@@ -158,6 +160,7 @@ class Broker:
     def run_maintenance(self):
         self.store.prune_messages()
         self.store.prune_notes()
+        self.store.prune_jobs()
         self.store.prune_channels()
         self.store.prune_chat_tokens()
         # Agent identities and compact context are deleted only by the admin.
@@ -295,6 +298,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         raise ValueError("AGENT_NETWORK_TRUSTED_HOSTS must contain literal hostnames")
     store = Store(config.database)
     broker = Broker(store, config)
+    runner = JobRunner(store, Path(config.database).resolve().parent / "jobs") if config.enable_local_jobs else None
     admin_token, admin_token_path = load_admin_token(
         config.database, config.admin_token_file
     )
@@ -349,6 +353,10 @@ def create_app(config: Config | None = None) -> FastAPI:
                 # Bind positional or keyword inputs, omitting omitted defaults.
                 try:
                     arguments = dict(signature.bind_partial(*args, **kwargs).arguments)
+                    # MCP Context is transport infrastructure, not user input.
+                    arguments = {key: value for key, value in arguments.items()
+                                 if signature.parameters[key].annotation not in (Context, "Context")
+                                 and not isinstance(value, Context)}
                 except TypeError:
                     arguments = {"_invalid_arguments": True}
                 store.record_tool_call(
@@ -469,6 +477,44 @@ def create_app(config: Config | None = None) -> FastAPI:
         store.touch_mcp(agent_id, token)
         return {"ok": True}
 
+    if runner is not None:
+        def require_local_transport(ctx: Context):
+            # Explicit operator opt-in, and only the trusted local stdio
+            # connector can execute commands. HTTP MCP remains messaging-only.
+            if ctx.request_context.request is not None:
+                raise PermissionError("Local jobs are available through stdio only")
+
+        @mcp.tool()
+        @audit
+        def run_job(agent_id: str, token: str, command: str, ctx: Context,
+                    cwd: str = "", name: str = "", timeout: float | None = None) -> dict:
+            """Start a local Bash command asynchronously. timeout is in seconds.
+            Returns a job ID and log path. Every terminal outcome creates an inbox
+            notification. Do not poll or rerun; wait for normal Agent Network PUSH.
+            Do not include credentials in command/name/cwd."""
+            require_local_transport(ctx)
+            store.touch_mcp(agent_id, token)
+            return runner.run(agent_id, token, command, cwd, name, timeout)
+
+        @mcp.tool()
+        @audit
+        def get_job(agent_id: str, token: str, job_id: str, ctx: Context) -> dict:
+            """Read your own local job's status, exit code and log path."""
+            require_local_transport(ctx)
+            result = store.get_job(agent_id, token, job_id)
+            store.touch_mcp(agent_id, token)
+            return result
+
+        @mcp.tool()
+        @audit
+        def cancel_job(agent_id: str, token: str, job_id: str, ctx: Context) -> dict:
+            """Request cancellation of your own running job. Final cancellation
+            sends the same inbox notification as other terminal outcomes."""
+            require_local_transport(ctx)
+            result = runner.cancel(agent_id, token, job_id)
+            store.touch_mcp(agent_id, token)
+            return result
+
     mcp_app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
         stateless_http=True,
@@ -480,16 +526,20 @@ def create_app(config: Config | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         async with mcp.session_manager.run():
+            store.recover_jobs()
             await broker.start()
             try:
                 yield
             finally:
+                if runner is not None:
+                    await asyncio.to_thread(runner.close)
                 await broker.stop()
                 store.close()
 
     app = FastAPI(title="Agent Network", version="0.1.0", lifespan=lifespan)
     app.state.store = store
     app.state.broker = broker
+    app.state.job_runner = runner
     app.state.mcp = mcp
     app.state.admin_token_file = admin_token_path
 
@@ -982,7 +1032,8 @@ def create_app(config: Config | None = None) -> FastAPI:
         """Delete an identity and its messages with explicit administrator auth."""
         require_dashboard_admin(req)
         try:
-            result = store.delete_agent(target_agent_id)
+            result = (runner.delete_owner(target_agent_id) if runner is not None
+                      else store.delete_agent(target_agent_id))
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
         await broker.disconnect_agent(target_agent_id)

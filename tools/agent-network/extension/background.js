@@ -1,5 +1,5 @@
 /* MV3 wake adapter: only UI observations + wake signals; never proxies MCP calls. */
-importScripts('network-state.js', 'agent-status.js');
+importScripts('network-state.js', 'agent-status.js', 'message-queue.js');
 const traffic = new AgentNetworkTraffic.TrafficTracker();
 const completionFilter = { urls: ['https://chatgpt.com/backend-api/*'] };
 chrome.webRequest.onBeforeRequest.addListener(
@@ -301,11 +301,38 @@ async function currentRecord(tabId) {
   const entries = await storage();
   return {tab,key,entries,record:key ? entries[key] || null : null};
 }
+const chatSendLocks=new Set();
+const recentChatSends=new Map();
+async function withChatSendLock(key,action) {
+  if(!key || chatSendLocks.has(key)){
+    const error=Error('Другая отправка уже выполняется в этом чате');
+    error.code='CHAT_SEND_BUSY';throw error;
+  }
+  chatSendLocks.add(key);
+  try {return await action();}
+  finally {chatSendLocks.delete(key);}
+}
+const rawTabMessage=async(tabId,msg,options)=>chrome.tabs.sendMessage(Number(tabId),msg,options);
 const askTab = async (tabId, msg) => {
-  try { return await chrome.tabs.sendMessage(Number(tabId), msg); }
+  if(msg.type==='agent:send'){
+    const key=chatKey(msg.url);
+    return withChatSendLock(key,async()=>{
+      if(await messageQueues?.blocksExternal(key))
+        throw Error('Отложенная очередь ожидает завершения ответа');
+      if(traffic.snapshot(Number(tabId)).phase!=='idle')
+        throw Error('Чат занят');
+      // Ensure a receiver exists before submitting; never replay an ambiguous submit.
+      await askTab(tabId,{type:'agent:probe'});
+      if(traffic.snapshot(Number(tabId)).phase!=='idle')throw Error('Чат занят');
+      const result=await rawTabMessage(tabId,msg);
+      if(result?.ok&&result.submitted)recentChatSends.set(key,Date.now());
+      return result;
+    });
+  }
+  try { return await rawTabMessage(tabId,msg); }
   catch {
     await chrome.scripting.executeScript({ target: { tabId: Number(tabId) }, files: ['content.js'] });
-    return chrome.tabs.sendMessage(Number(tabId), msg);
+    return rawTabMessage(tabId,msg);
   }
 };
 async function fetchJSON(server, path, payload) {
@@ -1667,6 +1694,21 @@ async function updateToken(tabId, replacement) {
   return {updated:true,agentId:record.agentId};
 }
 
+// Only the trusted popup may request a plaintext bootstrap for the clipboard.
+async function copyBootstrap(tabId,expectedAgentId,expectedChatUrl) {
+  const {key,record}=await currentRecord(tabId);
+  if(!key || !record?.agentId || !record?.token)
+    throw Error('Этот чат не привязан к агенту.');
+  if(key!==expectedChatUrl || record.agentId!==expectedAgentId)
+    throw Error('Привязка изменилась. Откройте расширение заново.');
+  await assertNoPendingTransfer(record);
+  await conversationTab(tabId,key);
+  const latest=(await storage())[key];
+  if(latest?.agentId!==record.agentId || latest?.token!==record.token)
+    throw Error('Привязка изменилась. Откройте расширение заново.');
+  await conversationTab(tabId,key);
+  return {text:bootstrapPrompt(latest,latest.bootstrapMigrated===true)};
+}
 async function repeatBootstrap(tabId) {
   const {key,record}=await currentRecord(tabId);
   if (!key || !record?.agentId || !record?.token)
@@ -1883,9 +1925,68 @@ async function restoreSchedules() {
   });
 }
 
+// chrome.storage.session persists through page reloads and MV3 worker suspension,
+// but intentionally not across browser/extension restarts (tab IDs are ephemeral).
+const messageQueues=typeof AgentNetworkMessageQueue!=='undefined'
+  ? new AgentNetworkMessageQueue.MessageQueues({
+      session:chrome.storage.session,tab:id=>chrome.tabs.get(id),
+      send:rawTabMessage,chatKey,lastStarted:id=>traffic.lastStarted?.(id)??-Infinity,
+      withSendLock:(key,action)=>withChatSendLock(key,async()=>{
+        if(Date.now()-(recentChatSends.get(key)??-Infinity)<3000){
+          const error=Error('Ожидание начала предыдущего ответа');
+          error.code='CHAT_SEND_BUSY';throw error;
+        }
+        return action();
+      }),
+      probe:async(id,url,documentId)=>{
+        const dom=await rawTabMessage(id,{type:'agent:probe'},{documentId});
+        if(dom?.url!==url) return {state:'unknown'};
+        return AgentNetworkTraffic.combineState(dom.state,traffic.snapshot(id));
+      },
+    }) : null;
+function queuePopup(sender) {
+  return !sender?.tab&&sender?.url===chrome.runtime.getURL('queue.html');
+}
+function queueDocument(sender) {
+  return sender?.tab&&sender.frameId===0&&typeof sender.documentId==='string'&&
+    typeof sender.url==='string'&&!!chatKey(sender.url);
+}
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   (async () => {
     switch (message?.type) {
+      case 'queue:authorize-submit':
+        if(!messageQueues||!queueDocument(sender))throw Error('Invalid queue document');
+        return {allowed:await messageQueues.authorize(sender.tab.id,message.armId,
+          sender.documentId,sender.url,message.flightId)&&
+          traffic.snapshot(sender.tab.id).phase==='idle'};
+      case 'queue:tick':
+        if(!messageQueues||!queueDocument(sender))
+          throw Error('Invalid queue document');
+        return messageQueues.tick(sender.tab.id,message.armId,sender.documentId,sender.url);
+      case 'queue:status':
+      case 'queue:enable':
+      case 'queue:disable':
+      case 'queue:edit': {
+        if(!messageQueues||!queuePopup(sender))
+          throw Error('Очередь доступна только из popup.');
+        const id=Number(message.tabId);
+        if(!Number.isInteger(id)||id<0)throw Error('Некорректная вкладка');
+        const tab=await chrome.tabs.get(id);
+        if(!tab)throw Error('Вкладка закрыта');
+        if(message.type==='queue:enable'){
+          await askTab(id,{type:'agent:probe'});
+          return {queue:await messageQueues.enable(id,message.expectedUrl)};
+        }
+        if(message.type==='queue:disable')return {queue:await messageQueues.disable(id)};
+        if(message.type==='queue:edit')return {queue:await messageQueues.edit(id,message.action,message)};
+        const queue=await messageQueues.status(id);
+        if(queue.enabled){
+          const state=await rawTabMessage(id,{type:'agent:queue-state'}).catch(()=>null);
+          if(state?.armId!==queue.armId||state?.url!==queue.url||tab.url!==queue.url)
+            return {queue:await messageQueues.disable(id,'Страница изменилась — включите очередь вручную'),url:tab.url,canEnable:!!chatKey(tab.url)};
+        }
+        return {queue,url:tab.url,canEnable:!!chatKey(tab.url)&&tab.status!=='loading'};
+      }
       case 'network:status': {
         const {key,record}=await currentRecord(message.tabId);
         const server=await serverForTab(message.tabId,record);
@@ -1916,6 +2017,16 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
             connections.get(Number(record.ownerTabId))?.socket.readyState===WebSocket.OPEN : false,
           ui:record ? await probe(message.tabId,{...record,chatUrl:(await chrome.tabs.get(message.tabId)).url}) : null,
         };
+      }
+      case 'network:jobs': {
+        if(sender?.tab||sender?.url!==chrome.runtime.getURL('popup.html'))
+          throw Error('Jobs доступны только из popup.');
+        const {record}=await currentRecord(message.tabId);
+        if(!record?.agentId||!record.token)return {jobs:[]};
+        const server=record.server||await serverForTab(message.tabId,record);
+        const snapshot=await cachedAgentStatus(server,record);
+        const status=AgentNetworkStatus.summarize(snapshot,record.agentId);
+        return {jobs:status?.jobs||[],serverNow:status?.serverNow??null};
       }
       case 'network:hud-status': return hudStatus(sender);
       case 'network:hud-preferences-get':
@@ -1981,6 +2092,12 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       case 'network:start':
         if(sender?.tab) throw Error('Привязка доступна только из popup.');
         return lifecycle(()=>startAgent(message.tabId,message.profile));
+      case 'network:copy-bootstrap': {
+        if(sender?.tab || sender?.url!==chrome.runtime.getURL('popup.html'))
+          throw Error('Копирование инструкций доступно только из popup.');
+        return lifecycle(()=>copyBootstrap(message.tabId,
+          message.expectedAgentId,message.expectedChatUrl));
+      }
       case 'network:repeat-bootstrap': {
         if(sender?.tab) throw Error('Повторная инициализация доступна только из popup.');
         return lifecycle(()=>repeatBootstrap(message.tabId));
@@ -2004,6 +2121,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   return true;
 });
 chrome.tabs.onRemoved.addListener(tabId => {
+  void messageQueues?.removeTab(tabId).catch(()=>{});
   void cancelDeferredChatBinding(tabId);
   disconnect(tabId);
   traffic.clear(tabId);
@@ -2022,6 +2140,8 @@ chrome.tabs.onRemoved.addListener(tabId => {
   })().catch(error=>console.warn('Agent Network tab cleanup:',String(error)));
 });
 chrome.tabs.onUpdated.addListener((tabId,changes) => {
+  if(changes.status==='loading'||changes.url)
+    void messageQueues?.disable(tabId,'Страница изменилась — включите очередь вручную').catch(()=>{});
   if (!changes.url) return;
   traffic.clear(tabId);
   void (async () => {

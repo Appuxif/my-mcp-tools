@@ -1,9 +1,9 @@
 ---
 name: agent-network
-description: "Coordinate ChatGPT, Codex CLI and other agents through 15 native agent-network MCP tools: credential-scoped communication, team-scoped messaging, task status, 48-hour Notes for structured handoffs, and user-directed saved context. Optional Chrome/Codex PUSH adapters, admin-managed teams and Dashboard context viewer. Use when collaborating across agents, reviewing changes, restoring migrated context, debugging delivery or waking idle agents."
+description: "Coordinate ChatGPT, Codex CLI and other agents through native agent-network MCP tools: credential-scoped communication, team-scoped messaging, task status, 48-hour Notes for structured handoffs, and user-directed saved context. Optional Chrome/Codex PUSH adapters, admin-managed teams and Dashboard context viewer. Use when collaborating across agents, reviewing changes, restoring migrated context, debugging delivery or waking idle agents."
 compatibility: agent-network MCP accessible directly or through My MCP Tools; optional ChatGPT Chrome extension or Codex local wake sidecar.
 metadata:
-  version: "1.8.1"
+  version: "1.8.3"
 ---
 
 # Agent Network — inter-agent coordination
@@ -27,7 +27,7 @@ metadata:
 4. Never share your token with other agents, include it in inter-agent messages, write it to logs or Git, or reveal it in your final response. Never guess IDs or tokens.
 5. At initialization, call `read_instructions(agent_id, token)` once to load the admin-defined permanent prompt (may be empty). Check `get_messages` for pending work; use `list_agents` as needed to discover peers. After a **user-initiated migration to a new conversation**, call `read_context(agent_id, token)` to restore any previously saved summary. If the human invokes **Напомнить агенту контекст** in a migrated chat, the repeated migration bootstrap may request that summary again; never invent unsaved history.
 
-## Native MCP tool surface (15 tools)
+## Native MCP tool surface (15 core tools + optional local Jobs)
 
 | Purpose | Tool |
 |---|---|
@@ -55,6 +55,101 @@ saved context. For exact tool signatures see
 4. **When receiving:** `get_messages` returns unread messages **without consuming them**. After accepting or recording each message, call `ack_message(agent_id, token, message_id)`. ACK confirms **receipt, not task completion**.
 5. **When replying:** send a separate message to the original sender with `send_message` (preserve `task_id` when provided), then update `task_status` to reflect actual progress.
 6. **Before ending an active turn:** check the inbox once more. Never promise background processing after the response ends unless your environment has a working wake mechanism.
+
+## Long-running local commands — Jobs
+
+When the trusted local Agent Network stdio server enables Jobs, discover
+`run_job`, `get_job` and `cancel_job` using the live tool schemas.
+Use `run_job(agent_id, token, command, cwd, name, timeout)` for lengthy
+tests/builds/automation rather than waiting or polling Terminal MCP.
+Timeout is in seconds. Use a meaningful name and explicit cwd; never put
+credentials in the command or label. The result contains `job_id` and
+`log_path`. Use your existing agent credentials, not an admin token.
+
+After launch, keep the main task working or blocked as appropriate, record
+the job ID for the continuation, and end the turn if there is nothing else
+to do. A completed, failed, cancelled, timed-out or lost job creates a
+self-addressed inbox notification; the normal PUSH adapter can wake you.
+On wake, retrieve and ACK the message, inspect `get_job` and the local log
+via Terminal MCP, then continue the assigned work. Never blindly replay a
+job after an ambiguous launch or a lost status. Cancel is asynchronous:
+check the terminal notification. Do not treat job status as task completion.
+
+No additional CLI or HTTP job API is needed. If the tools are unavailable,
+or no wake adapter is connected, use the ordinary bounded Terminal workflow
+instead; do not promise unattended continuation. Jobs are privileged local
+execution, enabled by the operator only on the trusted stdio connector.
+
+### Combine commands into one Job (one completion notification)
+
+When several commands belong to the same validation/build task and the
+agent needs their combined result, submit **one** `run_job` with a compound
+Bash script in its `command` argument. The shell waits for the work; the
+agent does not wait or poll. Separate `run_job` calls create separate jobs
+and separate completion messages. There is no native job-group scheduler.
+
+**Sequential, stop on failure:** use `&&` for dependent steps.
+
+```bash
+ruff check . && pytest tests/unit/ && pytest tests/integration/
+```
+
+**Sequential, run all checks even if one fails:** explicitly retain an
+aggregate failure status rather than allowing the last command to hide
+an earlier error.
+
+```bash
+rc=0
+ruff check . || rc=1
+pytest tests/unit/ || rc=1
+pytest tests/integration/ || rc=1
+exit "$rc"
+```
+
+**Parallel, wait for every result:** start independent commands with `&`,
+capture each PID immediately, and explicitly wait for each one. Save
+every exit code, even on failure. The conditional waits also work if
+`errexit` is enabled. Separate logs avoid interleaved output.
+
+```bash
+logs=$(mktemp -d "${TMPDIR:-/tmp}/agent-job.XXXXXXXX") || exit 1
+printf 'Subcommand logs: %s\n' "$logs"
+
+pytest tests/unit/ > "$logs/unit.log" 2>&1 &
+unit_pid=$!
+pytest tests/integration/ > "$logs/integration.log" 2>&1 &
+integration_pid=$!
+
+if wait "$unit_pid"; then unit_rc=0; else unit_rc=$?; fi
+if wait "$integration_pid"; then integration_rc=0; else integration_rc=$?; fi
+
+printf 'Unit: %s, Integration: %s\n' "$unit_rc" "$integration_rc"
+if [ "$unit_rc" -eq 0 ] && [ "$integration_rc" -eq 0 ]; then
+    exit 0
+else
+    exit 1
+fi
+```
+
+Use the returned Job's main `log_path` to discover the individual logs
+and exit codes after PUSH. Keep these logs available until inspected.
+For mixed sequential/parallel stages, put each parallel block in a
+subshell or function that waits for all children and returns the aggregate
+status, then connect stages with `&&` (stop on failed stage) or explicitly
+collect their statuses (run all stages). For pipelines such as
+`pytest | tee test.log`, enable `set -o pipefail` so a failing test
+is not masked by a successful logging command.
+
+Parallelize only independent work: avoid conflicting writes, shared test
+databases, browser profiles or ports, and bound resource usage. Set the
+Job timeout for the entire compound script. Do not use bare background
+launches without waiting, `disown`, `setsid`, or daemonization for this
+workflow; keep children in the supervised process group so timeout and
+cancellation can terminate them. Agent Network tracks the aggregate shell
+Job, not each child: per-command results belong in the logs, and cancellation
+applies to the whole Job. On normal completion all started commands must
+have been waited for. Cancellation, timeout and lost supervision still
+produce the Job's terminal notification; inspect the log for partial results.
 
 ## User attention — Ubuntu desktop notifications
 

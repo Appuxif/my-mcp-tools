@@ -22,7 +22,7 @@ function networkHarness({
   bindForeignDuringLegacyHud=false,
   registrationDelay=0,transferCommitDelay=0,sendDelay=0,socketStartsOpen=true,noAdmin=false,
   rotatedToken=null,remoteAgentIds=null,remoteProfiles=[],registryFails=false,networkDown=false,
-  remoteBindConflict=false,
+  remoteBindConflict=false,queueSupport=false,
 }={}) {
   const data = {
     agentsByChat:initial || {},
@@ -35,6 +35,7 @@ function networkHarness({
   };
   const tabs = new Map(urls.map((url,i)=>[i+10,{id:i+10,url}]));
   const events=[],sockets=[],listeners={},intervals=new Map();
+  const sessionData={},queueArms=new Map();
   const adminTeamMembership=new Map();
   let storageAccessLevel=null;
   let nextIntervalId=1;
@@ -51,6 +52,7 @@ function networkHarness({
     webRequest:{onBeforeRequest:hook('before'),onCompleted:hook('done'),onErrorOccurred:hook('failed')},
     alarms:{create(){},async clear(){return true;},onAlarm:hook('alarm')},
     runtime:{
+      getURL:path=>'chrome-extension://test-extension/'+path,
       onStartup:hook('startup'),onInstalled:hook('installed'),
       onMessage:hook('message')
     },
@@ -58,10 +60,19 @@ function networkHarness({
       onRemoved:hook('removed'),onUpdated:hook('updated'),
       async get(id){return structuredClone(tabs.get(Number(id)));},
       async query(){return [...tabs.values()];},
-      async sendMessage(tabId,message){
-        events.push({kind:'tabMessage',tabId,type:message.type,body:message});
+      async sendMessage(tabId,message,options){
+        events.push({kind:'tabMessage',tabId,type:message.type,body:message,options});
         switch(message.type) {
+          case 'agent:queue-arm':
+            if(!queueSupport)throw Error('Unexpected arm');
+            queueArms.set(tabId,message.armId);return {ok:true};
+          case 'agent:queue-disarm':
+            if(queueArms.get(tabId)===message.armId)queueArms.delete(tabId);
+            return {ok:true};
+          case 'agent:queue-state':
+            return {ok:true,armId:queueArms.get(tabId)||null,url:tabs.get(tabId)?.url};
           case 'agent:probe':
+            if(queueSupport)return {ok:true,state:tabs.get(tabId)?.queueState||'idle',url:tabs.get(tabId)?.url};
             if(probeDraftAfterPrimer && primerSubmitted)
               return {state:'draft',reason:'composer contains user text'};
             if(remainingBusyProbes>0) {
@@ -70,6 +81,13 @@ function networkHarness({
             }
             return {state:'idle'};
           case 'agent:send': {
+            if(queueSupport&&message.queueArmId){
+              const allowed=await new Promise(resolve=>listeners.message({
+                type:'queue:authorize-submit',armId:message.queueArmId,flightId:message.flightId,
+              },{tab:tabs.get(tabId),url:tabs.get(tabId).url,frameId:0,documentId:options?.documentId},resolve));
+              if(!allowed.allowed||queueArms.get(tabId)!==message.queueArmId)
+                return {ok:false,notSubmitted:true};
+            }
             if(sendDelay) await new Promise(resolve=>setTimeout(resolve,sendDelay));
             if (message.allowNewChat && failMigrationSend)
               return {ok:false,error:'Composer is busy'};
@@ -91,7 +109,11 @@ function networkHarness({
       async create(){},
     },
     scripting:{async executeScript(){events.push({kind:'inject'});}},
-    storage:{local:{
+    storage:{session:queueSupport?{
+      async get(key){return structuredClone(key===null?sessionData:{[key]:sessionData[key]});},
+      async set(changes){Object.assign(sessionData,structuredClone(changes));},
+      async remove(key){delete sessionData[key];},
+    }:undefined,local:{
       async setAccessLevel(options){storageAccessLevel=options.accessLevel;},
       async get(keys){
         if(Array.isArray(keys))return Object.fromEntries(
@@ -332,6 +354,7 @@ function networkHarness({
   };
   const context=vm.createContext({
     chrome,URL,console,fetch,WebSocket:Socket,AbortSignal,
+    ...(queueSupport?{AgentNetworkMessageQueue:require('../extension/message-queue.js')}:{}),
     Promise,setTimeout,importScripts(){},
     setInterval(fn){const id=nextIntervalId++;intervals.set(id,fn);return id;},
     clearInterval(id){intervals.delete(id);},
@@ -344,15 +367,21 @@ function networkHarness({
   const request=(tabId,type,extra={})=>
     new Promise(resolve=>listeners.message({type,tabId,...extra},
       {tab:tabs.get(tabId),frameId:0},resolve));
-  const popupRequest=(tabId,type,extra={})=>
-    new Promise(resolve=>listeners.message({type,tabId,...extra},{},resolve));
+  const popupRequest=(tabId,type,extra={},url='chrome-extension://test-extension/popup.html')=>
+    new Promise(resolve=>listeners.message({type,tabId,...extra},{url},resolve));
   const start=tabId=>popupRequest(tabId,'network:start',{profile:{
     name:'Same-Agent',role:'Developer',purpose:'Testing',description:'',
   }});
   const tick=async()=>{
     for(let i=0;i<12;i++)await new Promise(resolve=>setImmediate(resolve));
   };
-  return {data,tabs,sockets,events,context,request,popupRequest,start,tick,
+  return {data,tabs,sockets,events,context,request,popupRequest,start,tick,queueArms,sessionData,
+    queueRequest:(id,type,extra={})=>popupRequest(id,type,extra,'chrome-extension://test-extension/queue.html'),
+    queueTick:(id,armId=queueArms.get(id),documentId='doc-'+id)=>
+      new Promise(resolve=>listeners.message({type:'queue:tick',armId},
+        {tab:tabs.get(id),frameId:0,url:tabs.get(id).url,documentId},resolve)),
+    reload:async id=>{queueArms.delete(id);listeners.updated(id,{status:'loading'});await tick();},
+
     get storageAccessLevel(){return storageAccessLevel;},
     close:async tabId=>{
       tabs.delete(tabId);listeners.removed(tabId);await tick();
@@ -1900,6 +1929,7 @@ test('pending migration blocks mutation and exposes status only to trusted popup
     ['network:unlink',{}],
     ['network:set-server',{server:'http://127.0.0.1:8999'}],
     ['network:repeat-bootstrap',{}],
+    ['network:copy-bootstrap',{expectedAgentId:'uuid-identity-1',expectedChatUrl:PLAIN}],
     ['network:start',{profile:{
       name:'Same-Agent',role:'Developer',purpose:'Testing',description:'',
     }}],
@@ -2418,6 +2448,51 @@ test('new ChatGPT agent requires admin-token; no identity is created otherwise',
   assert.equal(h.events.filter(e=>e.type==='agent:send').length,0);
 });
 
+test('copy bootstrap is popup-only, uses current binding, and never sends or marks introduced',async()=>{
+  const h=networkHarness({initialBusyProbes:100});
+  await h.start(10);
+  const expected={expectedAgentId:'uuid-identity-1',expectedChatUrl:PLAIN};
+  const denied=await h.request(10,'network:copy-bootstrap',expected);
+  assert.equal(denied.ok,false);
+  assert.equal('text' in denied,false);
+  const otherPage=await h.popupRequest(10,'network:copy-bootstrap',expected,
+    'chrome-extension://test-extension/other.html');
+  assert.equal(otherPage.ok,false);
+  assert.equal('text' in otherPage,false);
+  const wrong=await h.popupRequest(10,'network:copy-bootstrap',{
+    ...expected,expectedChatUrl:OTHER,
+  });
+  assert.equal(wrong.ok,false);
+  assert.equal('text' in wrong,false);
+  const result=await h.popupRequest(10,'network:copy-bootstrap',expected);
+  assert.equal(result.ok,true,result.error);
+  assert.match(result.text,/agent_id: uuid-identity-1/);
+  assert.match(result.text,/token: PRIVATE_AGENT_SECRET/);
+  assert.match(result.text,/read_instructions\(agent_id, token\)/);
+  assert.equal(result.text.includes(ADMIN_TEST_TOKEN),false);
+  assert.equal(h.data.agentsByChat[PLAIN].identityIntroduced,false);
+  assert.equal(h.events.filter(e=>e.type==='agent:send').length,0);
+});
+
+test('copy bootstrap after migration uses new token and context restoration',async()=>{
+  const h=networkHarness({urls:[PROJECT,OTHER]});
+  await h.start(10);
+  const preview=await h.popupRequest(11,'network:migration-preview',{name:'Same-Agent'});
+  const moved=await h.popupRequest(11,'network:migrate',{
+    agentId:preview.agentId,fromChatUrl:preview.fromChatUrl,
+    expectedDestination:preview.toChatUrl,
+  });
+  assert.equal(moved.ok,true,moved.error);
+  const result=await h.popupRequest(11,'network:copy-bootstrap',{
+    expectedAgentId:preview.agentId,expectedChatUrl:OTHER,
+  });
+  assert.equal(result.ok,true,result.error);
+  assert.match(result.text,/token: FRESH_DEST_TOKEN_FOR_/);
+  assert.match(result.text,/read_context\(agent_id, token\)/);
+  assert.equal(h.data.agentsByChat[OTHER].identityIntroduced,false);
+  assert.equal(h.events.filter(e=>e.type==='agent:send').length,0);
+});
+
 test('manual identity reminder is available without an automatic Start bootstrap',async()=>{
   const h=networkHarness();
   const started=await h.start(10);
@@ -2590,4 +2665,40 @@ test('explicit server rebind requests fresh lease only after admin confirmation 
   assert.equal(requests.length,2);
   assert.equal(h.data.agentsByChat[OTHER].agentId,synced.agent_id);
   assert.equal(h.registrations,0);
+});
+
+test('background integrates tab-local queues with real queue engine and loading event',async()=>{
+  const h=networkHarness({urls:[PROJECT,OTHER],queueSupport:true});
+  const denied=await h.request(10,'queue:edit',{action:'add',text:'untrusted'});
+  assert.equal(denied.ok,false);
+  assert.equal((await h.queueRequest(10,'queue:edit',{action:'add',text:'first'})).ok,true);
+  assert.equal((await h.queueRequest(10,'queue:edit',{action:'add',text:'second'})).ok,true);
+  assert.equal((await h.queueRequest(11,'queue:edit',{action:'add',text:'other'})).ok,true);
+  const off=await h.queueRequest(10,'queue:status');
+  assert.equal(off.queue.enabled,false);
+  assert.equal(off.canEnable,true);
+  const enabled=await h.queueRequest(10,'queue:enable',{expectedUrl:PROJECT});
+  assert.equal(enabled.ok,true,enabled.error);
+  const oldArm=h.queueArms.get(10);
+  h.tabs.get(10).queueState='busy';await h.queueTick(10);
+  assert.equal(h.events.filter(e=>e.type==='agent:send').length,0);
+  h.tabs.get(10).queueState='idle';const sent=await h.queueTick(10);
+  assert.equal(sent.ok,true,sent.error);
+  const sends=h.events.filter(e=>e.type==='agent:send');
+  assert.equal(sends.length,1);
+  assert.equal(sends[0].body.text,'first');
+  assert.equal(sends[0].options.documentId,'doc-10');
+  await h.queueTick(10);assert.equal(h.events.filter(e=>e.type==='agent:send').length,1);
+  h.tabs.get(10).queueState='busy';await h.queueTick(10);
+  assert.equal((await h.queueRequest(10,'queue:status')).queue.items[0].text,'second');
+  await h.reload(10);
+  h.tabs.get(10).queueState='idle';
+  const after=await h.queueRequest(10,'queue:status');
+  assert.equal(after.queue.enabled,false);
+  assert.deepEqual(Array.from(after.queue.items,i=>i.text),['second']);
+  await h.queueTick(10,oldArm,'new-doc');
+  assert.equal(h.events.filter(e=>e.type==='agent:send').length,1);
+  const other=await h.queueRequest(11,'queue:status');
+  assert.equal(other.queue.enabled,false);
+  assert.equal(other.queue.items[0].text,'other');
 });

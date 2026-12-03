@@ -82,6 +82,8 @@
       '    </div>',
       '    <div class="task"><span class="task-label">Задача</span>',
       '      <span id="task" class="task-text">—</span></div>',
+      '    <div id="jobs-row" class="jobs-section" hidden><div class="section-label">АКТИВНЫЕ JOBS</div>',
+      '      <div id="jobs" class="job-list"></div></div>',
       '    <div class="signals">',
       '      <div class="signal">MCP <strong id="mcp">—</strong></div>',
       '      <div class="signal">PUSH <strong id="push">—</strong></div>',
@@ -450,6 +452,9 @@
     message('in',status?.lastInbound);
     text('task',status?.task || 'Нет задачи',status?.task || '');
     text('task-state',status ? labels[status.taskStatus] || status.taskStatus : '—');
+    const count=AgentNetworkStatus.renderActiveJobs(el('jobs'),status?.jobs,
+      status?.serverNow??Date.now()/1000,document);
+    el('jobs-row').hidden=!count;
     const push=el('push');
     push.textContent=data.connected
       ? (labels[status?.adapter?.state] || status?.adapter?.state || 'Online')

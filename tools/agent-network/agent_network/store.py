@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 from .mcp_debug import is_secret_field, redact
+from .jobs import JobsMixin, SCHEMA as JOB_SCHEMA
 
 
 
@@ -50,7 +51,7 @@ def public_agent(row: sqlite3.Row, *, present: bool = False, active_window: floa
     return data
 
 
-class Store:
+class Store(JobsMixin):
     def __init__(self, path: str | Path):
         path = str(path)
         if path != ":memory:":
@@ -186,6 +187,14 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS subnotes_parent ON subnotes(note_id);
             """)
+            self.db.executescript(JOB_SCHEMA)
+            # Pre-timing jobs did not persist their original timeout. NULL
+            # plus timeout_known=0 deliberately means unknown, not unlimited.
+            job_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(command_jobs)")}
+            if "timeout_seconds" not in job_columns:
+                self.db.execute("ALTER TABLE command_jobs ADD COLUMN timeout_seconds REAL")
+            if "timeout_known" not in job_columns:
+                self.db.execute("ALTER TABLE command_jobs ADD COLUMN timeout_known INTEGER NOT NULL DEFAULT 0")
             chat_columns = {row["name"] for row in self.db.execute(
                 "PRAGMA table_info(agent_chat_tokens)")}
             if "chat_url" not in chat_columns:
@@ -475,6 +484,7 @@ class Store:
             }
             for agent in agents:
                 agent["pending_messages"] = pending.get(agent["agent_id"], 0)
+                agent["jobs"] = self.jobs_for_owner(agent["agent_id"])
 
             channels = [dict(r) for r in self.db.execute(
                 "SELECT c.channel_id, c.agent_id, a.name AS agent_name, c.kind,"
@@ -526,6 +536,7 @@ class Store:
         with self.lock:
             own = self.verify(agent_id, token)
             result = self._public(own, present=agent_id in (present_ids or set()))
+            result["jobs"] = self.jobs_for_owner(agent_id)
             result["pending_messages"] = self.db.execute(
                 "SELECT count(*) FROM messages WHERE recipient_id=? "
                 "AND status='pending' AND created_at>? "

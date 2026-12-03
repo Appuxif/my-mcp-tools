@@ -8,9 +8,10 @@ const code = fs.readFileSync(path.join(__dirname, '..', 'extension', 'content.js
 
 function chat({
   attached=false,fileSelected=false,attachAfterInsert=false,text='',
-  url='https://chatgpt.com/c/test'
+  url='https://chatgpt.com/c/test',authorize=async()=>({ok:true,allowed:true})
 }={}) {
-  let listener, clicks=0;
+  let listener, clicks=0,pagehide;
+  const timers=new Map();let timerId=0;
   const tray={childElementCount:attached ? 1 : 0, textContent:''};
   const file={files:fileSelected ? [{name:'private.pdf'}] : []};
   const form={
@@ -40,22 +41,26 @@ function chat({
       },
       querySelectorAll() {return [];},
       createRange(){return {selectNodeContents(){}};},
-      execCommand(){if(attachAfterInsert) tray.childElementCount=1;input.innerText='Wake';return true;},
+      execCommand(_command,_flag,value){if(attachAfterInsert) tray.childElementCount=1;input.innerText=value;return true;},
     },
-    chrome:{runtime:{onMessage:{addListener(fn){listener=fn;}}}},
+    chrome:{runtime:{onMessage:{addListener(fn){listener=fn;}},sendMessage:authorize}},
     getSelection(){return selection;},
     HTMLTextAreaElement:class {},
     HTMLInputElement:class {},
     Event:class {},
     InputEvent:class {},
     setTimeout,
+    setInterval(fn){timers.set(++timerId,fn);return timerId;},
+    clearInterval(id){timers.delete(id);},
+    addEventListener(name,fn){if(name==='pagehide')pagehide=fn;},
     Promise,
   };
   globals.globalThis=globals;
   vm.runInNewContext(code,globals);
   const run=message => new Promise(resolve => listener(message,null,resolve));
   return {
-    run,clicks:()=>clicks,
+    run,clicks:()=>clicks,hide:()=>pagehide?.(),
+    changeText:value=>{input.innerText=value;},
     unrelated(messageType){
       let responded=false;
       const accepted=listener({type:messageType},null,()=>{responded=true;});
@@ -151,5 +156,39 @@ test('project new-chat landing preserves an existing draft and never sends migra
   const result=await page.run({type:'agent:send',text:'Bootstrap',url,allowNewChat:true});
   assert.equal(result.ok,false);
   assert.match(result.error,/draft.*composer contains user text/i);
+  assert.equal(page.clicks(),0);
+});
+
+test('queued message requires a live explicit arm and final permission',async()=>{
+  const url='https://chatgpt.com/c/test';
+  const page=chat({url});
+  const msg={type:'agent:send',url,text:'First\nSecond',queueArmId:'arm-1',flightId:'item'};
+  assert.equal((await page.run(msg)).ok,false);
+  assert.equal((await page.run({type:'agent:queue-arm',url,armId:'arm-1'})).ok,true);
+  assert.equal((await page.run(msg)).ok,true);
+  assert.equal(page.clicks(),1);
+  page.hide();
+  assert.equal((await page.run({type:'agent:queue-state'})).armId,null);
+  assert.equal((await page.run(msg)).ok,false);
+  assert.equal(page.clicks(),1);
+});
+test('queue permission denial leaves editor untouched by submit',async()=>{
+  const url='https://chatgpt.com/c/test';
+  const page=chat({url,authorize:async()=>({ok:true,allowed:false})});
+  await page.run({type:'agent:queue-arm',url,armId:'arm'});
+  const result=await page.run({type:'agent:send',url,text:'Wake',queueArmId:'arm',flightId:'item'});
+  assert.equal(result.ok,false);
+  assert.equal(result.notSubmitted,true);
+  assert.equal(page.clicks(),0);
+});
+test('a user draft edit during queue authorization prevents submitting changed text',async()=>{
+  const url='https://chatgpt.com/c/test';
+  let release,entered;
+  const gate=new Promise(r=>release=r),ready=new Promise(r=>entered=r);
+  const page=chat({url,authorize:async()=>{entered();await gate;return {ok:true,allowed:true};}});
+  await page.run({type:'agent:queue-arm',url,armId:'arm'});
+  const sending=page.run({type:'agent:send',url,text:'Wake',queueArmId:'arm',flightId:'item'});
+  await ready;page.changeText('my draft');release();
+  assert.equal((await sending).ok,false);
   assert.equal(page.clicks(),0);
 });

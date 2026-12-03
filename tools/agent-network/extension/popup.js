@@ -3,6 +3,7 @@ const fields = ['name', 'role', 'purpose', 'description'];
 let tabId;
 let knownAgents=[];
 let ownAgent=null;
+let canCopyBootstrap=false;
 let confirmedPreview=null;
 let adminReady=false;
 let selectedTeams=[];
@@ -100,6 +101,24 @@ async function request(type, extra = {}) {
   if (!response?.ok) throw Error(response?.error || 'Ошибка расширения');
   return response;
 }
+let jobsRequest=0;
+let jobsRefreshing=0;
+async function refreshJobs() {
+  const generation=++jobsRequest;
+  $('jobs-section').hidden=!ownAgent?.agentId;
+  if(!ownAgent?.agentId){$('jobs-list').textContent='';return;}
+  const aid=ownAgent.agentId;
+  jobsRefreshing++;
+  try {
+    const r=await request('network:jobs');
+    if(generation!==jobsRequest||ownAgent?.agentId!==aid)return;
+    const list=$('jobs-list');
+    const count=AgentNetworkStatus.renderActiveJobs(list,r.jobs,
+      r.serverNow??Date.now()/1000,document);
+    if(!count)list.textContent='Нет выполняющихся Jobs';
+  }catch{if(generation===jobsRequest&&ownAgent?.agentId===aid)$('jobs-list').textContent='Статус Jobs недоступен';}
+  finally{jobsRefreshing--;}
+}
 async function refreshSchedule() {
   const section=$('schedule-section');
   section.hidden=!ownAgent?.agentId;
@@ -122,6 +141,9 @@ async function refresh() {
     $('show-hud').disabled = !s.entry;
     $('unlink').disabled = !s.entry || !!s.pendingTransfer;
     $('repeat-bootstrap').disabled = !s.entry;
+    canCopyBootstrap=!!s.entry?.agentId && !!s.entry?.chatUrl &&
+      !s.pendingTransfer && !!s.entry?.bootstrapDone;
+    $('copy-bootstrap').disabled=!canCopyBootstrap;
     $('cancel-deferred').hidden = !s.deferredBinding ||
       s.deferredBinding.state==='processing';
     $('cancel-deferred').textContent =
@@ -188,6 +210,7 @@ async function refresh() {
         : 'Этот чат пока не привязан к агенту. Выбери существующего по имени для переноса или создай нового.');
     await refreshAdmin();
     await refreshSchedule();
+    await refreshJobs();
   } catch (e) { show(String(e.message || e)); }
 }
 function parseServer(raw) {
@@ -218,6 +241,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     show('Не удалось определить активную вкладку.');
     return;
   }
+  $('jobs-refresh').addEventListener('click',refreshJobs);
+  setInterval(()=>{if(ownAgent?.agentId&&!jobsRefreshing)void refreshJobs();},5000);
   $('refresh-agents').addEventListener('click',async()=>{
     $('refresh-agents').disabled=true;
     try { await refresh(); }
@@ -484,6 +509,24 @@ document.addEventListener('DOMContentLoaded', async () => {
       show('Ошибка обновления токена: '+String(error.message||error));
     } finally {
       $('agent-token-apply').disabled=false;
+    }
+  });
+  $('copy-bootstrap').addEventListener('click', async () => {
+    if(!canCopyBootstrap || !ownAgent?.agentId)return;
+    $('copy-bootstrap').disabled=true;
+    try {
+      const result=await request('network:copy-bootstrap',{
+        expectedAgentId:ownAgent.agentId,expectedChatUrl:ownAgent.chatUrl,
+      });
+      if(typeof result.text!=='string' || !result.text)
+        throw Error('Пустые инструкции');
+      await navigator.clipboard.writeText(result.text);
+      show('Инструкции скопированы. Текст содержит приватный токен агента.');
+    } catch(error) {
+      // Do not expose clipboard content or credentials in status/error output.
+      show('Не удалось скопировать инструкции. Проверьте привязку и доступ к буферу обмена.');
+    } finally {
+      $('copy-bootstrap').disabled=!canCopyBootstrap;
     }
   });
   $('repeat-bootstrap').addEventListener('click', async () => {

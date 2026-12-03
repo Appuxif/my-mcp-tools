@@ -46,6 +46,11 @@
       role: agent.role || '',
       task: agent.current_task || '',
       taskStatus: agent.task_status || 'idle',
+      jobs: activeJobs(agent.jobs).map(j=>({
+        name:j.name,status:j.status,exitCode:j.exit_code,
+        createdAt:j.created_at,finishedAt:j.finished_at,
+        timeoutKnown:j.timeout_known===true,timeoutSeconds:j.timeout_seconds??null,deadlineAt:j.deadline_at??null,
+      })),
       online: !!agent.online,
       activeMcp: !!agent.active_mcp,
       lastMcp: Number(agent.last_mcp_activity) || null,
@@ -78,7 +83,69 @@
     return Math.floor(seconds / 86400) + ' д';
   }
 
-  const api = {summarize, ago, latestInteraction};
+  function duration(seconds, exact=false) {
+    if (!Number.isFinite(seconds)) return '—';
+    const value=Math.max(0,seconds);
+    if (exact && value<60) return String(value)+' сек';
+    const n=Math.floor(value);
+    if(n<60)return n+' сек';
+    const minutes=Math.floor(n/60);
+    const remainder=exact?Math.round((value-minutes*60)*1000)/1000:n%60;
+    if(n<3600)return minutes+' мин '+remainder+' сек';
+    return Math.floor(n/3600)+' ч '+Math.floor(n%3600/60)+' мин '+remainder+' сек';
+  }
+  function timestamp(seconds) {
+    if(!Number.isFinite(seconds))return '—';
+    const date=new Date(seconds*1000);
+    return Number.isFinite(date.getTime())?date.toLocaleString('ru-RU'):'—';
+  }
+  function jobTiming(job, now=Date.now()/1000) {
+    const end=job.finishedAt??(job.status==='running'?now:null);
+    const elapsed=Number.isFinite(end)&&Number.isFinite(job.createdAt)
+      ? duration(end-job.createdAt):'—';
+    const known=job.timeoutKnown===true;
+    return {
+      start:timestamp(job.createdAt),
+      elapsed,
+      timeout:!known?'Неизвестно':job.timeoutSeconds==null?'Без ограничения':duration(job.timeoutSeconds,true),
+      deadline:timestamp(job.deadlineAt),
+    };
+  }
+  function activeJobs(jobs) {
+    return Array.isArray(jobs)?jobs.filter(job=>job?.status==='running'):[];
+  }
+  // Render actual block elements, not whitespace-sensitive text. Shared by
+  // popup and shadow HUD. Job names are untrusted and only use textContent.
+  function renderActiveJobs(container, jobs, now, doc) {
+    const active=activeJobs(jobs);
+    const scroll=container.scrollTop;
+    const add=(parent,tag,className,value)=>{
+      const node=doc.createElement(tag);
+      node.className=className;
+      node.textContent=value;
+      parent.append(node);
+      return node;
+    };
+    container.replaceChildren();
+    for(const job of active) {
+      const timing=jobTiming(job,now);
+      const card=add(container,'div','job-card','');
+      add(card,'div','job-name',String(job.name||'Команда'));
+      add(card,'div','job-running','Выполняется');
+      const details=add(card,'div','job-details','');
+      for(const [label,value] of [
+        ['Запуск',timing.start],['Длительность',timing.elapsed],
+        ['Таймаут',timing.timeout],['Дедлайн',timing.deadline]
+      ]) {
+        add(details,'span','job-label',label);
+        add(details,'span','job-value',value);
+      }
+    }
+    if(Number.isFinite(scroll))container.scrollTop=scroll;
+    return active.length;
+  }
+
+  const api = {summarize, ago, latestInteraction, jobTiming, activeJobs, renderActiveJobs};
   globalThis.AgentNetworkStatus = api;
   if (typeof module !== 'undefined') module.exports = api;
 })();

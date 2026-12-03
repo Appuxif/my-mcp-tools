@@ -1,6 +1,6 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {summarize, ago, latestInteraction} = require('../extension/agent-status.js');
+const {summarize, ago, latestInteraction, jobTiming} = require('../extension/agent-status.js');
 
 const snapshot = {
   agents: [
@@ -93,4 +93,34 @@ test('time labels are relative and safely handle null timestamps',()=>{
   assert.equal(ago(100,100),'сейчас');
   assert.equal(ago(100,3700),'1 ч');
   assert.equal(ago(100,86400+100),'1 д');
+});
+
+test('job timing preserves start, timeout, deadline and frozen terminal duration',()=>{
+  const data=summarize({agents:[{agent_id:'a',jobs:[
+    {name:'running',status:'running',created_at:100,timeout_known:true,timeout_seconds:180.5,deadline_at:280.5},
+    {name:'done',status:'succeeded',created_at:100,finished_at:115,timeout_known:true,timeout_seconds:null},
+    {name:'legacy',status:'lost',created_at:100,finished_at:103}
+  ]}],server:{now:175}},'a');
+  assert.equal(data.jobs.length,1,'extension projection excludes terminal jobs');
+  const [run]=data.jobs;
+  const done={status:'succeeded',createdAt:100,finishedAt:115,timeoutKnown:true,timeoutSeconds:null};
+  const legacy={status:'lost',createdAt:100,finishedAt:103};
+  assert.equal(jobTiming(run,175).elapsed,'1 мин 15 сек');
+  assert.equal(jobTiming(run,175).start,new Date(100000).toLocaleString('ru-RU'));
+  assert.equal(jobTiming(run,175).timeout,'3 мин 0.5 сек');
+  assert.equal(jobTiming(run,175).deadline,new Date(280500).toLocaleString('ru-RU'));
+  assert.equal(jobTiming(done,1000).elapsed,'15 сек');
+  assert.equal(jobTiming(done,1000).timeout,'Без ограничения');
+  assert.equal(jobTiming(legacy,1000).timeout,'Неизвестно');
+  assert.equal(jobTiming(legacy,1000).deadline,'—');
+  assert.equal(jobTiming({...run,timeoutSeconds:.2},175).timeout,'0.2 сек');
+  assert.equal(jobTiming({status:'failed'},175).elapsed,'—');
+});
+
+test('activeJobs excludes every terminal state and malformed rows',()=>{
+  const {activeJobs}=require('../extension/agent-status.js');
+  const jobs=['running','succeeded','failed','cancelled','timed_out','lost','unknown']
+    .map(status=>({status}));
+  assert.deepEqual(activeJobs([...jobs,null,{}]),[jobs[0]]);
+  assert.deepEqual(activeJobs(undefined),[]);
 });

@@ -19,8 +19,8 @@ import uvicorn
 from .server import Config, create_app
 
 
-async def serve(*, host: str, port: int, database: str, inactive_seconds: float):
-    app = create_app(Config(database=database, inactive_seconds=inactive_seconds))
+async def serve(*, host: str, port: int, database: str, inactive_seconds: float, enable_local_jobs: bool = False):
+    app = create_app(Config(database=database, inactive_seconds=inactive_seconds, enable_local_jobs=enable_local_jobs))
     server = uvicorn.Server(uvicorn.Config(
         app, host=host, port=port, log_level="warning", access_log=False,
         lifespan="on",
@@ -81,13 +81,14 @@ def main():
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--db", default=str(Path(__file__).resolve().parents[1] / "data" / "agent-network.db"))
     parser.add_argument("--inactive-seconds", type=float, default=60.0)
+    parser.add_argument("--enable-local-jobs", action="store_true", help="Allow trusted stdio clients to launch local commands")
     opts = parser.parse_args()
     if opts.host not in ("127.0.0.1", "::1", "localhost"):
         parser.error("Only loopback is allowed. Use a protected reverse proxy for remote adapters.")
     logging.basicConfig(level=logging.WARNING, stream=__import__("sys").stderr)
     asyncio.run(serve(
         host=opts.host, port=opts.port, database=opts.db,
-        inactive_seconds=opts.inactive_seconds,
+        inactive_seconds=opts.inactive_seconds, enable_local_jobs=opts.enable_local_jobs,
     ))
 
 

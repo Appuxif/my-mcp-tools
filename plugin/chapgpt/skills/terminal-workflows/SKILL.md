@@ -3,7 +3,7 @@ name: terminal-workflows
 description: Safely inspect and modify local files, run commands and tests, manage bounded processes, and automate project workflows through Terminal MCP on Ubuntu/macOS. Use for repository work, shell scripts, Python builds/tests, process inspection, Blender headless tasks, and diagnostics, while preserving existing user files and sessions.
 compatibility: My MCP Tools hub connected to a Terminal MCP server; Linux/macOS command details depend on host.
 metadata:
-  version: "1.0.1"
+  version: "1.0.3"
 ---
 
 # Terminal workflows
@@ -84,7 +84,24 @@ continue with Terminal without making IDE setup a prerequisite.
 
 **Read → edit → verify:** inspect scoped file → apply minimal patch → inspect diff → run test → report.
 
-**Long-running process:** start with `run_command` → poll `get_process_status` → inspect output/exit code → clean up using `kill_process` only when necessary and after confirming ownership.
+**Long-running process:** if the local Agent Network advertises the optional
+`run_job` tool and your existing agent has a working PUSH adapter, prefer
+it for long non-interactive commands. It returns a job ID/log path promptly
+and notifies you through the inbox on any terminal outcome; finish the turn
+instead of polling. See [Agent Network Jobs](../agent-network/SKILL.md#long-running-local-commands--jobs).
+Otherwise use `run_command` → bounded `get_process_status` → inspect output/exit
+code → clean up using `kill_process` only when necessary and after confirming ownership.
+
+**Batch long commands into one Job:** when only the combined result matters,
+pass one Bash script to `run_job(command=...)`. Chain dependent steps with
+`&&`; for independent checks that must all run, preserve failures explicitly.
+For parallel steps use `&`, save each `$!`, and `wait "$pid"` for every child,
+collecting exit codes even when some fail. Return a nonzero aggregate exit
+code if any required step fails. For pipelines use `set -o pipefail`.
+Do not detach children or forget a wait; keep separate logs for parallel
+checks, avoid shared-resource conflicts, and choose an overall timeout.
+One Job means one terminal inbox notification, rather than one per command.
+See [tested Bash patterns](../agent-network/SKILL.md#combine-commands-into-one-job-one-completion-notification).
 
 **Python project:** identify interpreter/venv, build system and runtime → run tests using the project's interpreter → avoid global `pip` installation. Preserve lockfiles unless dependencies changed intentionally.
 

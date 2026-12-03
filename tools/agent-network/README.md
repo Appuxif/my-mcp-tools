@@ -490,7 +490,73 @@ Do not expose this administrator-only feature through a public proxy.
 - The tool duration measures the handler's execution on this server,
   **not** end-to-end network, model inference or client/UI latency.
 
+## Local asynchronous command Jobs (optional)
+
+For trusted agents working on the same Ubuntu/macOS host as Agent Network,
+enable the three optional native MCP tools by appending
+`--enable-local-jobs` to the existing `python -m agent_network.stdio` arguments
+in the private `config/mcp.json`. Restart the MCP server and refresh tool
+discovery. The default server still exposes only the 15 communication tools;
+HTTP MCP calls cannot execute or manage local commands even when Jobs are enabled.
+No standalone CLI, HTTP job-registration API or additional package is needed.
+
+| Tool | Arguments |
+|---|---|
+| `run_job` | `agent_id`, `token`, `command` (Bash string); optional `cwd`, `name`, `timeout` (seconds) |
+| `get_job` | `agent_id`, `token`, `job_id` |
+| `cancel_job` | `agent_id`, `token`, `job_id` |
+
+Use Terminal MCP for short commands and interactive operations; use
+`run_job` for long tests/builds/automation. Set an explicit working directory,
+a descriptive name and a reasonable timeout. The call registers the job and
+starts a supervised subprocess, then returns its ID and absolute log path.
+It does not wait for completion. Do not put tokens or secrets in shell
+arguments, labels or paths. Standard input is closed; stdout and stderr
+are combined in a private local log next to the database, under
+`jobs/<job_id>/output.log`. Read that log with Terminal MCP.
+
+To batch multiple commands into one completion notification, pass one
+compound Bash script to `run_job`: use `&&` for dependent commands, or
+start independent commands with `&`, capture their PIDs, wait for all of
+them and return an aggregate exit code. Keep child processes in the
+supervised group, with separate logs for parallel steps. The Job timeout
+covers the whole script. See the
+[Agent Network skill examples](../../skills/agent-network/SKILL.md#combine-commands-into-one-job-one-completion-notification).
+There is no native job-group scheduler or per-child status tracking.
+
+When the job reaches any terminal state (`succeeded`, `failed`, `cancelled`,
+`timed_out`, or `lost`), its status and one self-addressed inbox notification
+are written in a single SQLite transaction. The existing PUSH adapter wakes
+the owner under its normal inactivity, cooldown and idle-state rules.
+No worker heartbeat changes the agent's MCP activity or main task status.
+After a wake, read and ACK the completion message, call `get_job` with its ID,
+and inspect the local log. A launch whose MCP reply was lost must not be
+blindly replayed: check the dashboard first. Cancellation is a request,
+not proof of completion; wait for the terminal result.
+
+The Basic-protected Dashboard shows a Jobs overview across all agents and
+Jobs for the selected agent in its inspector. The owner's Chrome popup/HUD
+shows only its own running Jobs in individual cards, independently of task status. Terminal history remains available in the Dashboard. Calls to all three Jobs MCP
+tools appear in the standard tool history, with credentials redacted and
+internal MCP Context excluded. Existing jobs have no retroactive audit rows. New jobs persist their configured timeout, and the API derives a nominal deadline from registration time. UI timestamps use the browser timezone; active duration updates from server snapshots. On Linux the timeout budget uses suspend-aware `CLOCK_BOOTTIME`, so laptop sleep counts toward it and overdue jobs are terminated after resume. Other POSIX platforms without this clock fall back to the ordinary monotonic clock (which may exclude suspend). The displayed deadline is nominal wall time: clock changes do not alter the actual elapsed-time budget. Termination may take a polling interval plus the existing one-second signal grace period after expiry/resume; neither is a hard real-time guarantee. Older records without saved timeout metadata display unknown, not unlimited. Job metadata is retained for
+seven days (up to 200 recent entries per agent in views), while ordinary
+inbox messages retain the existing 24-hour TTL. Local output logs remain
+on disk until removed by the operator. At most 100 commands run concurrently
+per server. The supervisor cancels its active jobs on normal server shutdown.
+After a hard crash, unreconciled jobs are marked `lost` on server startup
+and notify the owner; an orphaned local subprocess may still exist, so
+inspect the machine before retrying. Cancellation/timeout signal the command's
+process group, not deliberately detached descendants.
+
+**Trust boundary:** this is explicitly enabled local command execution with
+the permissions of the Agent Network OS user, not a sandbox. Enable it only
+on the private trusted stdio connector. The worker strips credential-like
+environment variables and does not pass agent credentials to the child.
+No remote job executor or process migration is implemented.
+
 ## ChatGPT extension
+
+Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
 
 1. In Chrome, open `chrome://extensions`, enable Developer mode, then
    **Load unpacked** → `tools/agent-network/extension`.
@@ -510,6 +576,13 @@ Do not expose this administrator-only feature through a public proxy.
    The first actual server PUSH (or scheduled wake) includes the agent ID,
    scoped token and introduction with permanent instructions. The button
    **Отправить инструкции агенту** sends the introduction on demand.
+   **Копировать инструкции** copies the same bootstrap (including the current
+   scoped token and migration-specific context restoration, if applicable)
+   to the clipboard from the trusted extension popup. It does not send a
+   message, require an idle composer, or mark the identity as introduced.
+   Copying is unavailable during a pending transfer or without a binding.
+   Treat the clipboard text as private; do not paste it into unrelated chats.
+   The extension requests clipboardWrite, not clipboardRead, for this action.
    Administrator credentials and queued message bodies are never included
    in the ChatGPT messages.
 
@@ -942,3 +1015,33 @@ node --check extension/content.js
 ```
 
 The included tests exercise real FastAPI routes, native MCP initialization/tool discovery, WebSocket wake delivery, durable SQLite, token authorization, idempotency and Chrome request-classification logic. Live wake/UI behavior still requires loading the extension into Chrome; installing an extension is a user action.
+
+### Deferred messages (tab-local queue)
+
+Open **Отложенные сообщения** from the extension popup. Each browser tab
+has its own queue of up to 100 plain-text messages, independent of Agent
+Network bindings. Add, edit, delete, or reorder them using the arrow buttons.
+The **Автоматическая отправка** checkbox is off by default. Queue editing
+works when sending is disabled.
+
+Enabling requires an existing ChatGPT conversation and an explicit user action.
+The content script checks the armed document, DOM generation state, and
+completion-request metadata; it sends the original text using the normal
+composer, one message per completed turn. Drafts, attachments, and unknown
+chat state block submission. An in-flight queued turn blocks competing
+extension sends for the same conversation. Immediately before clicking Send,
+the document must obtain permission from the service worker again.
+
+Reloading the tab or navigating to another conversation disarms the queue;
+the remaining messages stay in the tab's Chrome session storage. Manually
+enable again for the current conversation. Closing the tab deletes its queue.
+Session storage survives MV3 worker restarts and page reloads, not a browser
+restart or extension reload. There is no automatic queue migration to another
+tab. Hidden-tab timer throttling may delay polling. A blank chat can hold
+messages but must have an existing conversation ID before sending is enabled.
+
+If a submit acknowledgement is lost, or no new turn can be confirmed within
+30 seconds, the queue pauses with that message marked uncertain. Verify the
+chat before deleting it or explicitly confirming a retry. This prevents a
+silent duplicate after an ambiguous UI submission. No server API is used
+to send queue messages; actual UI/network behavior may vary as ChatGPT changes.
