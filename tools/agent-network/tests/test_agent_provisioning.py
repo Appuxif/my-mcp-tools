@@ -138,6 +138,7 @@ class AgentProvisioningTests(unittest.TestCase):
         names={t["name"] for t in tools.json()["result"]["tools"]}
         self.assertEqual(names,{
             "list_agents","send_message","get_messages","ack_message",
+            "list_scheduled_messages","cancel_scheduled_message",
             "update_task","heartbeat","save_context","read_context","read_instructions",
             "create_note","add_to_note","update_subnote",
             "remove_from_note","finalize_note","read_note",

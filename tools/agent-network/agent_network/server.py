@@ -11,6 +11,8 @@ import binascii
 import contextlib
 import functools
 import inspect
+import json
+import math
 import os
 import re
 import secrets
@@ -155,6 +157,7 @@ class Broker:
     async def start(self):
         self.store.disconnect_all_channels()
         self.run_maintenance()
+        self.store.promote_scheduled()
         self.worker = asyncio.create_task(self.loop(), name="agent-network-wake")
 
     def run_maintenance(self):
@@ -380,9 +383,25 @@ def create_app(config: Config | None = None) -> FastAPI:
     @mcp.tool()
     @audit
     def send_message(agent_id: str, token: str, to: str, text: str,
-                     task_id: str = "", client_message_id: str = "") -> dict:
-        """Durably send a direct message. Client message ID deduplicates retries."""
-        return store.send(agent_id, token, to, text, task_id, client_message_id)
+                     task_id: str = "", client_message_id: str = "",
+                     delay_seconds: float | None = None, deliver_at: str | None = None) -> dict:
+        """Send now or schedule delivery: delay_seconds or timezone-aware ISO 8601
+        deliver_at (mutually exclusive, future, max 30 days). Same client_message_id
+        and arguments deduplicate retries, including scheduled sends."""
+        return store.send(agent_id, token, to, text, task_id, client_message_id,
+                          delay_seconds=delay_seconds, deliver_at=deliver_at)
+
+    @mcp.tool()
+    @audit
+    def list_scheduled_messages(agent_id: str, token: str) -> list[dict]:
+        """List your own outgoing scheduled messages, including self-reminders."""
+        return store.list_scheduled_messages(agent_id, token)
+
+    @mcp.tool()
+    @audit
+    def cancel_scheduled_message(agent_id: str, token: str, message_id: str) -> dict:
+        """Cancel your own future scheduled message. Cannot recall due messages."""
+        return store.cancel_scheduled_message(message_id, agent_id=agent_id, token=token)
 
     @mcp.tool()
     @audit
@@ -480,21 +499,9 @@ def create_app(config: Config | None = None) -> FastAPI:
     if runner is not None:
         def require_local_transport(ctx: Context):
             # Explicit operator opt-in, and only the trusted local stdio
-            # connector can execute commands. HTTP MCP remains messaging-only.
+            # connector can inspect/cancel jobs. HTTP MCP remains messaging-only.
             if ctx.request_context.request is not None:
                 raise PermissionError("Local jobs are available through stdio only")
-
-        @mcp.tool()
-        @audit
-        def run_job(agent_id: str, token: str, command: str, ctx: Context,
-                    cwd: str = "", name: str = "", timeout: float | None = None) -> dict:
-            """Start a local Bash command asynchronously. timeout is in seconds.
-            Returns a job ID and log path. Every terminal outcome creates an inbox
-            notification. Do not poll or rerun; wait for normal Agent Network PUSH.
-            Do not include credentials in command/name/cwd."""
-            require_local_transport(ctx)
-            store.touch_mcp(agent_id, token)
-            return runner.run(agent_id, token, command, cwd, name, timeout)
 
         @mcp.tool()
         @audit
@@ -526,9 +533,9 @@ def create_app(config: Config | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         async with mcp.session_manager.run():
-            store.recover_jobs()
-            await broker.start()
             try:
+                store.recover_jobs()
+                await broker.start()
                 yield
             finally:
                 if runner is not None:
@@ -571,8 +578,8 @@ def create_app(config: Config | None = None) -> FastAPI:
         except (ValueError, UnicodeError, binascii.Error):
             return False
         return (
-            secrets.compare_digest(username, "admin")
-            and secrets.compare_digest(password, admin_token)
+            secrets.compare_digest(username.encode("utf-8"), b"admin")
+            and secrets.compare_digest(password.encode("utf-8"), admin_token.encode("utf-8"))
         )
 
     @app.middleware("http")
@@ -682,6 +689,14 @@ def create_app(config: Config | None = None) -> FastAPI:
         return JSONResponse(store.message_history(page=page),
                             headers={"Cache-Control": "no-store"})
 
+    @app.delete("/api/v1/dashboard/scheduled-messages/{message_id}")
+    def dashboard_cancel_scheduled_message(message_id: str, req: Request) -> dict:
+        require_dashboard_admin(req)
+        try:
+            return store.cancel_scheduled_message(message_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.get("/api/v1/dashboard/tool-history/{call_id}")
     def dashboard_tool_call_detail(call_id: int, req: Request) -> JSONResponse:
         """Basic-protected read-only MCP call arguments (credentials redacted)."""
@@ -722,6 +737,91 @@ def create_app(config: Config | None = None) -> FastAPI:
                 401, "Administrator authentication required",
                 headers={"WWW-Authenticate":'Basic realm="Agent Network Dashboard"'},
             )
+
+    @app.post("/api/v1/dashboard/jobs/{operation}")
+    async def local_job_operation(operation: str, req: Request) -> dict:
+        """Privileged local CLI endpoint, using existing Dashboard Basic auth."""
+        require_dashboard_admin(req)
+        if runner is None:
+            raise HTTPException(403, "Local jobs are disabled")
+        if operation not in ("run-job", "get-job", "cancel-job"):
+            raise HTTPException(404, "Unknown job operation")
+        if req.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            raise HTTPException(415, "JSON required")
+
+        # Bound request size; do not use validation errors that echo input.
+        raw = bytearray()
+        async for chunk in req.stream():
+            raw.extend(chunk)
+            if len(raw) > 1024 * 1024:
+                raise HTTPException(413, "Job request too large")
+        try:
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError("Invalid request")
+            expected = ({"agent_id", "command", "cwd", "name", "timeout"} if operation == "run-job"
+                        else {"agent_id", "job_id"})
+            if set(body) != expected:
+                raise ValueError("Invalid fields")
+
+            def field(key, limit, optional=False):
+                value = body[key]
+                if (not isinstance(value, str) or len(value) > limit or "\x00" in value
+                        or (not optional and not value.strip()) or admin_token in value):
+                    raise ValueError("Invalid field")
+                value.encode("utf-8")  # reject isolated Unicode surrogates
+                return value
+
+            agent_id = field("agent_id", 128)
+            if operation == "run-job":
+                command = field("command", 100000)
+                cwd = field("cwd", 4096)
+                name = field("name", 200, optional=True)
+                timeout = body["timeout"]
+                if (type(timeout) not in (int, float) or not math.isfinite(timeout)
+                        or timeout <= 0 or not os.path.isabs(cwd)):
+                    raise ValueError("Invalid timeout or cwd")
+            else:
+                job_id = field("job_id", 128)
+        except (ValueError, OverflowError, RecursionError):
+            raise HTTPException(400, "Invalid job request") from None
+
+        def execute():
+            started = time.perf_counter()
+            identity = ""
+            metadata = {}
+            status = "error"
+            try:
+                with store.lock:
+                    store._agent(agent_id)
+                identity = agent_id
+                if operation == "run-job":
+                    metadata = {"name": name, "timeout": timeout}
+                    job = runner.admin_run(agent_id, admin_token, command, cwd, name, timeout)
+                elif operation == "cancel-job":
+                    job = runner.admin_cancel(agent_id, job_id)
+                else:
+                    job = store.admin_get_job(agent_id, job_id)
+                metadata["job_id"] = job["job_id"]
+                status = "ok"
+                return job
+            except PermissionError:
+                raise HTTPException(404, "Agent or job not found") from None
+            except (ValueError, OverflowError, OSError):
+                raise HTTPException(400, "Invalid job request, directory or limit") from None
+            except Exception:
+                logging.getLogger(__name__).error("Local CLI job operation failed")
+                raise HTTPException(500, "Job operation failed; check Dashboard before retrying") from None
+            finally:
+                try:
+                    store.record_tool_call(
+                        "cli." + operation.replace("-", "_"), status,
+                        (time.perf_counter() - started) * 1000,
+                        agent_id=identity, arguments=metadata)
+                except Exception:
+                    logging.getLogger(__name__).error("Could not record local CLI audit")
+
+        return await asyncio.to_thread(execute)
 
     @app.get("/api/v1/dashboard/teams")
     def dashboard_teams(req: Request) -> JSONResponse:

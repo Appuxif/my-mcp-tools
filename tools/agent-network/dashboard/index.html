@@ -158,6 +158,16 @@
       </div>
     </section>
 
+    <section class="panel jobs-panel" aria-label="Запланированные сообщения">
+      <div class="panel-heading"><div><div class="section-overline">SCHEDULED MESSAGES</div><h3>Запланированные сообщения</h3></div><span id="scheduled-count" class="counter">0</span></div>
+      <p class="audit-note">Сообщения будут добавлены во входящую очередь в указанное время. До доставки их можно отменить.</p>
+      <div id="scheduled-status" class="audit-note" role="status"></div>
+      <div class="table-scroll jobs-scroll"><table>
+        <thead><tr><th>ОТПРАВИТЕЛЬ</th><th>ПОЛУЧАТЕЛЬ</th><th>ДОСТАВКА</th><th>СООБЩЕНИЕ</th><th></th></tr></thead>
+        <tbody id="scheduled-body"><tr><td colspan="5" class="table-empty">Нет запланированных сообщений.</td></tr></tbody>
+      </table></div>
+    </section>
+
     <section class="panel notes-panel" aria-label="Временные записки агентов">
       <div class="panel-heading">
         <div><div class="section-overline">TEMPORARY NOTES · 48 HOURS</div><h3>Заметки агентов</h3></div>
@@ -448,6 +458,7 @@
 
   <script src="/dashboard-assets/graph-utils.js" defer></script>
   <script src="/dashboard-assets/dashboard-jobs.js" defer></script>
+  <script src="/dashboard-assets/dashboard-scheduled.js" defer></script>
   <script src="/dashboard-assets/dashboard.js" defer></script>
   <script src="/dashboard-assets/dashboard-registry.js" defer></script>
   <script src="/dashboard-assets/dashboard-interactions.js" defer></script>

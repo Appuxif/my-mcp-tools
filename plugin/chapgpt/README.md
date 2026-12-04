@@ -9,6 +9,7 @@ Agent Network и два опциональных workflow для PyCharm MCP.
 - `.app.json` — **исходная привязка зарегистрированного приложения** (не менять ID).
 - `.codex-plugin/plugin.json` — единственный манифест плагина.
 - `skills/` — семь скиллов и их локальные справочники.
+- `assets/logo.png` — логотип и иконка composer; копия `tools/agent-network/public/logo.png`.
 
 Дополнительный скилл `skills/agent-network/` описывает административную
 регистрацию агентов через Dashboard или авторизованное Chrome-расширение
@@ -60,7 +61,7 @@ Tools и нужные дочерние серверы (если включены
 `plugin/chapgpt/skills/`. Эти файлы — **снимок**, а не ссылки.
 Для распространения актуального навыка обновите версию
 `plugin/chapgpt/.codex-plugin/plugin.json`, пересоберите локальный архив
-`plugin/chapgpt/MyMCP.zip` из `.app.json`, `.codex-plugin/`, `skills/`
+`plugin/chapgpt/MyMCP.zip` из `.app.json`, `.codex-plugin/`, `skills/`, `assets/`
 и `README.md`, затем обновите установленную версию плагина.
 **Изменение репозитория и ZIP само по себе не обновляет уже установленный
 в ChatGPT плагин.**

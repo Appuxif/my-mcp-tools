@@ -1,6 +1,6 @@
 {
   "name": "dev-6ae5df3555ac8191aae4fe2dfb908a81",
-  "version": "1.4.3",
+  "version": "1.4.11",
   "description": "Персональные MCP-инструменты для Ubuntu Desktop, Blender, Chrome DevTools, терминала, Agent Network и опционального PyCharm.",
   "author": {
     "name": "My MCP Tools"
@@ -41,7 +41,9 @@
       "Изучи текущую сцену Blender и предложи безопасный план моделирования или анимации.",
       "Проверь открытую страницу Chrome через DevTools: DOM, консоль и ошибки загрузки.",
       "Проанализируй структуру и вызовы в проекте через PyCharm MCP, если он доступен; иначе используй Terminal."
-    ]
+    ],
+    "logo": "./assets/logo.png",
+    "composerIcon": "./assets/logo.png"
   },
   "skills": "./skills/"
 }

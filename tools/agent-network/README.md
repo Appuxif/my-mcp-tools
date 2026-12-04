@@ -472,7 +472,7 @@ Do not expose this administrator-only feature through a public proxy.
   bounded at **256 KiB UTF-8** and marked as truncated when it exceeds
   that size. Neither tool responses nor stack traces are stored.
   Pre-upgrade historical records have no saved input arguments.
-- **Message history:** messages are kept for **24 hours from creation**,
+- **Message history:** messages are kept for **24 hours from creation or planned delivery**,
   both `pending` and `acknowledged`. Old records are deleted on server
   startup and every 5 minutes, even if no new messages arrive. Inbox reads,
   acknowledgment, wake detection and dashboard counters ignore expired items
@@ -490,39 +490,53 @@ Do not expose this administrator-only feature through a public proxy.
 - The tool duration measures the handler's execution on this server,
   **not** end-to-end network, model inference or client/UI latency.
 
+## Scheduled agent messages
+
+`send_message` accepts either `delay_seconds` (positive seconds) or
+`deliver_at` (future ISO 8601 datetime with explicit timezone), never both.
+Omitting both preserves immediate behavior. To set a reminder, send to your
+own agent ID. Schedules persist in the existing messages table and become
+pending at/after the due time, using the existing broker and PUSH rules.
+The 24-hour TTL starts at the planned delivery time, even after downtime.
+Undelivered schedules older than that window expire without waking anyone.
+Messages are hidden from ordinary inbox/history/graph/HUD until due.
+Current shared-team authorization still controls recipient access.
+
+`list_scheduled_messages` lists the caller's outgoing future schedules;
+`cancel_scheduled_message` cancels a future message owned by the caller.
+Cancellation is not recall and does not wake the recipient. Cancelled keys
+are retained for 24 hours after cancellation so an exact retry does not
+reschedule them. A duplicate relative-delay send preserves its original
+delivery timestamp. At most 100 future messages per sender and a 30-day
+horizon are supported. The Basic-protected Dashboard shows the earliest
+200 schedules (and total count), with a text preview and confirmed cancel.
+A compatible server restart is required to add the nullable schema fields.
+Do not downgrade to an old server while schedules exist: old versions do
+not filter the new statuses from all history views. No new adapter or
+extension feature is required.
+
 ## Local asynchronous command Jobs (optional)
 
-For trusted agents working on the same Ubuntu/macOS host as Agent Network,
-enable the three optional native MCP tools by appending
-`--enable-local-jobs` to the existing `python -m agent_network.stdio` arguments
-in the private `config/mcp.json`. Restart the MCP server and refresh tool
-discovery. The default server still exposes only the 15 communication tools;
-HTTP MCP calls cannot execute or manage local commands even when Jobs are enabled.
-No standalone CLI, HTTP job-registration API or additional package is needed.
+Local command submission is handled by the authorized `agent-network-cli`
+wrapper through the existing loopback HTTP API, using the existing Dashboard HTTP Basic authentication. It uses the same server-owned
+JobRunner, SQLite store, logs and terminal notifications. Native MCP
+retains only optional owner-scoped `get_job` and `cancel_job` via trusted
+stdio, when `--enable-local-jobs` is set. HTTP MCP cannot manage Jobs.
+No native MCP command-launch tool is provided; the privileged local HTTP API is not an MCP tool.
 
-| Tool | Arguments |
-|---|---|
-| `run_job` | `agent_id`, `token`, `command` (Bash string); optional `cwd`, `name`, `timeout` (seconds) |
-| `get_job` | `agent_id`, `token`, `job_id` |
-| `cancel_job` | `agent_id`, `token`, `job_id` |
+Use Terminal MCP for short commands and the CLI for authorized long
+tests/builds/automation. Explicitly specify a working directory, descriptive
+name and positive finite `--timeout` (usually 600 or 900 seconds). The
+CLI defaults to 600. It returns JSON with a job ID and absolute log path
+without waiting for the command. Never include secrets in shell arguments
+or labels. Standard input of the child is closed; output is stored under
+`jobs/<job_id>/output.log`. Read the log with Terminal MCP.
 
-Use Terminal MCP for short commands and interactive operations; use
-`run_job` for long tests/builds/automation. Set an explicit working directory,
-a descriptive name and a reasonable timeout. The call registers the job and
-starts a supervised subprocess, then returns its ID and absolute log path.
-It does not wait for completion. Do not put tokens or secrets in shell
-arguments, labels or paths. Standard input is closed; stdout and stderr
-are combined in a private local log next to the database, under
-`jobs/<job_id>/output.log`. Read that log with Terminal MCP.
-
-To batch multiple commands into one completion notification, pass one
-compound Bash script to `run_job`: use `&&` for dependent commands, or
-start independent commands with `&`, capture their PIDs, wait for all of
-them and return an aggregate exit code. Keep child processes in the
-supervised group, with separate logs for parallel steps. The Job timeout
-covers the whole script. See the
-[Agent Network skill examples](../../skills/agent-network/SKILL.md#combine-commands-into-one-job-one-completion-notification).
-There is no native job-group scheduler or per-child status tracking.
+For batches use one `--command` containing a compound Bash script, with
+`&&` for dependent steps or parallel children using `&` and explicit
+waits for every PID. Propagate aggregate failure and keep children in
+the supervised process group. The timeout covers the whole script.
+See [Agent Network skill examples](../../skills/agent-network/SKILL.md#combine-commands-into-one-job-one-completion-notification).
 
 When the job reaches any terminal state (`succeeded`, `failed`, `cancelled`,
 `timed_out`, or `lost`), its status and one self-addressed inbox notification
@@ -530,15 +544,13 @@ are written in a single SQLite transaction. The existing PUSH adapter wakes
 the owner under its normal inactivity, cooldown and idle-state rules.
 No worker heartbeat changes the agent's MCP activity or main task status.
 After a wake, read and ACK the completion message, call `get_job` with its ID,
-and inspect the local log. A launch whose MCP reply was lost must not be
+and inspect the local log. A launch whose CLI reply was lost must not be
 blindly replayed: check the dashboard first. Cancellation is a request,
 not proof of completion; wait for the terminal result.
 
 The Basic-protected Dashboard shows a Jobs overview across all agents and
 Jobs for the selected agent in its inspector. The owner's Chrome popup/HUD
-shows only its own running Jobs in individual cards, independently of task status. Terminal history remains available in the Dashboard. Calls to all three Jobs MCP
-tools appear in the standard tool history, with credentials redacted and
-internal MCP Context excluded. Existing jobs have no retroactive audit rows. New jobs persist their configured timeout, and the API derives a nominal deadline from registration time. UI timestamps use the browser timezone; active duration updates from server snapshots. On Linux the timeout budget uses suspend-aware `CLOCK_BOOTTIME`, so laptop sleep counts toward it and overdue jobs are terminated after resume. Other POSIX platforms without this clock fall back to the ordinary monotonic clock (which may exclude suspend). The displayed deadline is nominal wall time: clock changes do not alter the actual elapsed-time budget. Termination may take a polling interval plus the existing one-second signal grace period after expiry/resume; neither is a hard real-time guarantee. Older records without saved timeout metadata display unknown, not unlimited. Job metadata is retained for
+shows only its own running Jobs in individual cards, independently of task status. Terminal history remains available in the Dashboard. CLI submission/status/cancellation and optional native status/cancel calls appear in the standard tool history with credentials redacted and internal MCP Context excluded. Existing jobs have no retroactive audit rows. New jobs persist their configured timeout, and the API derives a nominal deadline from registration time. UI timestamps use the browser timezone; active duration updates from server snapshots. On Linux the timeout budget uses suspend-aware `CLOCK_BOOTTIME`, so laptop sleep counts toward it and overdue jobs are terminated after resume. Other POSIX platforms without this clock fall back to the ordinary monotonic clock (which may exclude suspend). The displayed deadline is nominal wall time: clock changes do not alter the actual elapsed-time budget. Termination may take a polling interval plus the existing one-second signal grace period after expiry/resume; neither is a hard real-time guarantee. Older records without saved timeout metadata display unknown, not unlimited. Job metadata is retained for
 seven days (up to 200 recent entries per agent in views), while ordinary
 inbox messages retain the existing 24-hour TTL. Local output logs remain
 on disk until removed by the operator. At most 100 commands run concurrently
@@ -550,9 +562,71 @@ process group, not deliberately detached descendants.
 
 **Trust boundary:** this is explicitly enabled local command execution with
 the permissions of the Agent Network OS user, not a sandbox. Enable it only
-on the private trusted stdio connector. The worker strips credential-like
-environment variables and does not pass agent credentials to the child.
+on the trusted local OS account. The worker strips credential-like
+environment variables and does not pass the admin credential to the child.
 No remote job executor or process migration is implemented.
+
+## Local CLI configuration and usage (optional)
+
+The existing stdio server flag `--enable-local-jobs` enables the shared
+JobRunner and its loopback-only, Basic-authenticated HTTP API at
+`POST /api/v1/dashboard/jobs/{run-job|get-job|cancel-job}`. No separate
+socket, daemon, agent grant, agent credentials file or agent token is
+needed. The agent ID is the existing notification owner, not a credential.
+Native MCP authentication and owner-scoped status/cancellation are unchanged.
+
+By default the CLI connects directly to `127.0.0.1:8787` and reads the
+existing private `tools/agent-network/data/admin-token` generated by the
+server. For a nondefault port or token file, the human operator configures
+one private file (`~/.config/agent-network/cli.json`, mode 0600), for example:
+
+```json
+{"port": 8787, "admin_token_file": "/absolute/path/to/admin-token"}
+```
+
+Reuse the existing server admin-token file; no duplicate secret is needed.
+Both files must be regular, private, user-owned files. The CLI never follows
+redirects or uses HTTP proxies; the host is fixed to IPv4 loopback.
+**Accepted MVP trust model (operator decision):** the personal workstation
+and its local processes are trusted, and the genuine Agent Network server
+is expected to own the configured port continuously. The CLI sends the
+existing admin credential using HTTP Basic, with no independent server
+identity check. If another process occupies that port during downtime,
+it can receive the credential and forge a response. The operator explicitly
+accepts this residual risk for the local MVP. Do not expose this interface
+to an untrusted host or network. No TLS, custom signing protocol,
+challenge-response, replay cache, Unix socket or per-agent grant is required.
+Configure
+the server to listen on 127.0.0.1 (the default). The operator may put the
+repository's executable on PATH once, or agents can use its absolute path.
+
+```bash
+cd tools/agent-network
+./agent-network-cli --agent-id "$AGENT_ID" run-job --cwd "$PWD" \
+  --name "Regression tests" --timeout 600 --command 'pytest -q'
+./agent-network-cli --agent-id "$AGENT_ID" get-job "$JOB_ID"
+./agent-network-cli --agent-id "$AGENT_ID" cancel-job "$JOB_ID"
+```
+
+Only the existing non-secret agent ID and Job parameters are passed by
+the agent. CLI calls do not change the owner's MCP presence. Audit records
+include bounded metadata, not command contents or the admin credential.
+A nonzero exit may mean the request was accepted but the reply was lost;
+check Dashboard before retrying. Cancellation is asynchronous.
+
+**Trusted local MVP, not a security sandbox:** the admin token stays out
+of ordinary agent prompts, command arguments, logs and JSON results.
+A process with the same OS user's permissions can still read files
+accessible to that user or deliberately choose another agent ID.
+Do not expose the HTTP admin API publicly, grant access to untrusted
+terminal agents, or use this workflow to bypass denied operations.
+Only the human operator configures or enables the CLI.
+
+Migration from the experimental Unix socket implementation: remove the
+obsolete `--enable-local-cli` and `--allow-local-cli-agent` flags if used,
+retain `--enable-local-jobs`, and use the invocation above. The existing
+database and Job history are preserved. Apply the new server code only
+when the operator authorizes a restart and active Jobs have completed.
 
 ## ChatGPT extension
 

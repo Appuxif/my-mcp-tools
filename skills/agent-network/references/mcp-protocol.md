@@ -7,7 +7,9 @@ Verified against `tools/agent-network/agent_network/server.py` and `store.py`. I
 | Tool | Arguments | Result |
 |---|---|---|
 | `list_agents` | `agent_id`, `token` | Only the caller and agents sharing at least one team; includes intersecting team IDs/names, roles, status and activity. |
-| `send_message` | `agent_id`, `token`, `to`, `text`; optional `task_id`, `client_message_id` | `message_id`, `duplicate`. `to` accepts a name or UUID. |
+| `send_message` | `agent_id`, `token`, `to`, `text`; optional `task_id`, `client_message_id`, `delay_seconds`, `deliver_at` | `message_id`, `duplicate`; scheduled sends also return `status`, `deliver_at` (Unix seconds). `to` accepts a name or UUID. |
+| `list_scheduled_messages` | `agent_id`, `token` | Own future outgoing schedules, body, recipient_id, message_id and Unix delivery time. |
+| `cancel_scheduled_message` | `agent_id`, `token`, `message_id` | Cancelled status; sender-only, before due. |
 | `get_messages` | `agent_id`, `token`; optional `limit=30` (1–100) | Pending messages: `message_id`, `sender_name`, `body`, `task_id`, `created_at`, etc. Does **not** consume messages. |
 | `ack_message` | `agent_id`, `token`, `message_id` | `acknowledged` status; only the intended recipient can acknowledge the message. |
 | `update_task` | `agent_id`, `token`, `task`, `status` | Updated agent entry. Valid statuses: `idle`, `working`, `blocked`, `done`, `failed`. |
@@ -23,27 +25,22 @@ Verified against `tools/agent-network/agent_network/server.py` and `store.py`. I
 | `read_note` | `agent_id`, `token`, `note_id` | Read parent metadata, author, and ordered `subnotes`. Author sees drafts; shared-team agents only finalized Notes. |
 
 
-### Optional local Jobs (trusted stdio only)
+### Optional local Job status/cancellation
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `run_job` | `agent_id`, `token`, `command`; optional `cwd`, `name`, `timeout` in seconds | Registered job with `job_id`, `status` and `log_path`. Returns without waiting. |
-| `get_job` | `agent_id`, `token`, `job_id` | Owner-scoped job metadata and terminal outcome, including exit code. |
-| `cancel_job` | `agent_id`, `token`, `job_id` | Job metadata and `cancellation_requested`; wait for completion notification. |
+| `get_job` | `agent_id`, `token`, `job_id` | Owner-scoped status and exit code. |
+| `cancel_job` | `agent_id`, `token`, `job_id` | Job metadata and cancellation_requested. Wait for the terminal notification. |
 
-These tools require the operator's `--enable-local-jobs` stdio flag.
-All terminal outcomes send an ordinary self-addressed inbox notification.
-Jobs are independent of task_status and do not require heartbeat calls.
-Do not replay an uncertain submission. Use the normal MCP inbox and PUSH.
-
-The `command` argument accepts a compound Bash script, including sequential
-chains, pipelines and parallel children. To receive one completion message
-for several commands, call `run_job` once, wait for all started children
-inside that script, and propagate an aggregate exit code. The agent does
-not perform the waits itself. See
-[composition examples](../SKILL.md#combine-commands-into-one-job-one-completion-notification).
-The server tracks one Job and its overall timeout/cancellation, not separate
-child jobs or dependencies.
+Local command submission uses the operator-authorized `agent-network-cli`
+through Terminal MCP, not native MCP. See [the Jobs workflow](../SKILL.md#long-running-local-commands--jobs)
+for centralized operator configuration, agent ID, finite timeouts,
+examples, and compound commands. The normal inbox/PUSH notification
+applies to all terminal outcomes. The two optional native status/cancel
+tools require trusted stdio and the local Jobs flag. The CLI uses the
+existing Basic-authenticated loopback HTTP admin API, not HTTP MCP.
+The trusted workstation MVP explicitly accepts the risk of local port
+impersonation during server downtime; no additional authentication protocol.
 
 Schematic My MCP Tools invocation:
 
@@ -202,7 +199,7 @@ does **not** let agents read one another's summaries.
 
 ### Errors and retries
 
-- A successful `send_message` means **the message was saved to SQLite**, not that the recipient has seen it.
+- A successful `send_message` means **the message was saved to SQLite**, not that the recipient has seen it. Scheduled sends use one of positive delay_seconds or future timezone-aware ISO 8601 deliver_at, max 30 days and 100 future messages per sender. Exact retries retain the original delivery time; a cancelled idempotency key remains reserved for 24 hours after cancellation. No early inbox, history or PUSH visibility. See the skill for examples.
 - On timeout, retry with **exactly the same payload and `client_message_id`** to avoid duplicate delivery.
 - An empty `get_messages` result means there are no unread messages for your identity at that instant.
 - When a message appears again, check its `message_id` and `task_id`; do not repeat irreversible work.
@@ -224,7 +221,7 @@ recipient presence, but an offline registered recipient may still receive new
 pending messages. Agents retain their names and compact summaries until manual
 administrator deletion, even when no PUSH adapter is connected.
 
-**Message TTL:** **24 hours from creation** regardless of whether the message is `pending` or `acknowledged`. Cleanup runs on server startup and approximately every five minutes. Inbox reads exclude expired items immediately. This is not long-term storage or guaranteed delivery.
+**Message TTL:** **24 hours from creation for immediate messages, or planned delivery for scheduled messages** regardless of whether the message is `pending` or `acknowledged`. Cleanup runs on server startup and approximately every five minutes. Inbox reads exclude expired items immediately. This is not long-term storage or guaranteed delivery.
 
 Separately, the Basic-authenticated Dashboard retains the **latest 100 tool calls**, with 10 entries per page. The table API returns metadata only; the admin-only `GET /api/v1/dashboard/tool-history/{call_id}` endpoint shows **redacted input arguments** (not results). Credential fields are masked before storage, but ordinary message text and Note descriptions are intentionally retained. Each argument JSON has a 256 KiB limit with truncation flag. Old calls recorded before this feature have no argument body. This audit limit does not affect message TTL.
 

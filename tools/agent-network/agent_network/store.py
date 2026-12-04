@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+from datetime import datetime
 import secrets
 import sqlite3
 import threading
@@ -16,6 +18,8 @@ from .jobs import JobsMixin, SCHEMA as JOB_SCHEMA
 
 
 MESSAGE_TTL_SECONDS = 24 * 60 * 60
+MAX_SCHEDULE_DELAY = 30 * MESSAGE_TTL_SECONDS
+MAX_SCHEDULED_PER_SENDER = 100
 NOTE_TTL_SECONDS = 48 * 60 * 60
 CHAT_TOKEN_IDLE_SECONDS = 30 * 24 * 60 * 60
 MAX_NOTE_BYTES = 128 * 1024
@@ -187,6 +191,12 @@ class Store(JobsMixin):
                 );
                 CREATE INDEX IF NOT EXISTS subnotes_parent ON subnotes(note_id);
             """)
+            message_columns = {r["name"] for r in self.db.execute("PRAGMA table_info(messages)")}
+            for column in ("deliver_at", "delay_seconds"):
+                if column not in message_columns:
+                    self.db.execute(f"ALTER TABLE messages ADD COLUMN {column} REAL")
+            self.db.execute("CREATE INDEX IF NOT EXISTS messages_scheduled_due "
+                            "ON messages(deliver_at) WHERE status='scheduled'")
             self.db.executescript(JOB_SCHEMA)
             # Pre-timing jobs did not persist their original timeout. NULL
             # plus timeout_known=0 deliberately means unknown, not unlimited.
@@ -390,15 +400,15 @@ class Store(JobsMixin):
             return {"free_pages_before": free}
 
     def prune_messages(self, *, at: float | None = None) -> dict:
-        """Delete ALL messages older than 24 hours, independent of status.
+        """Delete expired messages. Scheduled TTL starts at planned delivery.
 
-        Expiration is based on creation, not acknowledgment. The maintenance
-        loop calls this on startup and periodically; send/ACK also respect TTL.
+        Immediate messages expire from creation, cancelled schedules from
+        cancellation. Acknowledgment never extends retention.
         """
         cutoff = (now() if at is None else at) - MESSAGE_TTL_SECONDS
         with self.lock, self.db:
             removed = self.db.execute(
-                "DELETE FROM messages WHERE created_at <= ?", (cutoff,)
+                "DELETE FROM messages WHERE (status='scheduled' AND deliver_at<=?1) OR (status!='scheduled' AND created_at<=?1)", (cutoff,)
             ).rowcount
             return {"expired_messages": removed}
 
@@ -469,7 +479,7 @@ class Store(JobsMixin):
 
     def dashboard_snapshot(self, *, present_ids: set[str] | None = None,
                            window_seconds: int = 86400) -> dict:
-        """Public LOCAL dashboard metadata. Never return credentials or bodies."""
+        """Local admin metadata and bounded scheduled previews; never credentials."""
         cutoff = now() - window_seconds
         with self.lock:
             agents = [self._public(r, present=r["agent_id"] in (present_ids or set()))
@@ -497,7 +507,7 @@ class Store(JobsMixin):
                 " count(*) AS recent_count,"
                 " sum(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending_count,"
                 " max(created_at) AS last_message_at "
-                "FROM messages WHERE created_at>? "
+                "FROM messages WHERE status IN ('pending','acknowledged') AND created_at>? "
                 "GROUP BY sender_id,recipient_id "
                 "ORDER BY last_message_at DESC LIMIT 100",
                 (cutoff,)
@@ -507,13 +517,14 @@ class Store(JobsMixin):
                 "SELECT count(*) AS all_messages,"
                 " sum(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending_messages,"
                 " count(*) AS messages_24h "
-                "FROM messages WHERE created_at>?",
+                "FROM messages WHERE status IN ('pending','acknowledged') AND created_at>?",
                 (cutoff,)
             ).fetchone()
             return {
                 "agents": agents, "teams": self.team_list(),
                 "channels": channels,
                 "edges": edges, "recent": recent,
+                "scheduled_messages": self.dashboard_scheduled_messages(),
                 "metrics": {
                     "agents_total": len(agents),
                     "agents_online": sum(a["online"] for a in agents),
@@ -550,7 +561,7 @@ class Store(JobsMixin):
                 "count(*) AS recent_count,"
                 "sum(CASE WHEN m.status='pending' THEN 1 ELSE 0 END) AS pending_count,"
                 "max(m.created_at) AS last_message_at "
-                "FROM messages m WHERE m.created_at>? AND "
+                "FROM messages m WHERE m.status IN ('pending','acknowledged') AND m.created_at>? AND "
                 "(m.sender_id=? OR m.recipient_id=?) "
                 "AND EXISTS (SELECT 1 FROM agent_teams src "
                 "JOIN agent_teams dst ON src.team_id=dst.team_id "
@@ -580,7 +591,7 @@ class Store(JobsMixin):
                     "m.acknowledged_at,m.status "
                     "FROM messages m JOIN agents s ON s.agent_id=m.sender_id "
                     "JOIN agents r ON r.agent_id=m.recipient_id "
-                    "WHERE m.created_at>? AND "
+                    "WHERE m.status IN ('pending','acknowledged') AND m.created_at>? AND "
                     "(m.sender_id=? OR m.recipient_id=?) "
                     "AND EXISTS (SELECT 1 FROM agent_teams src "
                     "JOIN agent_teams dst ON src.team_id=dst.team_id "
@@ -745,7 +756,7 @@ class Store(JobsMixin):
         with self.lock:
             cutoff = now() - MESSAGE_TTL_SECONDS
             total = self.db.execute(
-                "SELECT count(*) FROM messages WHERE created_at>?",
+                "SELECT count(*) FROM messages WHERE status IN ('pending','acknowledged') AND created_at>?",
                 (cutoff,)
             ).fetchone()[0]
             rows = self.db.execute(
@@ -754,7 +765,7 @@ class Store(JobsMixin):
                 " m.acknowledged_at,m.status "
                 "FROM messages m JOIN agents s ON s.agent_id=m.sender_id "
                 "JOIN agents r ON r.agent_id=m.recipient_id "
-                "WHERE m.created_at>? "
+                "WHERE m.status IN ('pending','acknowledged') AND m.created_at>? "
                 "ORDER BY m.created_at DESC,m.rowid DESC LIMIT ? OFFSET ?",
                 (cutoff, page_size, (page-1)*page_size)
             ).fetchall()
@@ -781,7 +792,7 @@ class Store(JobsMixin):
                            created_at, status, recipient_id
                     FROM messages
                     WHERE (sender_id = ? OR recipient_id = ?)
-                      AND created_at > ?
+                      AND status IN ('pending','acknowledged') AND created_at > ?
                 )
                 SELECT a.agent_id AS peer_id, a.name AS peer_name,
                        a.kind AS peer_kind,
@@ -824,7 +835,7 @@ class Store(JobsMixin):
             if before:
                 cursor_row = self.db.execute(
                     "SELECT m.rowid, m.created_at FROM messages m "
-                    f"WHERE m.message_id=? AND {pair_filter} AND m.created_at>?",
+                    f"WHERE m.message_id=? AND {pair_filter} AND m.status IN ('pending','acknowledged') AND m.created_at>?",
                     (before, *pair_args, cutoff),
                 ).fetchone()
                 if cursor_row is None:
@@ -845,7 +856,7 @@ class Store(JobsMixin):
                 FROM messages m
                 JOIN agents s ON s.agent_id=m.sender_id
                 JOIN agents r ON r.agent_id=m.recipient_id
-                WHERE """ + pair_filter + " AND m.created_at>?"
+                WHERE """ + pair_filter + " AND m.status IN ('pending','acknowledged') AND m.created_at>?"
                 + cursor_clause +
                 " ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?",
                 args,
@@ -883,7 +894,7 @@ class Store(JobsMixin):
             if not self._shared(agent_id,peer_id):
                 raise ValueError("Conversation not found")
             if not self.db.execute(
-                "SELECT 1 FROM messages WHERE created_at > ? AND "
+                "SELECT 1 FROM messages WHERE status IN ('pending','acknowledged') AND created_at > ? AND "
                 "((sender_id=? AND recipient_id=?) OR "
                 " (sender_id=? AND recipient_id=?)) LIMIT 1",
                 (now() - MESSAGE_TTL_SECONDS,
@@ -1361,46 +1372,138 @@ class Store(JobsMixin):
                 raise ValueError("Recipient agent not found")
             return row
 
+    @staticmethod
+    def _schedule_spec(delay_seconds, deliver_at):
+        if delay_seconds is not None and deliver_at is not None:
+            raise ValueError("Specify delay_seconds or deliver_at, not both")
+        if delay_seconds is not None:
+            if not math.isfinite(delay_seconds) or not 0 < delay_seconds <= MAX_SCHEDULE_DELAY:
+                raise ValueError("delay_seconds must be positive and at most 30 days")
+            return float(delay_seconds), None
+        if deliver_at is not None:
+            try:
+                date = datetime.fromisoformat(deliver_at)
+                if date.tzinfo is None or date.utcoffset() is None:
+                    raise ValueError()
+                stamp = date.timestamp()
+                if not math.isfinite(stamp):
+                    raise ValueError()
+                return None, stamp
+            except (ValueError, OverflowError, OSError, TypeError):
+                raise ValueError("deliver_at must be an ISO 8601 datetime with timezone") from None
+        return None, None
+
+    def promote_scheduled(self, *, at=None):
+        """Atomically activate due rows. No message copies, no agent activity."""
+        stamp = now() if at is None else at
+        with self.lock, self.db:
+            return self.db.execute(
+                "UPDATE messages SET status='pending', created_at=deliver_at "
+                "WHERE status='scheduled' AND deliver_at<=? AND deliver_at>?",
+                (stamp, stamp-MESSAGE_TTL_SECONDS)).rowcount
+
+    @staticmethod
+    def _send_result(row, duplicate):
+        result = {"message_id": row["message_id"], "duplicate": duplicate}
+        if row["deliver_at"] is not None:
+            result.update(status=row["status"], deliver_at=row["deliver_at"])
+        return result
+
     def send(self, sender_id: str, token: str, to: str, body: str,
              task_id: str = "", client_message_id: str = "",
-             source: str = "mcp") -> dict:
+             source: str = "mcp", *, delay_seconds=None, deliver_at=None) -> dict:
         self._activity(sender_id, token, polled=False, source=source)
         body = body.strip()
         if not body or len(body) > 16000 or len(task_id) > 128 or len(client_message_id) > 128:
             raise ValueError("Invalid message length or identifier")
+        delay, absolute = self._schedule_spec(delay_seconds, deliver_at)
+        self.promote_scheduled()
         with self.lock, self.db:
-            # Expired idempotency keys must not block new messages.
+            stamp = now()
             self.db.execute(
-                "DELETE FROM messages WHERE created_at <= ?",
-                (now() - MESSAGE_TTL_SECONDS,)
-            )
+                "DELETE FROM messages WHERE (status='scheduled' AND deliver_at<=?1) OR (status!='scheduled' AND created_at<=?1)",
+                (stamp - MESSAGE_TTL_SECONDS,))
+            recipient = self.resolve(to)
             if client_message_id:
                 existing = self.db.execute(
                     "SELECT * FROM messages WHERE sender_id=? AND client_message_id=?",
                     (sender_id, client_message_id)).fetchone()
                 if existing:
-                    # Repeated request must agree with the first request.
-                    recipient = self.resolve(to)
+                    # Relative-delay retries keep the original absolute deadline.
+                    same_schedule = (existing["delay_seconds"] == delay and
+                        (delay is not None or existing["deliver_at"] == absolute))
                     if (existing["recipient_id"] != recipient["agent_id"] or
-                        existing["body"] != body or existing["task_id"] != task_id):
+                        existing["body"] != body or existing["task_id"] != task_id or
+                        not same_schedule):
                         raise ValueError("Idempotency key reused with different message")
                     self._check_shared(sender_id, recipient["agent_id"], source=source)
-                    return {"message_id": existing["message_id"], "duplicate": True}
-            recipient = self.resolve(to)
+                    return self._send_result(existing, True)
             self._check_shared(sender_id, recipient["agent_id"], source=source)
+            due = stamp + delay if delay is not None else absolute
+            if due is not None:
+                if not stamp < due <= stamp + MAX_SCHEDULE_DELAY:
+                    raise ValueError("Delivery must be in the future, at most 30 days away")
+                count = self.db.execute(
+                    "SELECT count(*) FROM messages WHERE sender_id=? AND status='scheduled'",
+                    (sender_id,)).fetchone()[0]
+                if count >= MAX_SCHEDULED_PER_SENDER:
+                    raise ValueError("At most 100 scheduled messages per sender")
             message_id = opaque_id()
             self.db.execute(
-                "INSERT INTO messages(message_id,sender_id,recipient_id,body,task_id,client_message_id,created_at) "
-                "VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO messages(message_id,sender_id,recipient_id,body,task_id,client_message_id,"
+                "created_at,status,deliver_at,delay_seconds) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (message_id, sender_id, recipient["agent_id"], body, task_id,
-                 client_message_id or None, now()))
-            return {"message_id": message_id, "duplicate": False}
+                 client_message_id or None, stamp, "scheduled" if due is not None else "pending",
+                 due, delay))
+            return self._send_result(self.db.execute(
+                "SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone(), False)
+
+    def list_scheduled_messages(self, agent_id, token):
+        self._activity(agent_id, token, polled=False, source="mcp")
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT message_id,recipient_id,body,task_id,created_at,deliver_at "
+                "FROM messages WHERE sender_id=? AND status='scheduled' AND deliver_at>? "
+                "ORDER BY deliver_at,message_id", (agent_id, now())).fetchall()
+            return [dict(r) for r in rows]
+
+    def cancel_scheduled_message(self, message_id, *, agent_id=None, token=None):
+        """Sender or authenticated admin only; due messages cannot be recalled."""
+        if agent_id is not None:
+            self._activity(agent_id, token, polled=False, source="mcp")
+        with self.lock, self.db:
+            row = self.db.execute("SELECT * FROM messages WHERE message_id=?",(message_id,)).fetchone()
+            if row is None or (agent_id is not None and row["sender_id"] != agent_id):
+                raise ValueError("Scheduled message not found")
+            if row["status"] == "cancelled":
+                return {"message_id":message_id,"status":"cancelled"}
+            stamp = now()
+            if row["status"] != "scheduled" or row["deliver_at"] <= stamp:
+                raise ValueError("Message is no longer scheduled")
+            self.db.execute("UPDATE messages SET status='cancelled',created_at=? WHERE message_id=?",
+                            (stamp,message_id))
+            return {"message_id":message_id,"status":"cancelled"}
+
+    def dashboard_scheduled_messages(self):
+        with self.lock:
+            stamp = now()
+            rows = self.db.execute(
+                "SELECT m.message_id,s.name AS sender_name,r.name AS recipient_name,"
+                "m.deliver_at,substr(m.body,1,240) AS preview "
+                "FROM messages m JOIN agents s ON s.agent_id=m.sender_id "
+                "JOIN agents r ON r.agent_id=m.recipient_id "
+                "WHERE m.status='scheduled' AND m.deliver_at>? ORDER BY m.deliver_at,m.message_id LIMIT 200",
+                (stamp,)).fetchall()
+            total = self.db.execute(
+                "SELECT count(*) FROM messages WHERE status='scheduled' AND deliver_at>?",(stamp,)).fetchone()[0]
+            return {"items":[dict(r) for r in rows],"total":total}
 
     def inbox(self, agent_id: str, token: str, limit: int = 30,
               source: str = "mcp") -> list[dict]:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be 1..100")
         self._activity(agent_id, token, polled=True, source=source)
+        self.promote_scheduled()
         with self.lock:
             rows = self.db.execute(
                 "SELECT m.*, a.name AS sender_name FROM messages m "
@@ -1418,11 +1521,11 @@ class Store(JobsMixin):
         self._activity(agent_id, token, polled=False, source=source)
         with self.lock, self.db:
             self.db.execute(
-                "DELETE FROM messages WHERE created_at <= ?",
+                "DELETE FROM messages WHERE (status='scheduled' AND deliver_at<=?1) OR (status!='scheduled' AND created_at<=?1)",
                 (now() - MESSAGE_TTL_SECONDS,)
             )
             msg = self.db.execute("SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone()
-            if msg is None or msg["recipient_id"] != agent_id or not self._shared(
+            if msg is None or msg["status"] not in ("pending","acknowledged") or msg["recipient_id"] != agent_id or not self._shared(
                     msg["sender_id"], msg["recipient_id"]):
                 raise ValueError("Message not found in your inbox")
             if msg["status"] == "pending":
@@ -1820,6 +1923,7 @@ class Store(JobsMixin):
 
     def candidates(self, inactive_seconds: float, cooldown_seconds: float) -> list[dict]:
         stamp = now()
+        self.promote_scheduled(at=stamp)
         with self.lock:
             rows = self.db.execute(
                 "SELECT a.agent_id,a.name,a.kind,a.last_wake_at,a.last_mcp_activity,"

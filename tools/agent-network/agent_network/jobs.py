@@ -38,10 +38,20 @@ def public_job(row):
 
 class JobsMixin:
     def register_job(self, agent_id, token, job_id, name, host, log_path, timeout=None, *, created_at=None):
+        with self.lock:
+            self.verify(agent_id, token)
+            return self._register_job(agent_id, job_id, name, host, log_path, timeout, created_at=created_at)
+
+    def admin_register_job(self, agent_id, job_id, name, host, log_path, timeout, *, created_at=None):
+        """Internal entry point for authenticated local administrative HTTP calls."""
+        with self.lock:
+            self._agent(agent_id)
+            return self._register_job(agent_id, job_id, name, host, log_path, timeout, created_at=created_at)
+
+    def _register_job(self, agent_id, job_id, name, host, log_path, timeout, *, created_at=None):
         if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("Timeout must be positive and finite")
         with self.lock:
-            self.verify(agent_id, token)
             with self.db:
                 count = self.db.execute(
                     "SELECT count(*) FROM command_jobs WHERE agent_id=? AND status='running'", (agent_id,)
@@ -108,6 +118,11 @@ class JobsMixin:
     def get_job(self, agent_id, token, job_id):
         with self.lock:
             self.verify(agent_id, token)
+            return self.admin_get_job(agent_id, job_id)
+
+    def admin_get_job(self, agent_id, job_id):
+        """Internal admin operation; still require the matching notification owner."""
+        with self.lock:
             row = self._job(job_id)
             if row["agent_id"] != agent_id:
                 raise PermissionError("Unknown job")

@@ -205,8 +205,9 @@ class StdioJobTests(unittest.IsolatedAsyncioTestCase):
                 async with ClientSession(reader,writer) as session:
                     await session.initialize()
                     names={t.name for t in (await session.list_tools()).tools}
-                    self.assertTrue({"run_job","get_job","cancel_job"}<=names)
-                    self.assertEqual(len(names),18)
+                    self.assertTrue({"get_job","cancel_job"}<=names)
+                    self.assertNotIn("run_job",names)
+                    self.assertEqual(len(names),19)
                     import base64
                     auth="Basic "+base64.b64encode(("admin:"+(Path(tmp)/"admin-token").read_text().strip()).encode()).decode()
                     async with httpx.AsyncClient(base_url=url,timeout=5) as http:
@@ -228,8 +229,25 @@ class StdioJobTests(unittest.IsolatedAsyncioTestCase):
                             return json.loads(result.content[0].text)
                         def command(code):
                             return shlex.join([sys.executable,"-c",code])
+                        # Invoke the real system CLI with a single private operator config.
+                        home = Path(tmp)/"cli-home"
+                        config = home/".config"/"agent-network"/"cli.json"
+                        config.parent.mkdir(parents=True)
+                        config.write_text(json.dumps({"port":port,"admin_token_file":str(Path(tmp)/"admin-token")}))
+                        config.chmod(0o600)
+                        async def cli(*args, agent=owner):
+                            process=await asyncio.create_subprocess_exec(
+                                sys.executable,str(root/"agent-network-cli"),"--agent-id",agent["agent_id"],*args,
+                                env={**os.environ,"HOME":str(home)},stdout=asyncio.subprocess.PIPE,
+                                stderr=asyncio.subprocess.PIPE)
+                            stdout,stderr=await asyncio.wait_for(process.communicate(),10)
+                            self.assertEqual(process.returncode,0,stderr.decode())
+                            self.assertNotIn((Path(tmp)/"admin-token").read_text().strip().encode(),stdout)
+                            return json.loads(stdout)
                         async def launch(code,**kw):
-                            return await tool("run_job",command=command(code),cwd=tmp,**kw)
+                            return await cli("run-job","--command",command(code),"--cwd",tmp,
+                                             "--timeout",str(kw.get("timeout",600)),
+                                             "--name",kw.get("name","test"))
                         ok=await launch("import os; print('OK'); assert 'JOB_TEST_SECRET' not in os.environ",name="success")
                         fail=await launch("raise SystemExit(7)",name="failure")
                         timeout=await launch("import time;time.sleep(60)",timeout=.2)
@@ -237,11 +255,15 @@ class StdioJobTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(timeout["timeout_seconds"],.2)
                         self.assertAlmostEqual(timeout["deadline_at"]-timeout["created_at"],.2,places=5)
                         self.assertTrue(ok["timeout_known"])
-                        self.assertIsNone(ok["deadline_at"])
+                        self.assertEqual(ok["timeout_seconds"],600)
+                        self.assertAlmostEqual(ok["deadline_at"]-ok["created_at"],600,places=5)
                         cancel=await launch("import time;time.sleep(60)")
                         denied=await session.call_tool("cancel_job",{**other,"job_id":cancel["job_id"]})
                         self.assertTrue(denied.is_error)
-                        self.assertTrue((await tool("cancel_job",job_id=cancel["job_id"]))["cancellation_requested"])
+                        self.assertTrue((await cli("cancel-job",cancel["job_id"]))["cancellation_requested"])
+                        native_cancel=await launch("import time;time.sleep(60)")
+                        self.assertTrue((await tool("cancel_job",job_id=native_cancel["job_id"]))["cancellation_requested"])
+                        self.assertEqual((await cli("get-job",ok["job_id"]))["job_id"],ok["job_id"])
                         async def wait_job(job):
                             deadline=time.monotonic()+10
                             while time.monotonic()<deadline:
@@ -250,17 +272,18 @@ class StdioJobTests(unittest.IsolatedAsyncioTestCase):
                                     return result
                                 await asyncio.sleep(.05)
                             self.fail("Job failed to finish")
-                        for job,status in [(ok,"succeeded"),(fail,"failed"),(timeout,"timed_out"),(cancel,"cancelled")]:
+                        for job,status in [(ok,"succeeded"),(fail,"failed"),(timeout,"timed_out"),(cancel,"cancelled"),(native_cancel,"cancelled")]:
                             self.assertEqual((await wait_job(job))["status"],status)
                         self.assertEqual((await wait_job(fail))["exit_code"],7)
                         self.assertIn("OK",Path(ok["log_path"]).read_text())
                         inbox=await tool("get_messages")
-                        self.assertEqual(len(inbox),4)
-                        self.assertEqual(len({m["task_id"] for m in inbox}),4)
-                        # Same MCP registry is advertised on HTTP but command execution
-                        # must fail closed at the transport boundary.
+                        self.assertEqual(len(inbox),5)
+                        self.assertEqual(len({m["task_id"] for m in inbox}),5)
+                        # Native MCP command launch is removed from both transports.
                         marker=Path(tmp)/"must-not-create"
                         headers={"Accept":"application/json, text/event-stream"}
+                        result=await session.call_tool("run_job",{**owner,"command":f"touch {shlex.quote(str(marker))}"})
+                        self.assertTrue(result.is_error)
                         response=await http.post("/mcp",headers=headers,json={
                             "jsonrpc":"2.0","id":1,"method":"tools/call","params":{
                                 "name":"run_job","arguments":{**owner,"command":f"touch {shlex.quote(str(marker))}"}}})
@@ -278,15 +301,13 @@ class StdioJobTests(unittest.IsolatedAsyncioTestCase):
                             audit.extend(payload["items"])
                             if len(audit)>=payload["total"]:
                                 break
-                        for name in ("run_job","get_job","cancel_job"):
+                        for name in ("cli.run_job","cli.get_job","cli.cancel_job","get_job","cancel_job"):
                             self.assertTrue(any(r["tool_name"]==name and r["status"]=="ok"
                                                 and r["agent_id"]==owner["agent_id"] for r in audit),name)
-                        self.assertTrue(any(r["tool_name"]=="run_job" and r["status"]=="error"
-                                            and r["agent_id"] is None for r in audit))
                         self.assertTrue(any(r["tool_name"]=="cancel_job" and r["status"]=="error"
                                             and r["agent_id"] is None for r in audit))
                         for row in audit:
-                            if row["tool_name"] not in ("run_job","get_job","cancel_job"):
+                            if row["tool_name"] not in ("cli.run_job","cli.get_job","cli.cancel_job","get_job","cancel_job"):
                                 continue
                             detail=await http.get(f'/api/v1/dashboard/tool-history/{row["id"]}',
                                                   headers=admin_headers)
@@ -295,7 +316,12 @@ class StdioJobTests(unittest.IsolatedAsyncioTestCase):
                             self.assertNotIn(other["token"],detail.text)
                             args=detail.json()["arguments"]
                             self.assertNotIn("ctx",args)
-                            self.assertEqual(args["token"],"[REDACTED]")
+                            if row["tool_name"].startswith("cli."):
+                                self.assertNotIn("token",args)
+                                self.assertNotIn("operator_token",args)
+                                self.assertNotIn("command",args)
+                            else:
+                                self.assertEqual(args["token"],"[REDACTED]")
                         dash=await http.get("/api/v1/dashboard",headers=admin_headers)
                         self.assertEqual(dash.status_code,200,dash.text)
                         jobs=next(a["jobs"] for a in dash.json()["agents"]

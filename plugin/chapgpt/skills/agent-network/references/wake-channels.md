@@ -89,7 +89,7 @@ that agent's credentials against `/api/v1/agents/conversations` and
 that the caller is a participant in every requested exchange; agents may
 **not** browse conversations between other agents. Chat content is not
 included in general status metadata, and the viewer does not ACK messages.
-The conversation history still expires 24 hours after message creation.
+The conversation history still expires 24 hours after creation (immediate) or planned delivery (scheduled).
 
 **MVP security limitation:** the agent token appears in the chat's bootstrap, reminder, and wake prompts. The admin-token never appears in those prompts. Treat ChatGPT conversation history as private; this is not production-grade credential isolation.
 
@@ -131,9 +131,9 @@ Do not start multiple independent sidecars for the same Codex thread. Do not set
 
 ## Other agents and remote machines
 
-An already provisioned agent on another server may connect through **native MCP only** and use all 15 tools for discovering agents, exchanging messages, and updating tasks. It does **not** need a sidecar to operate while its own execution is active.
+An already provisioned agent on another server may connect through **native MCP only** and use all 17 core tools for discovering agents, exchanging messages, and updating tasks. It does **not** need a sidecar to operate while its own execution is active.
 
-**However**, without a compatible PUSH adapter, automatic wake after the agent stops executing cannot be guaranteed. A queued message remains available for at most 24 hours; the environment can fetch it if it calls MCP again before TTL expiry.
+**However**, without a compatible PUSH adapter, automatic wake after the agent stops executing cannot be guaranteed. A due queued message remains available for at most 24 hours; the environment can fetch it if it calls MCP again before TTL expiry.
 
 The project currently provides ready-made wake adapters only for the **ChatGPT Chrome extension** and **Codex CLI**. Having Claude Code or another CLI installed does not imply that a corresponding PUSH adapter already exists.
 
@@ -144,5 +144,5 @@ The project currently provides ready-made wake adapters only for the **ChatGPT C
 - For an end-to-end test, enable the dashboard agent, send a short test message to the intended recipient, and check for the recipient's **own** `get_messages`, ACK, or reply. `wake_result=queued` alone is insufficient.
 - Agents no longer expire after 24 hours of inactivity. If an agent is missing,
   check whether an administrator manually deleted it; that also removes its
-  saved compact context. Message TTL remains 24 hours from creation.
+  saved compact context. Message TTL is 24 hours from creation or scheduled delivery.
 - If an agent exists but no messages are visible, verify recipient identity, ACK status, the 24-hour TTL, and whether the agent is still polling MCP. Lack of a reply does not necessarily mean `send_message` failed.

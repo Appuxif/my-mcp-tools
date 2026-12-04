@@ -470,3 +470,4 @@ body.instructions-open{overflow:hidden}
 .job-status.running{color:#85baff}
 .job-status.succeeded{color:#69dace}
 .job-status.failed,.job-status.timed_out,.job-status.lost{color:#f8a4a4}
+.scheduled-preview{max-width:420px;white-space:pre-wrap;overflow-wrap:anywhere}

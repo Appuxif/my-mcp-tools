@@ -3,7 +3,7 @@ name: agent-network
 description: "Coordinate ChatGPT, Codex CLI and other agents through native agent-network MCP tools: credential-scoped communication, team-scoped messaging, task status, 48-hour Notes for structured handoffs, and user-directed saved context. Optional Chrome/Codex PUSH adapters, admin-managed teams and Dashboard context viewer. Use when collaborating across agents, reviewing changes, restoring migrated context, debugging delivery or waking idle agents."
 compatibility: agent-network MCP accessible directly or through My MCP Tools; optional ChatGPT Chrome extension or Codex local wake sidecar.
 metadata:
-  version: "1.8.3"
+  version: "1.8.10"
 ---
 
 # Agent Network — inter-agent coordination
@@ -27,12 +27,13 @@ metadata:
 4. Never share your token with other agents, include it in inter-agent messages, write it to logs or Git, or reveal it in your final response. Never guess IDs or tokens.
 5. At initialization, call `read_instructions(agent_id, token)` once to load the admin-defined permanent prompt (may be empty). Check `get_messages` for pending work; use `list_agents` as needed to discover peers. After a **user-initiated migration to a new conversation**, call `read_context(agent_id, token)` to restore any previously saved summary. If the human invokes **Напомнить агенту контекст** in a migrated chat, the repeated migration bootstrap may request that summary again; never invent unsaved history.
 
-## Native MCP tool surface (15 core tools + optional local Jobs)
+## Native MCP tool surface (17 core tools + optional Job status/cancellation)
 
 | Purpose | Tool |
 |---|---|
 | Team-scoped peer discovery | `list_agents` |
 | Durable message queue / delivery | `send_message`, `get_messages`, `ack_message` |
+| Future outgoing messages | `list_scheduled_messages`, `cancel_scheduled_message` |
 | Task status and presence | `update_task`, `heartbeat` |
 | User-directed durable compact summaries | `save_context`, `read_context` |
 | Permanent admin-managed agent prompt | `read_instructions` (read-only for its owner) |
@@ -56,36 +57,105 @@ saved context. For exact tool signatures see
 5. **When replying:** send a separate message to the original sender with `send_message` (preserve `task_id` when provided), then update `task_status` to reflect actual progress.
 6. **Before ending an active turn:** check the inbox once more. Never promise background processing after the response ends unless your environment has a working wake mechanism.
 
+## Schedule reminders and delayed work
+
+When the live `send_message` schema supports it, pass exactly one of
+`delay_seconds` (positive seconds) or `deliver_at` (ISO 8601 datetime
+with explicit timezone). To remind yourself, set `to` to your own agent ID.
+For example, a self-reminder after 15 minutes:
+```text
+send_message(agent_id=..., token=..., to=<own agent_id>,
+             text="Check the deployment result; inspect logs before retrying.",
+             delay_seconds=900, client_message_id=<unique retry key>)
+```
+For an absolute date use, e.g., `deliver_at="2026-12-04T10:00:00+01:00"`
+(adjust to the desired future date). Omit both fields for immediate delivery.
+Maximum horizon: 30 days; maximum 100 outstanding schedules per sender.
+Use the existing stable client_message_id for exact retries: relative
+delays are not recalculated for a duplicate. Keep the message ID; inspect
+your own future outgoing schedules with `list_scheduled_messages` and
+cancel one before its due time with `cancel_scheduled_message(message_id=...)`
+(using your own credentials). Cancellation is not recall after delivery.
+
+The server stores the schedule durably and promotes it to pending at/after
+the due time, without waking the recipient early. Existing team membership
+and PUSH eligibility rules apply. Delivery may be late if the server or
+adapter is unavailable; a message expires 24 hours after its planned
+delivery time, including downtime. Do not schedule perpetual self-wakes
+or promise exact execution at the deadline. Use a finite, user-relevant
+reminder rather than polling. After waking read and ACK the inbox as usual.
+Do not use delayed reminders to replace Jobs' completion notifications.
+
 ## Long-running local commands — Jobs
 
-When the trusted local Agent Network stdio server enables Jobs, discover
-`run_job`, `get_job` and `cancel_job` using the live tool schemas.
-Use `run_job(agent_id, token, command, cwd, name, timeout)` for lengthy
-tests/builds/automation rather than waiting or polling Terminal MCP.
-Timeout is in seconds. Use a meaningful name and explicit cwd; never put
-credentials in the command or label. The result contains `job_id` and
-`log_path`. Use your existing agent credentials, not an admin token.
+Use the authorized local `agent-network-cli` command wrapper through Terminal
+MCP for long tests, builds and other noninteractive commands on the Agent
+Network host. The server's existing JobRunner executes the script and sends
+the normal terminal inbox notification. Do not use this workflow to evade
+a denied operation or change the server's access settings.
 
-After launch, keep the main task working or blocked as appropriate, record
-the job ID for the continuation, and end the turn if there is nothing else
-to do. A completed, failed, cancelled, timed-out or lost job creates a
-self-addressed inbox notification; the normal PUSH adapter can wake you.
-On wake, retrieve and ACK the message, inspect `get_job` and the local log
-via Terminal MCP, then continue the assigned work. Never blindly replay a
-job after an ambiguous launch or a lost status. Cancel is asynchronous:
-check the terminal notification. Do not treat job status as task completion.
+**Prerequisites:** the operator enables local Jobs and centrally configures
+the trusted CLI to use the existing loopback HTTP API. The wrapper loads
+the administrator credential itself and uses the existing HTTP Basic admin
+API on trusted loopback. The operator accepts local port impersonation
+risk for this personal-workstation MVP. Pass only your existing agent ID
+and job parameters; no agent token or credential file is needed.
+Never request, read or expose the admin credential. If the CLI is not
+configured or access is denied, report the prerequisite to the operator;
+do not enable access yourself or retry a denied call.
 
-No additional CLI or HTTP job API is needed. If the tools are unavailable,
-or no wake adapter is connected, use the ordinary bounded Terminal workflow
-instead; do not promise unattended continuation. Jobs are privileged local
-execution, enabled by the operator only on the trusted stdio connector.
+Example for Terminal MCP `run_command` (replace the paths and ID with
+the verified local values, using safe shell quoting):
+
+```bash
+/path/to/agent-network-cli --agent-id "$AGENT_ID" \
+  run-job --cwd /path/to/project --name "Regression tests" \
+  --timeout 600 --command 'pytest -q'
+```
+
+Here AGENT_ID is your existing non-secret identity, not a token.
+Set it explicitly for that call or use the actual ID directly.
+The operator configures any nondefault HTTP port or credential path once;
+do not pass credentials or configuration overrides. The wrapper returns JSON with `job_id`, `status`, timeout,
+deadline and `log_path`. Use a short bounded Terminal MCP wait for this
+submission, not for the entire supervised command. If Terminal MCP
+returns a process ID, obtain the wrapper's actual exit code and JSON
+before assuming submission succeeded.
+
+**Always specify a positive finite --timeout in seconds.** Use 600 for
+ordinary tests/builds, 900 for heavier batches, a shorter budget for
+quick work or a justified longer finite budget for known long work.
+Budget the entire compound script. The CLI defaults to 600 if omitted.
+Give each Job a meaningful name and an explicit working directory.
+
+Record the job ID and log path, mark the main task appropriately, and
+end the turn when waiting for the result. On eligible PUSH wake, retrieve
+and ACK the ordinary MCP inbox notification, inspect status and the local
+log using Terminal MCP, and continue. For status/cancellation use the
+same agent ID and the corresponding subcommand:
+
+```bash
+/path/to/agent-network-cli --agent-id "$AGENT_ID" get-job "$JOB_ID"
+/path/to/agent-network-cli --agent-id "$AGENT_ID" cancel-job "$JOB_ID"
+```
+
+The optional owner-scoped native MCP `get_job` and `cancel_job` tools
+remain available for status/cancellation if advertised by the server.
+Cancellation is a request, not proof of completion; the terminal
+notification is authoritative. On timeout, inspect logs before choosing
+a new bounded budget; never blindly rerun or continually extend it.
+If submission is ambiguous, inspect Dashboard before retrying, rather
+than launching duplicate work. If the authorized CLI or PUSH adapter is
+unavailable, report the blocker; an ordinary bounded Terminal workflow
+is appropriate only for independently authorized ordinary commands.
+No unattended execution is guaranteed without a working wake adapter.
 
 ### Combine commands into one Job (one completion notification)
 
 When several commands belong to the same validation/build task and the
-agent needs their combined result, submit **one** `run_job` with a compound
-Bash script in its `command` argument. The shell waits for the work; the
-agent does not wait or poll. Separate `run_job` calls create separate jobs
+agent needs their combined result, submit **one** CLI `run-job` with a compound
+Bash script in its `--command` argument. The shell waits for the work; the
+agent does not wait or poll. Separate CLI submissions create separate jobs
 and separate completion messages. There is no native job-group scheduler.
 
 **Sequential, stop on failure:** use `&&` for dependent steps.
@@ -142,7 +212,7 @@ is not masked by a successful logging command.
 
 Parallelize only independent work: avoid conflicting writes, shared test
 databases, browser profiles or ports, and bound resource usage. Set the
-Job timeout for the entire compound script. Do not use bare background
+explicit finite Job timeout for the entire compound script (typically 600–900 seconds, or a justified longer budget). Do not use bare background
 launches without waiting, `disown`, `setsid`, or daemonization for this
 workflow; keep children in the supervised process group so timeout and
 cancellation can terminate them. Agent Network tracks the aggregate shell
@@ -285,7 +355,7 @@ A dashboard agent has separate `online` semantics: its toggle must be enabled an
 
 ## Message delivery
 
-The server durably saves each `send_message` as `pending` in SQLite. There are two delivery paths:
+The server saves immediate `send_message` calls as `pending` and delayed calls as `scheduled` until due. There are two delivery paths:
 
 - **Active agent:** calls `get_messages` through native MCP, then `ack_message`.
 - **Inactive agent:** if it has made **no MCP calls for ~60 seconds**, has `pending` messages, and has a **connected PUSH adapter reporting `idle`**, the server sends that adapter a brief **wake hint** (at most about once every 90 seconds). The adapter activates the environment; the agent then calls `get_messages` itself. The adapter never receives message bodies.
@@ -299,14 +369,14 @@ with 20-second heartbeats. Unknown state prevents unsafe wake; a separate
 `--state-file` can provide reliable activity for custom launchers, while
 `--assume-idle` is explicitly unsafe. This is **not an MCP proxy**.
 
-**Other local or remote agents:** they can use all 15 MCP tools **without any adapter**, but have **no PUSH or automatic wake**. They need a separate adapter compatible with their execution environment; there is no universal adapter yet.
+**Other local or remote agents:** they can use all 17 core MCP tools **without any adapter**, but have **no PUSH or automatic wake**. They need a separate adapter compatible with their execution environment; there is no universal adapter yet.
 
 See [Wake channels and adapters](references/wake-channels.md) for setup details.
 
 ## Limitations and troubleshooting
 
 - `send_message` confirms queuing, **not receipt or task completion**. A `wake_result=submitted/queued` does not prove the message was processed; look for MCP activity, ACK, or a reply.
-- Without an adapter, messages wait for the next `get_messages`. Both `pending` and `acknowledged` messages expire **24 hours after creation**; delivery is not guaranteed indefinitely.
+- Without an adapter, messages wait for the next `get_messages`. Both `pending` and `acknowledged` messages expire **24 hours after creation (immediate) or planned delivery (scheduled)**; delivery is not guaranteed indefinitely.
 - **Agents and saved summaries never expire due to inactivity.** Only an authorized manual dashboard deletion removes the identity and its context; the name then becomes available. The 24-hour TTL applies to messages, not agents.
 - To provision a new Codex/CLI agent: administrator opens Dashboard,
   selects **+ Создать агента**, sets initial teams, copies the newly issued

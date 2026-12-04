@@ -52,6 +52,18 @@ class JobRunner:
                 and token not in v}
 
     def run(self, agent_id, token, command, cwd="", name="", timeout=None):
+        self.store.verify(agent_id, token)
+        return self._run(agent_id, token, command, cwd, name, timeout,
+                         lambda *args, **kw: self.store.register_job(agent_id, token, *args, **kw))
+
+    def admin_run(self, agent_id, admin_secret, command, cwd, name, timeout):
+        """Called only after local HTTP admin authentication, never from MCP."""
+        with self.store.lock:
+            self.store._agent(agent_id)
+        return self._run(agent_id, admin_secret, command, cwd, name, timeout,
+                         lambda *args, **kw: self.store.admin_register_job(agent_id, *args, **kw))
+
+    def _run(self, agent_id, token, command, cwd, name, timeout, register):
         if os.name != "posix":
             raise ValueError("Local jobs require Linux or macOS")
         if not command.strip() or len(command) > 100000 or "\x00" in command:
@@ -66,7 +78,6 @@ class JobRunner:
         workdir = Path(cwd or os.getcwd()).resolve(strict=True)
         if not workdir.is_dir():
             raise ValueError("cwd must be a directory")
-        self.store.verify(agent_id, token)
         env = self.child_env(token)
         with self.lock:
             if self.closing:
@@ -85,8 +96,7 @@ class JobRunner:
             # includes registration and worker scheduling delays.
             started = timeout_clock()
             created_at = time.time()
-            job = self.store.register_job(agent_id, token, jid, label, socket.gethostname(),
-                                          str(log), timeout, created_at=created_at)
+            job = register(jid, label, socket.gethostname(), str(log), timeout, created_at=created_at)
             active = ActiveJob(agent_id)
             self.active[jid] = active
             active.thread = threading.Thread(
@@ -172,12 +182,18 @@ class JobRunner:
 
     def cancel(self, agent_id, token, job_id):
         with self.lock:
-            job = self.store.get_job(agent_id, token, job_id)
-            active = self.active.get(job_id)
-            if active and not active.finished.is_set() and job["status"] == "running":
-                active.cancel.set()
-                return {**job, "cancellation_requested": True}
-            return {**job, "cancellation_requested": False}
+            return self._cancel(self.store.get_job(agent_id, token, job_id))
+
+    def admin_cancel(self, agent_id, job_id):
+        with self.lock:
+            return self._cancel(self.store.admin_get_job(agent_id, job_id))
+
+    def _cancel(self, job):
+        active = self.active.get(job["job_id"])
+        if active and not active.finished.is_set() and job["status"] == "running":
+            active.cancel.set()
+            return {**job, "cancellation_requested": True}
+        return {**job, "cancellation_requested": False}
 
     def delete_owner(self, agent_id):
         # Serialize deletion with registration, so no new job for a deleted
