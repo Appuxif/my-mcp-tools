@@ -448,6 +448,8 @@ test('first PUSH introduces new identity only once, with no Start prompt',async(
   await h.tick();
   const second=h.events.filter(e=>e.type==='agent:send').at(-1).body.text;
   assert.match(second,/\[Agent Network wake\]/);
+  assert.match(second,/agent-network-cli --agent-id uuid-identity-1 get-messages/);
+  assert.match(second,/agent-network-cli --agent-id uuid-identity-1 ack-message --message-id MESSAGE_ID/);
   assert.equal(second.includes('read_instructions(agent_id, token)'),false);
   assert.equal(h.events.filter(e=>e.type==='agent:send').length,2);
 });

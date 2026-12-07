@@ -27,10 +27,13 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from mcp.server.mcpserver import MCPServer, Context
-from pydantic import BaseModel
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import BaseModel, ValidationError
 
-from .store import Store, opaque_id
+from .store import InvalidAgentToken, LocalAgentAccess, Store, opaque_id
+from .operations import build_operations, mcp_wire_signature
 from .job_runner import JobRunner
+from .telegram_bot import TelegramConfig, run_telegram
 
 
 @dataclass
@@ -42,6 +45,7 @@ class Config:
     maintenance_seconds: float = 300.0
     admin_token_file: str = ""  # default: alongside the private SQLite database
     enable_local_jobs: bool = False
+    telegram: TelegramConfig | None = None
 
 
 class AgentCreate(BaseModel):
@@ -289,6 +293,7 @@ def create_app(config: Config | None = None) -> FastAPI:
     config = config or Config(
         database=os.getenv("AGENT_NETWORK_DB", "data/agent-network.db"),
         inactive_seconds=float(os.getenv("AGENT_NETWORK_INACTIVE_SECONDS", "60")),
+        telegram=TelegramConfig.from_env(),
     )
     # Loopback listeners are vulnerable to DNS rebinding without Host checks.
     # Extra names support explicitly trusted private reverse proxies.
@@ -317,7 +322,8 @@ def create_app(config: Config | None = None) -> FastAPI:
             "an authorized Chrome extension. The administrator provides your "
             "existing agent_id and token; native MCP has no registration tool. "
             "Never create an alternate identity. list_agents is scoped to shared "
-            "teams. Messages are delivered over native MCP. "
+            "teams. Messages are delivered through Agent Network; use native MCP "
+            "or the operator-configured local CLI fallback if MCP is unavailable. "
             "Use get_messages to read pending messages and ack_message only after "
             "you have received them. Notes are private drafts until explicitly "
             "finalized; finalization never delivers a message or wakes an agent. "
@@ -335,7 +341,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         ),
     )
 
-    def audit(fn):
+    def audit(fn, *, source="mcp"):
         """Record tool input with credential fields removed before SQLite storage."""
         signature = inspect.signature(fn)
         @functools.wraps(fn)
@@ -349,6 +355,14 @@ def create_app(config: Config | None = None) -> FastAPI:
                 # claimed agent_id; record only an authenticated identity.
                 resolved_agent_id = str(signature.bind(*args, **kwargs).arguments.get("agent_id") or "")
                 return result
+            except InvalidAgentToken:
+                status = "error"
+                if source == "cli":
+                    raise
+                raise ToolError(
+                    "Invalid agent token. Use the exact agent_id and token from your "
+                    "latest agent binding or wake signal. Do not register a new agent."
+                ) from None
             except Exception:
                 status = "error"
                 raise
@@ -362,139 +376,26 @@ def create_app(config: Config | None = None) -> FastAPI:
                                  and not isinstance(value, Context)}
                 except TypeError:
                     arguments = {"_invalid_arguments": True}
-                store.record_tool_call(
-                    fn.__name__, status,
-                    (time.perf_counter() - started) * 1000,
-                    agent_id=resolved_agent_id,
-                    arguments=arguments,
-                )
+                if source == "cli":
+                    arguments.pop("token", None)  # Internal principal, not a wire credential.
+                # Diagnostic logging must not override an already committed
+                # operation or mask its original error (same rule as Jobs).
+                try:
+                    store.record_tool_call(
+                        ("cli." if source == "cli" else "") + fn.__name__, status,
+                        (time.perf_counter() - started) * 1000,
+                        agent_id=resolved_agent_id,
+                        arguments=arguments,
+                    )
+                except Exception:
+                    logging.getLogger(__name__).error("Could not record agent operation audit: %s", fn.__name__)
         return logged
 
-    @mcp.tool()
-    @audit
-    def list_agents(agent_id: str, token: str) -> list[dict]:
-        """List registered agents, descriptions, task state and presence."""
-        store.touch_mcp(agent_id, token)
-        return store.agents(
-            present_ids={x[0] for x in broker.connections.values()},
-            requester_id=agent_id,
-        )
-
-    @mcp.tool()
-    @audit
-    def send_message(agent_id: str, token: str, to: str, text: str,
-                     task_id: str = "", client_message_id: str = "",
-                     delay_seconds: float | None = None, deliver_at: str | None = None) -> dict:
-        """Send now or schedule delivery: delay_seconds or timezone-aware ISO 8601
-        deliver_at (mutually exclusive, future, max 30 days). Same client_message_id
-        and arguments deduplicate retries, including scheduled sends."""
-        return store.send(agent_id, token, to, text, task_id, client_message_id,
-                          delay_seconds=delay_seconds, deliver_at=deliver_at)
-
-    @mcp.tool()
-    @audit
-    def list_scheduled_messages(agent_id: str, token: str) -> list[dict]:
-        """List your own outgoing scheduled messages, including self-reminders."""
-        return store.list_scheduled_messages(agent_id, token)
-
-    @mcp.tool()
-    @audit
-    def cancel_scheduled_message(agent_id: str, token: str, message_id: str) -> dict:
-        """Cancel your own future scheduled message. Cannot recall due messages."""
-        return store.cancel_scheduled_message(message_id, agent_id=agent_id, token=token)
-
-    @mcp.tool()
-    @audit
-    def get_messages(agent_id: str, token: str, limit: int = 30) -> list[dict]:
-        """Read pending messages without consuming them; call ack_message after receipt."""
-        return store.inbox(agent_id, token, limit)
-
-    @mcp.tool()
-    @audit
-    def ack_message(agent_id: str, token: str, message_id: str) -> dict:
-        """Acknowledge a specific inbox message after processing or saving it."""
-        return store.acknowledge(agent_id, token, message_id)
-
-    @mcp.tool()
-    @audit
-    def update_task(agent_id: str, token: str, task: str, status: str) -> dict:
-        """Set current task and status: idle, working, blocked, done or failed."""
-        return store.update_task(agent_id, token, task, status)
-
-    @mcp.tool()
-    @audit
-    def save_context(agent_id: str, token: str, context: str) -> dict:
-        """Overwrite this agent's durable compact summary (max 128 KiB). Call ONLY
-        after an explicit user request to /compact or save work; never automatically
-        or on a timer. Not for secrets or routine message exchange."""
-        return store.save_context(agent_id, token, context)
-
-    @mcp.tool()
-    @audit
-    def read_context(agent_id: str, token: str) -> dict:
-        """Read this agent's stored summary (or exists=false). Use ONLY on an
-        explicit user request or user-initiated migration to a new chat; do not
-        poll or reread for each task/wake. Context is private to this agent."""
-        return store.read_context(agent_id, token)
-
-    @mcp.tool()
-    @audit
-    def read_instructions(agent_id: str, token: str) -> dict:
-        """Read your own administrator-managed persistent instructions/prompt.
-        Call once at initialization or when explicitly reminded to reload them.
-        Read-only for agents; instructions are independent of saved context."""
-        return store.read_instructions(agent_id, token)
-
-    @mcp.tool()
-    @audit
-    def create_note(agent_id: str, token: str, title: str,
-                    description: str) -> dict:
-        """Create a private draft note (48h TTL). Does not notify other agents."""
-        return store.create_note(agent_id, token, title, description)
-
-    @mcp.tool()
-    @audit
-    def add_to_note(agent_id: str, token: str, note_id: str,
-                    title: str, description: str) -> dict:
-        """Add a titled subnote to your own draft. Returns subnote_id."""
-        return store.add_to_note(agent_id, token, note_id, title, description)
-
-    @mcp.tool()
-    @audit
-    def update_subnote(agent_id: str, token: str, note_id: str, subnote_id: str,
-                       title: str, description: str) -> dict:
-        """Revise a subnote in your draft before finalizing."""
-        return store.update_subnote(
-            agent_id, token, note_id, subnote_id, title, description
-        )
-
-    @mcp.tool()
-    @audit
-    def remove_from_note(agent_id: str, token: str, note_id: str,
-                         subnote_id: str) -> dict:
-        """Remove a subnote from your draft; finalized notes are immutable."""
-        return store.remove_from_note(agent_id, token, note_id, subnote_id)
-
-    @mcp.tool()
-    @audit
-    def finalize_note(agent_id: str, token: str, note_id: str) -> dict:
-        """Make note immutable/shareable; does NOT send or notify anyone.
-        To deliver it, explicitly send_message with note_id in text."""
-        return store.finalize_note(agent_id, token, note_id)
-
-    @mcp.tool()
-    @audit
-    def read_note(agent_id: str, token: str, note_id: str) -> dict:
-        """Read your draft or a finalized note of a shared-team agent by ID.
-        Reading does not consume a note; notes expire 48h after creation."""
-        return store.read_note(agent_id, token, note_id)
-
-    @mcp.tool()
-    @audit
-    def heartbeat(agent_id: str, token: str) -> dict:
-        """Mark MCP activity for the authenticated agent."""
-        store.touch_mcp(agent_id, token)
-        return {"ok": True}
+    operations = build_operations(store, broker)
+    cli_handlers = {}
+    for operation in operations.items.values():
+        mcp.add_tool(mcp_wire_signature(audit(operation.handler)))
+        cli_handlers[operation.name] = audit(operation.handler, source="cli")
 
     if runner is not None:
         def require_local_transport(ctx: Context):
@@ -533,11 +434,19 @@ def create_app(config: Config | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         async with mcp.session_manager.run():
+            telegram_task = None
             try:
                 store.recover_jobs()
                 await broker.start()
+                if config.telegram is not None:
+                    telegram_task = asyncio.create_task(
+                        run_telegram(config.telegram, store, operations),
+                        name="agent-network-telegram")
                 yield
             finally:
+                if telegram_task is not None:
+                    telegram_task.cancel()
+                    await asyncio.gather(telegram_task, return_exceptions=True)
                 if runner is not None:
                     await asyncio.to_thread(runner.close)
                 await broker.stop()
@@ -555,6 +464,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             path.rstrip("/") == "/dashboard"
             or path.startswith("/dashboard-assets/")
             or path.startswith("/api/v1/dashboard")
+            or path.startswith("/api/v1/cli/")
             or (path == "/api/v1/agents" and method == "GET")
             or path == "/api/v1/health"
             or path in ("/docs", "/redoc", "/openapi.json")
@@ -738,25 +648,41 @@ def create_app(config: Config | None = None) -> FastAPI:
                 headers={"WWW-Authenticate":'Basic realm="Agent Network Dashboard"'},
             )
 
-    @app.post("/api/v1/dashboard/jobs/{operation}")
-    async def local_job_operation(operation: str, req: Request) -> dict:
-        """Privileged local CLI endpoint, using existing Dashboard Basic auth."""
+    @app.get("/api/v1/dashboard/jobs")
+    def dashboard_jobs(req: Request, page: int = Query(1, ge=1, le=1_000_000_000),
+                       agent_id: str | None = Query(None, max_length=128)) -> JSONResponse:
         require_dashboard_admin(req)
-        if runner is None:
-            raise HTTPException(403, "Local jobs are disabled")
-        if operation not in ("run-job", "get-job", "cancel-job"):
-            raise HTTPException(404, "Unknown job operation")
+        return JSONResponse(store.dashboard_jobs(page=page, agent_id=agent_id))
+
+    async def read_cli_json(req: Request) -> dict:
         if req.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
             raise HTTPException(415, "JSON required")
-
-        # Bound request size; do not use validation errors that echo input.
         raw = bytearray()
         async for chunk in req.stream():
             raw.extend(chunk)
             if len(raw) > 1024 * 1024:
-                raise HTTPException(413, "Job request too large")
+                raise HTTPException(413, "CLI request too large")
         try:
             body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError("Invalid request")
+            # Reject invalid Unicode, non-finite numbers and accidental credential
+            # copies before either executing or auditing an operation.
+            text = json.dumps(body, ensure_ascii=False, allow_nan=False)
+            text.encode("utf-8")
+            if admin_token in text:
+                raise ValueError("Credential in arguments")
+            return body
+        except (ValueError, OverflowError, RecursionError):
+            raise HTTPException(400, "Invalid CLI request") from None
+
+    def perform_local_job(operation: str, body: dict) -> dict:
+        """One implementation shared by the original job API and generic CLI."""
+        if runner is None:
+            raise HTTPException(403, "Local jobs are disabled")
+        if operation not in ("run-job", "get-job", "cancel-job"):
+            raise HTTPException(404, "Unknown job operation")
+        try:
             if not isinstance(body, dict):
                 raise ValueError("Invalid request")
             expected = ({"agent_id", "command", "cwd", "name", "timeout"} if operation == "run-job"
@@ -820,6 +746,86 @@ def create_app(config: Config | None = None) -> FastAPI:
                         agent_id=identity, arguments=metadata)
                 except Exception:
                     logging.getLogger(__name__).error("Could not record local CLI audit")
+
+        return execute()
+
+    @app.post("/api/v1/dashboard/jobs/{operation}")
+    async def local_job_operation(operation: str, req: Request) -> dict:
+        require_dashboard_admin(req)
+        if runner is None:
+            raise HTTPException(403, "Local jobs are disabled")
+        if operation not in ("run-job", "get-job", "cancel-job"):
+            raise HTTPException(404, "Unknown job operation")
+        body = await read_cli_json(req)
+        return await asyncio.to_thread(perform_local_job, operation, body)
+
+    if runner is not None:
+        # The CLI keeps its existing job semantics: no artificial agent activity
+        # from submission, status lookup or cancellation.
+        def run_job(agent_id: str, token: LocalAgentAccess, command: str,
+                    cwd: str, name: str = "Shell command", timeout: float = 600.0) -> dict:
+            """Launch a supervised local command; cwd is absolute, timeout in seconds."""
+            return perform_local_job("run-job", dict(agent_id=agent_id, command=command,
+                                                     cwd=cwd, name=name, timeout=timeout))
+
+        def get_job(agent_id: str, token: LocalAgentAccess, job_id: str) -> dict:
+            """Read an owned job's status and log path."""
+            return perform_local_job("get-job", dict(agent_id=agent_id, job_id=job_id))
+
+        def cancel_job(agent_id: str, token: LocalAgentAccess, job_id: str) -> dict:
+            """Request cancellation of an owned job; await its terminal notification."""
+            return perform_local_job("cancel-job", dict(agent_id=agent_id, job_id=job_id))
+
+        for handler in (run_job, get_job, cancel_job):
+            operations.add(handler)
+            cli_handlers[handler.__name__] = handler  # Jobs already audit in perform_local_job.
+
+    @app.get("/api/v1/cli/tools")
+    def cli_tools(req: Request) -> dict:
+        require_dashboard_admin(req)
+        return {"tools": [op.describe() for op in operations.items.values()]}
+
+    @app.get("/api/v1/cli/tools/{name}")
+    def cli_tool_schema(name: str, req: Request) -> dict:
+        require_dashboard_admin(req)
+        operation = operations.items.get(name)
+        if operation is None:
+            raise HTTPException(404, "Unknown CLI tool")
+        return operation.describe()
+
+    @app.post("/api/v1/cli/call")
+    async def cli_call(req: Request):
+        require_dashboard_admin(req)
+        body = await read_cli_json(req)
+        if set(body) != {"agent_id", "tool", "arguments"}:
+            raise HTTPException(400, "Expected agent_id, tool and arguments")
+        agent_id, name, arguments = body["agent_id"], body["tool"], body["arguments"]
+        if (not isinstance(agent_id, str) or not agent_id.strip() or len(agent_id) > 128
+                or not isinstance(name, str) or not isinstance(arguments, dict)):
+            raise HTTPException(400, "Invalid CLI call")
+        operation = operations.items.get(name)
+        if operation is None:
+            raise HTTPException(404, "Unknown CLI tool")
+        try:
+            values = operation.validate(arguments)
+        except ValidationError:
+            raise HTTPException(400, "Invalid tool arguments; see schema " + name) from None
+
+        def execute():
+            # This object is created only here, after the existing local Basic
+            # gate. It cannot be supplied in JSON or as a native MCP token.
+            access = LocalAgentAccess(agent_id)
+            try:
+                return cli_handlers[name](agent_id=agent_id, token=access, **values)
+            except HTTPException:
+                raise
+            except PermissionError as exc:
+                raise HTTPException(403, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            except Exception:
+                logging.getLogger(__name__).exception("CLI operation failed: %s", name)
+                raise HTTPException(500, "CLI operation failed; check server before retrying") from None
 
         return await asyncio.to_thread(execute)
 
@@ -1268,7 +1274,7 @@ def main():
     args = parser.parse_args()
     if args.host not in ("127.0.0.1", "::1", "localhost"):
         parser.error("MVP is loopback-only. Use a protected private tunnel for remote agents.")
-    uvicorn.run(create_app(Config(database=args.db, inactive_seconds=args.inactive_seconds)),
+    uvicorn.run(create_app(Config(database=args.db, inactive_seconds=args.inactive_seconds, telegram=TelegramConfig.from_env())),
                 host=args.host, port=args.port, log_level="info")
 
 

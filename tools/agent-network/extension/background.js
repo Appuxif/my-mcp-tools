@@ -400,6 +400,7 @@ async function wake(tabId, record, ws, msg) {
         'Use these exact credentials with the native agent-network MCP get_messages tool. Do not register a new agent.',
         'Keep the token private; do not send it in inter-agent messages or logs.',
         'Read and acknowledge messages through MCP, then continue the assigned work.',
+        'If native MCP is unavailable but the configured local terminal works, use agent-network-cli --agent-id '+record.agentId+' get-messages; then agent-network-cli --agent-id '+record.agentId+' ack-message --message-id MESSAGE_ID (replace MESSAGE_ID with the returned message ID). No token in CLI commands. Do not use fallback to bypass a denied operation.',
         'This is only a wake signal; the message contents are never delivered through the browser.',
       ].join('\n')+
         (introduce
@@ -686,17 +687,18 @@ function bootstrapPrompt(record, migrated=false) {
     'Description: ' + record.description,
     'Team membership is read-only for agents; only a human administrator can change teams.',
     'Use list_agents to discover peers sharing one or more of your teams.',
-    'Use the native agent-network MCP tools for ALL inter-agent messages.',
+    'Use native agent-network MCP tools for inter-agent messages. If MCP is unavailable, the operator-configured local agent-network-cli is the fallback for the same operations. Do not use fallback to bypass a denied operation.',
+    'For the CLI, pass only --agent-id '+record.agentId+' before the command. Use tools, schema TOOL, or call TOOL --json JSON for discovery and invocation. Never pass tokens in shell commands.',
     'agent_id: ' + record.agentId,
     'token: ' + record.token,
     'Keep the token private. Use list_agents/get_messages/send_message/ack_message.',
-    'Call native MCP read_instructions(agent_id, token) NOW to load the permanent administrator-defined instructions before starting work.',
+    'Call native MCP read_instructions(agent_id, token) NOW to load the permanent administrator-defined instructions before starting work (CLI fallback: read-instructions).',
     'These instructions are independent of saved context, read-only for agents, and may be updated in the Dashboard.',
     'Call get_messages now to check for pending work. Wake signals will arrive through this chat.',
     'Use save_context only when the user explicitly asks you to compact/save this chat; never automatically.',
     ...(migrated ? [
       'This is a new ChatGPT conversation. Prior ChatGPT conversation history was not copied.',
-      'Call native MCP read_context(agent_id, token) now to restore the saved compact summary from the prior conversation.',
+      'Call native MCP read_context(agent_id, token) now to restore the saved compact summary from the prior conversation (CLI fallback: read-context).',
       'Continue from that saved context when it exists. If no summary was saved, do not invent one.',
       'Continue using the same Agent Network ID, profile, pending inbox and task state.'
     ] : []),

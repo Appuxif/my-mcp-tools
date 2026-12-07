@@ -109,6 +109,39 @@ class JobsMixin:
             return self.db.execute("DELETE FROM command_jobs WHERE finished_at<=?",
                                    ((time.time() if at is None else at)-JOB_RETENTION,)).rowcount
 
+    def dashboard_job_counts(self):
+        """Compact counts for the live admin snapshot, not full job histories."""
+        with self.lock:
+            return {
+                row["agent_id"]: {"total": row["total"], "running": row["running"]}
+                for row in self.db.execute(
+                    "SELECT j.agent_id, count(*) AS total, "
+                    "sum(j.status='running') AS running FROM command_jobs j "
+                    "JOIN agents a ON a.agent_id=j.agent_id GROUP BY j.agent_id")
+            }
+
+    def dashboard_jobs(self, page=1, agent_id=None):
+        """Admin-only paginated history; active jobs first, stable tie-breaker."""
+        if not 1 <= page <= 1_000_000_000:
+            raise ValueError("Invalid page")
+        with self.lock:
+            where = " WHERE j.agent_id=?" if agent_id is not None else ""
+            args = (agent_id,) if agent_id is not None else ()
+            source = " FROM command_jobs j JOIN agents a ON a.agent_id=j.agent_id" + where
+            counts = self.db.execute(
+                "SELECT count(*) AS total, coalesce(sum(j.status='running'),0) AS running" + source,
+                args).fetchone()
+            total = counts["total"]
+            size = 10
+            pages = max(1, (total + size - 1) // size)
+            page = min(page, pages)
+            items = [public_job(row) for row in self.db.execute(
+                "SELECT j.*, a.name AS agent_name" + source +
+                " ORDER BY (j.status='running') DESC,j.created_at DESC,j.job_id DESC LIMIT ? OFFSET ?",
+                (*args, size, (page - 1) * size))]
+            return {"items": items, "total": total, "running": counts["running"],
+                    "page": page, "pages": pages, "page_size": size, "now": time.time()}
+
     def jobs_for_owner(self, agent_id):
         with self.lock:
             return [public_job(row) for row in self.db.execute(

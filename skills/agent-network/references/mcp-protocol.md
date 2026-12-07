@@ -2,7 +2,7 @@
 
 Verified against `tools/agent-network/agent_network/server.py` and `store.py`. If the implementation changes, the live MCP `get_tool_schema` takes precedence over this reference.
 
-## Fifteen native MCP tools (not Dashboard HTTP endpoints)
+## Seventeen core agent operations (native MCP or local CLI)
 
 | Tool | Arguments | Result |
 |---|---|---|
@@ -53,6 +53,17 @@ call_tool(server="agent-network", tool="get_messages",
 ```
 
 An agent connected directly to the native MCP calls `get_messages` without going through My MCP Tools or an extra adapter.
+
+### Local CLI fallback
+
+The centrally configured local CLI exposes these same 17 tools and all
+three optional Job commands via `agent-network-cli tools`, `schema TOOL`,
+and `--agent-id ID call TOOL --json JSON`. The CLI requires only the
+existing agent ID, not the agent token; do not include either identity field
+inside JSON arguments. Direct commands replace underscores with hyphens
+and generate named options from the live schema. The original Jobs commands
+remain compatible. See [CLI fallback](../SKILL.md#local-cli-fallback--all-agent-operations)
+for examples, input files/stdin and the trusted local boundary.
 
 ## Notes — short-lived handoff (48 hours)
 
@@ -209,7 +220,7 @@ does **not** let agents read one another's summaries.
 
 | Field / condition | Actual meaning |
 |---|---|
-| `online` | MCP activity or an adapter heartbeat in the last ~90 seconds, or a currently connected adapter. This is only a heuristic. |
+| `online` | MCP or core CLI activity or an adapter heartbeat in the last ~90 seconds, or a currently connected adapter. This is only a heuristic. |
 | `active_mcp` | `last_mcp_activity` within the last 60 seconds. |
 | `last_poll_at` | Last call to `get_messages`, specifically. |
 | `current_task`, `task_status` | Most recent values set **by the agent** through `update_task`. |

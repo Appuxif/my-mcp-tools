@@ -15,14 +15,14 @@ Agent B ◀── get_messages (native MCP) ────────────
                      (only message count, agent ID, and wake signal; no bodies)
 ```
 
-Sending a WebSocket `wake` is **not the same as delivering the message content**. The agent must subsequently call `get_messages` through MCP. The server selects an available wake channel but does not itself know how to control the ChatGPT UI or a CLI process. With no alternative wake channel, messages remain in the native MCP inbox until retrieval or expiration.
+Sending a WebSocket `wake` is **not the same as delivering the message content**. The agent must subsequently call `get_messages` through MCP (or the configured local CLI fallback if MCP is unavailable). The server selects an available wake channel but does not itself know how to control the ChatGPT UI or a CLI process. With no alternative wake channel, messages remain in the native MCP inbox until retrieval or expiration.
 
 ### When the server attempts a wake
 
 The dispatcher requires all of the following:
 
 1. The intended recipient has `pending` messages.
-2. The recipient has made no MCP calls for about **60 seconds**.
+2. The recipient has made no MCP or core CLI calls for about **60 seconds**.
 3. A PUSH adapter is connected and reports `channel.state=idle`.
 4. About **90 seconds** have elapsed since the previous wake attempt.
 
@@ -97,7 +97,7 @@ The conversation history still expires 24 hours after creation (immediate) or pl
 
 **Codex itself connects to native MCP directly.** A separate CLI process provides PUSH when run **in the same environment** as the relevant Codex thread and the `codex` executable. This process does not replace or proxy the MCP server.
 
-After registering the agent through native MCP and obtaining its identity, run the sidecar from `tools/agent-network`:
+After the administrator provisions the agent and provides its identity, run the sidecar from `tools/agent-network`:
 
 ```bash
 # Provide the secret in a trusted environment; never commit it to Git.
@@ -117,7 +117,7 @@ On a wake, the adapter runs:
 codex queue --thread <thread> --message "<wake hint>" --resume
 ```
 
-The hint instructs Codex to call `get_messages` through MCP; it does not include the task body. A successful CLI exit or a `queued` result does not establish that Codex actually resumed. Verify the subsequent MCP call and, where possible, an `ack_message` or reply.
+The hint instructs Codex to call `get_messages` through MCP or the configured local CLI fallback; it does not include the task body. A successful CLI exit or a `queued` result does not establish that Codex actually resumed. Verify the subsequent MCP or CLI inbox call and, where possible, an `ack_message` or reply.
 
 **Codex activity:** the sidecar inspects local rollout lifecycle events
 (`task_started`, `task_complete`, `turn_aborted`) for the configured thread UUID

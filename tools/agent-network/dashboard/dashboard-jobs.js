@@ -1,4 +1,4 @@
-/* Admin dashboard overview, using the existing authenticated snapshot. */
+/* Shared, paginated administrator Jobs history dialog. */
 (() => {
   const $=id=>document.getElementById(id);
   const labels={running:'Выполняется',succeeded:'Готово',failed:'Ошибка',
@@ -42,29 +42,32 @@
       timeoutKnown:job.timeout_known===true,timeoutSeconds:job.timeout_seconds,
       deadlineAt:job.deadline_at},now);
   }
-  globalThis.AgentNetworkJobTiming=timing;
-  function render(data){
-    const jobs=(data.agents||[]).flatMap(agent=>
-      (agent.jobs||[]).map(job=>({...job,agentName:agent.name})));
-    jobs.sort((a,b)=>Number(b.status==='running')-Number(a.status==='running')||
-      Number(b.created_at)-Number(a.created_at));
-    $('jobs-count').textContent=jobs.filter(j=>j.status==='running').length+
-      ' активных / '+jobs.length;
+  const dialog=$('jobs-dialog');
+  let agentId=null,page=1,pages=1,generation=0,busy=false;
+  function empty(message){
     const body=$('jobs-body');
     body.replaceChildren();
-    if(!jobs.length){
-      add(add(body,'tr'),'td','Команд пока нет.','table-empty').colSpan=9;
-      return;
-    }
-    for(const job of jobs){
+    add(add(body,'tr'),'td',message,'table-empty').colSpan=9;
+  }
+  function pager(){
+    $('jobs-page').textContent=page+' / '+pages;
+    $('jobs-prev').disabled=busy||page<=1;
+    $('jobs-next').disabled=busy||page>=pages;
+    $('jobs-refresh').disabled=busy;
+  }
+  function render(data){
+    const body=$('jobs-body');
+    body.replaceChildren();
+    if(!data.items.length)empty('Команд пока нет.');
+    for(const job of data.items){
       const row=add(body,'tr');
       add(row,'td',job.name||'Shell command').title=job.job_id;
-      add(row,'td',job.agentName||'—');
+      add(row,'td',job.agent_name||'—');
       const known=Object.hasOwn(labels,job.status);
       add(row,'td',known?labels[job.status]:'Неизвестно',
           'job-status'+(known?' '+job.status:''));
       add(row,'td',job.exit_code??'—');
-      const times=timing(job,data.server?.now??Date.now()/1000);
+      const times=timing(job,data.now);
       add(row,'td',times.start);
       add(row,'td',times.elapsed);
       add(row,'td',times.timeout);
@@ -72,6 +75,88 @@
       const path=add(add(row,'td'),'code',job.log_path||'—','jobs-log-path');
       path.title=job.log_path||'';
     }
+    page=data.page;
+    pages=data.pages;
+    $('jobs-status').textContent=data.running+' активных / '+data.total;
+    $('jobs-total').textContent='Всего: '+data.total+' · '+data.page_size+' на странице';
   }
-  document.addEventListener('agent-network:snapshot',event=>render(event.detail));
+
+  async function load(target=page,manual=false){
+    if(!dialog.open || busy)return;
+    const request=++generation;
+    busy=true;
+    if(manual){
+      $('jobs-status').textContent='Загрузка…';
+      $('jobs-scroll').scrollTop=0;
+    }
+    pager();
+    try{
+      const url=new URL('/api/v1/dashboard/jobs',location.origin);
+      url.searchParams.set('page',String(target));
+      if(agentId!==null)url.searchParams.set('agent_id',agentId);
+      const response=await fetch(url.href,{cache:'no-store',credentials:'same-origin',
+        headers:{Accept:'application/json'}});
+      if(!response.ok)throw Error('HTTP '+response.status);
+      const data=await response.json();
+      if(!Array.isArray(data.items)||!Number.isSafeInteger(data.page)||
+          !Number.isSafeInteger(data.pages)||data.page<1||data.page>data.pages)
+        throw Error('Некорректный ответ сервера');
+      if(request!==generation||!dialog.open)return;
+      render(data);
+    }catch(error){
+      if(request!==generation||!dialog.open)return;
+      $('jobs-status').textContent='Ошибка загрузки: '+String(error.message||error);
+      if(manual){
+        empty('Не удалось загрузить Jobs. Нажмите «Обновить».');
+      }
+    }finally{
+      if(request===generation){
+        busy=false;
+        pager();
+      }
+    }
+  }
+  function open(detail={}){
+    ++generation;
+    busy=false;
+    agentId=detail.agentId??null;
+    page=pages=1;
+    $('jobs-title').textContent=agentId===null?'Jobs всех агентов':'Jobs · '+(detail.agentName||agentId);
+    $('jobs-meta').textContent='Сначала активные, затем последние завершённые · история за 7 дней';
+    $('jobs-total').textContent='10 на странице';
+    empty('Загрузка…');
+    if(!dialog.open)dialog.showModal();
+    document.body.classList.add('jobs-open');
+    $('jobs-close').focus();
+    void load(1,true);
+  }
+  function close(){
+    if(dialog.open)dialog.close();
+  }
+  dialog.addEventListener('close',()=>{
+    ++generation;
+    busy=false;
+    document.body.classList.remove('jobs-open');
+  });
+  dialog.addEventListener('click',event=>{
+    if(event.target!==dialog)return;
+    const bounds=dialog.getBoundingClientRect();
+    if(event.clientX<bounds.left||event.clientX>bounds.right||
+       event.clientY<bounds.top||event.clientY>bounds.bottom)close();
+  });
+  $('jobs-open').addEventListener('click',()=>open());
+  $('jobs-close').addEventListener('click',close);
+  $('jobs-refresh').addEventListener('click',()=>void load(page,true));
+  $('jobs-prev').addEventListener('click',()=>{if(page>1)void load(page-1,true);});
+  $('jobs-next').addEventListener('click',()=>{if(page<pages)void load(page+1,true);});
+  document.addEventListener('agent-network:jobs-open',event=>open(event.detail));
+  document.addEventListener('agent-network:snapshot',event=>{
+    const counts=(event.detail.agents||[]).reduce((sum,agent)=>{
+      sum.running+=agent.job_counts?.running||0;
+      sum.total+=agent.job_counts?.total||0;
+      return sum;
+    },{running:0,total:0});
+    $('jobs-count').textContent=counts.running+' активных / '+counts.total;
+    if(dialog.open)void load();
+  });
 })();

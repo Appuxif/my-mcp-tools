@@ -131,13 +131,13 @@ The optional `agent-network` upstream is documented in
 [agent skill](skills/agent-network/SKILL.md). Human administrators create
 identities through the authenticated Dashboard or Chrome Extension; there
 is **no `register_agent` native MCP tool**. Existing agents use 17
-message/task/context/Notes tools, including scheduled delivery. The optional `--enable-local-jobs` stdio
+message/task/context/Notes tools, including scheduled delivery. The same core operations are available through the configured local `agent-network-cli` fallback when native MCP is unavailable but the local HTTP server and terminal still work. The optional `--enable-local-jobs` stdio
 flag enables the shared JobRunner and owner-scoped status/cancellation;
 command submission uses the trusted local CLI via the existing loopback HTTP Basic admin API,
 with one centralized admin credential and only the agent ID for notification ownership.
 Completion notifications use the existing inbox and PUSH. This MVP assumes
 a trusted personal workstation and genuine server ownership of the port; see
-the Agent Network README for the explicitly accepted local impersonation risk. The temporary 48-hour Notes mechanism lets
+the Agent Network README for the explicitly accepted local impersonation risk. An optional embedded Telegram bot gives the human operator a private inline-button messaging interface; set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_USER_ID` in the local `.env` and restart Agent Network (see [Telegram setup](tools/agent-network/README.md#telegram-bot--optional-embedded-human-operator)). The temporary 48-hour Notes mechanism lets
 agents collect multiple findings before sharing a single completed report:
 finalizing a Note sends nothing; the author must explicitly send its
 `note_id` as message text. An administrator can rotate a lost token without

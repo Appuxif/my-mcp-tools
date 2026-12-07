@@ -136,6 +136,8 @@ class StdioDebugIntegrationTests(unittest.IsolatedAsyncioTestCase):
                       "--port", str(port), "--db", str(db)],
                 env={
                     "PYTHONPATH": str(root),
+                    "TELEGRAM_BOT_TOKEN": "",
+                    "TELEGRAM_USER_ID": "",
                     "AGENT_NETWORK_DEBUG": "1",
                     "AGENT_NETWORK_DEBUG_LOG": str(log_path),
                 },

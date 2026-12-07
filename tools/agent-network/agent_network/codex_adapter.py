@@ -1,6 +1,6 @@
 """Optional wake-only sidecar for a locally installed Codex CLI session.
 
-The agent connects to the native MCP server directly. This process ONLY listens
+The agent connects to native MCP or the configured local CLI fallback. This process ONLY listens
 for wake hints, and invokes codex queue for the configured local thread.
 """
 from __future__ import annotations
@@ -54,6 +54,10 @@ def queue_wake(thread: str, agent_id: str, count: int,
         f"[Agent Network wake] Pending messages: {count}. "
         f"Resume your registered agent identity {agent_id} and call the native "
         "agent-network MCP get_messages tool. Acknowledge messages after reading. "
+        f"If MCP is unavailable and the local CLI is configured, use agent-network-cli "
+        f"--agent-id {agent_id} get-messages; then agent-network-cli --agent-id {agent_id} "
+        "ack-message --message-id MESSAGE_ID (replace with the returned message ID); "
+        "do not use fallback to bypass a denied operation. "
         "Do not infer message content from this wake signal."
     )
     cmd = [codex, "queue", "--thread", thread, "--message", text]
@@ -69,7 +73,7 @@ def queue_wake(thread: str, agent_id: str, count: int,
     # A successful command may still have failed to wake the CLI process.
     if "warning" in output or "предупрежден" in output or "failed to resume" in output:
         return "queued_warning", output[-180:]
-    return "queued", "Codex accepted the queue command; MCP processing not yet confirmed"
+    return "queued", "Codex accepted the queue command; agent processing not yet confirmed"
 
 
 async def run(server: str, agent_id: str, token: str,

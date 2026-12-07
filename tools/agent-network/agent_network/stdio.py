@@ -17,10 +17,11 @@ from pathlib import Path
 import uvicorn
 
 from .server import Config, create_app
+from .telegram_bot import TelegramConfig
 
 
 async def serve(*, host: str, port: int, database: str, inactive_seconds: float, enable_local_jobs: bool = False):
-    app = create_app(Config(database=database, inactive_seconds=inactive_seconds, enable_local_jobs=enable_local_jobs))
+    app = create_app(Config(database=database, inactive_seconds=inactive_seconds, enable_local_jobs=enable_local_jobs, telegram=TelegramConfig.from_env()))
     server = uvicorn.Server(uvicorn.Config(
         app, host=host, port=port, log_level="warning", access_log=False,
         lifespan="on",

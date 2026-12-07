@@ -63,7 +63,64 @@ class JobTests(unittest.TestCase):
         other=self.client.get("/api/v1/agents/hud",headers=self.other_headers).json()
         self.assertEqual(other["agents"][0]["jobs"],[])
         dash=self.client.get("/api/v1/dashboard",headers=basic_headers(self.app)).json()
-        self.assertEqual(next(a for a in dash["agents"] if a["agent_id"]==self.aid)["jobs"][0]["status"],"succeeded")
+        summary=next(a for a in dash["agents"] if a["agent_id"]==self.aid)
+        self.assertEqual(summary["job_counts"],{"total":1,"running":0})
+        self.assertNotIn("jobs",summary)
+        history=self.client.get("/api/v1/dashboard/jobs",headers=basic_headers(self.app)).json()
+        self.assertEqual(history["items"][0]["status"],"succeeded")
+
+    def test_dashboard_job_history_paginates_all_and_owner(self):
+        auth=basic_headers(self.app)
+        url="/api/v1/dashboard/jobs"
+        self.assertEqual(self.client.get(url).status_code,401)
+        self.assertEqual(self.client.get(url,headers=self.headers).status_code,401)
+        self.assertEqual(self.client.get(url,headers={**auth,"Origin":"https://evil.test"}).status_code,403)
+        self.assertEqual(self.client.get(url,headers=auth,params={"page":0}).status_code,422)
+        self.assertEqual(self.client.get(url,headers=auth,params={"page":1_000_000_001}).status_code,422)
+        empty=self.client.get(url,headers=auth,params={"page":9}).json()
+        self.assertEqual((empty["total"],empty["page"],empty["pages"],empty["items"]),(0,1,1,[]))
+        # More than the old snapshot limit, with equal timestamps to test tie-breaking.
+        stamp=time.time()
+        other_id=self.other["agent"]["agent_id"]
+        with self.store.lock,self.store.db:
+            for i in range(205):
+                self.store.db.execute(
+                    "INSERT INTO command_jobs(job_id,agent_id,name,host,log_path,status,created_at,finished_at,exit_code) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (f"old-{i:03d}",self.aid,"old","local","/tmp/old.log","succeeded",stamp,stamp,0))
+            self.store.db.execute(
+                "INSERT INTO command_jobs(job_id,agent_id,name,host,log_path,status,created_at) VALUES(?,?,?,?,?,?,?)",
+                ("active",other_id,"active","local","/tmp/active.log","running",stamp-100))
+        result=self.client.get(url,headers=auth)
+        self.assertEqual(result.status_code,200)
+        self.assertEqual(result.headers["cache-control"],"no-store")
+        first=result.json()
+        self.assertEqual((first["total"],first["running"],first["page_size"],first["pages"]),(206,1,10,21))
+        self.assertEqual(first["items"][0]["job_id"],"active")
+        self.assertEqual(first["items"][0]["agent_name"],"other")
+        seen=[]
+        for page in range(1,22):
+            response=self.client.get(url,headers=auth,params={"page":page}).json()
+            self.assertEqual(response["page"],page)
+            self.assertLessEqual(len(response["items"]),10)
+            seen.extend(j["job_id"] for j in response["items"])
+        self.assertEqual(seen,["active"]+[f"old-{i:03d}" for i in reversed(range(205))])
+        filtered=self.client.get(url,headers=auth,params={"agent_id":self.aid,"page":999}).json()
+        self.assertEqual((filtered["total"],filtered["running"],filtered["page"],len(filtered["items"])),(205,0,21,5))
+        self.assertTrue(all(j["agent_id"]==self.aid for j in filtered["items"]))
+        unknown=self.client.get(url,headers=auth,params={"agent_id":"missing"}).json()
+        self.assertEqual(unknown["items"],[])
+        dashboard=self.client.get("/api/v1/dashboard",headers=auth).json()
+        by_id={a["agent_id"]:a for a in dashboard["agents"]}
+        self.assertEqual(by_id[self.aid]["job_counts"],{"total":205,"running":0})
+        self.assertEqual(by_id[other_id]["job_counts"],{"total":1,"running":1})
+        self.assertTrue(all("jobs" not in a for a in dashboard["agents"]))
+        self.assertNotIn("/tmp/old.log",str(dashboard))
+        self.assertNotIn(self.owner["token"],str(first))
+        # Deleting history while on the last page clamps the next refresh.
+        with self.store.lock,self.store.db:
+            self.store.db.execute("DELETE FROM command_jobs WHERE agent_id=?",(self.aid,))
+        refreshed=self.client.get(url,headers=auth,params={"page":21}).json()
+        self.assertEqual((refreshed["total"],refreshed["page"],refreshed["pages"]),(1,1,1))
 
     def test_job_timeout_metadata_and_fixed_completion_time(self):
         job=self.store.register_job(self.aid,self.owner["token"],str(uuid.uuid4()),
@@ -200,7 +257,8 @@ class StdioJobTests(unittest.IsolatedAsyncioTestCase):
             params=StdioServerParameters(command=sys.executable,
                 args=["-u","-m","agent_network.stdio","--port",str(port),
                       "--db",str(Path(tmp)/"jobs.db"),"--enable-local-jobs"],
-                env={"PYTHONPATH":str(root),"JOB_TEST_SECRET":"must-not-inherit"})
+                env={"PYTHONPATH":str(root),"JOB_TEST_SECRET":"must-not-inherit",
+                     "TELEGRAM_BOT_TOKEN":"","TELEGRAM_USER_ID":""})
             async with stdio_client(params) as (reader,writer):
                 async with ClientSession(reader,writer) as session:
                     await session.initialize()
@@ -324,8 +382,10 @@ class StdioJobTests(unittest.IsolatedAsyncioTestCase):
                                 self.assertEqual(args["token"],"[REDACTED]")
                         dash=await http.get("/api/v1/dashboard",headers=admin_headers)
                         self.assertEqual(dash.status_code,200,dash.text)
-                        jobs=next(a["jobs"] for a in dash.json()["agents"]
-                                  if a["agent_id"]==owner["agent_id"])
+                        history=await http.get("/api/v1/dashboard/jobs",headers=admin_headers,
+                                               params={"agent_id":owner["agent_id"]})
+                        self.assertEqual(history.status_code,200,history.text)
+                        jobs=history.json()["items"]
                         self.assertEqual({j["status"] for j in jobs},
                                          {"succeeded","failed","timed_out","cancelled"})
                         # Normal shutdown must cancel a running job and persist its final state.

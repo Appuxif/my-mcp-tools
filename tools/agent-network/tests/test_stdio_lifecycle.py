@@ -30,7 +30,8 @@ class StdioLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     "--port", str(port),
                     "--db", str(Path(tmp) / "temp.db"),
                 ],
-                env={"PYTHONPATH": str(root)},
+                env={"PYTHONPATH": str(root), "TELEGRAM_BOT_TOKEN": "",
+                     "TELEGRAM_USER_ID": ""},
             )
             async with stdio_client(params) as (reader, writer):
                 async with ClientSession(reader, writer) as session:

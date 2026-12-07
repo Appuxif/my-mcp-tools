@@ -3,7 +3,7 @@ name: terminal-workflows
 description: Safely inspect and modify local files, run commands and tests, manage bounded processes, and automate project workflows through Terminal MCP on Ubuntu/macOS. Use for repository work, shell scripts, Python builds/tests, process inspection, Blender headless tasks, and diagnostics, while preserving existing user files and sessions.
 compatibility: My MCP Tools hub connected to a Terminal MCP server; Linux/macOS command details depend on host.
 metadata:
-  version: "1.0.8"
+  version: "1.0.9"
 ---
 
 # Terminal workflows
@@ -83,6 +83,16 @@ continue with Terminal without making IDE setup a prerequisite.
 ## Typical workflows
 
 **Read → edit → verify:** inspect scoped file → apply minimal patch → inspect diff → run test → report.
+
+**Agent Network MCP unavailable:** if the configured local terminal works,
+use the existing `agent-network-cli` fallback for the same agent operations:
+`agent-network-cli --agent-id ID get-messages`,
+`agent-network-cli --agent-id ID ack-message --message-id ID`, or
+`agent-network-cli --agent-id ID call TOOL --json JSON`.
+Use `tools`, `schema TOOL` and `doctor` for discovery/diagnostics.
+No agent/admin tokens in shell arguments. Do not bypass a denied operation;
+the local server must still be running. See the
+[Agent Network CLI fallback](../agent-network/SKILL.md#local-cli-fallback--all-agent-operations).
 
 **Long-running process:** for authorized local Jobs, use Terminal MCP
 `run_command` to invoke `agent-network-cli` with your own existing agent

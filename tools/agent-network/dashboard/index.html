@@ -147,14 +147,10 @@
     <section class="panel jobs-panel" aria-label="Локальные команды агентов">
       <div class="panel-heading">
         <div><div class="section-overline">LOCAL COMMAND JOBS</div><h3>Jobs агентов</h3></div>
-        <span id="jobs-count" class="counter">0</span>
-      </div>
-      <p class="audit-note">Запущенные и завершённые команды всех агентов · сначала активные, затем последние завершённые.</p>
-      <div class="table-scroll jobs-scroll">
-        <table>
-          <thead><tr><th>КОМАНДА</th><th>АГЕНТ</th><th>СТАТУС</th><th>EXIT CODE</th><th>ЗАПУСК</th><th>ДЛИТЕЛЬНОСТЬ</th><th>ТАЙМАУТ</th><th>ДЕДЛАЙН</th><th>ЛОГ</th></tr></thead>
-          <tbody id="jobs-body"><tr><td colspan="9" class="table-empty">Команд пока нет.</td></tr></tbody>
-        </table>
+        <div class="notes-heading-actions">
+          <span id="jobs-count" class="counter">0 активных / 0</span>
+          <button type="button" id="jobs-open" class="chat-refresh">Открыть Jobs</button>
+        </div>
       </div>
     </section>
 
@@ -337,6 +333,35 @@
       </div>
     </aside>
   </div>
+
+  <dialog id="jobs-dialog" class="jobs-dialog" aria-labelledby="jobs-title">
+    <header class="tool-call-header">
+      <div class="tool-call-heading">
+        <div class="section-overline">LOCAL COMMAND JOBS · ADMIN READ ONLY</div>
+        <h3 id="jobs-title">Jobs агентов</h3>
+        <p id="jobs-meta" class="tool-call-meta"></p>
+      </div>
+      <button id="jobs-close" type="button" class="chat-close" aria-label="Закрыть Jobs" autofocus>×</button>
+    </header>
+    <div class="tool-call-toolbar">
+      <span id="jobs-status" role="status">Загрузка…</span>
+      <button id="jobs-refresh" type="button" class="chat-refresh">Обновить ↻</button>
+    </div>
+    <div id="jobs-scroll" class="table-scroll jobs-dialog-scroll" tabindex="0">
+      <table>
+        <thead><tr><th>КОМАНДА</th><th>АГЕНТ</th><th>СТАТУС</th><th>EXIT CODE</th><th>ЗАПУСК</th><th>ДЛИТЕЛЬНОСТЬ</th><th>ТАЙМАУТ</th><th>ДЕДЛАЙН</th><th>ЛОГ</th></tr></thead>
+        <tbody id="jobs-body"><tr><td colspan="9" class="table-empty">Загрузка…</td></tr></tbody>
+      </table>
+    </div>
+    <footer class="history-pager">
+      <span id="jobs-total" class="tiny-muted">10 на странице</span>
+      <div class="pager-controls">
+        <button type="button" id="jobs-prev" class="pager-button" aria-label="Предыдущая страница Jobs" disabled>←</button>
+        <span id="jobs-page">1 / 1</span>
+        <button type="button" id="jobs-next" class="pager-button" aria-label="Следующая страница Jobs" disabled>→</button>
+      </div>
+    </footer>
+  </dialog>
 
   <div id="tool-call-overlay" class="tool-call-overlay" hidden>
     <div id="tool-call-backdrop" class="tool-call-backdrop" aria-hidden="true"></div>

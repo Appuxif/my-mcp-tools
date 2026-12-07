@@ -471,3 +471,23 @@ body.instructions-open{overflow:hidden}
 .job-status.succeeded{color:#69dace}
 .job-status.failed,.job-status.timed_out,.job-status.lost{color:#f8a4a4}
 .scheduled-preview{max-width:420px;white-space:pre-wrap;overflow-wrap:anywhere}
+
+/* One bounded history dialog shared by overview and agent inspector. */
+.jobs-inspector-open{margin-top:9px;width:100%}
+.jobs-dialog{width:min(1420px,calc(100vw - 48px));max-width:none;
+  max-height:86dvh;padding:0;color:var(--text);background:#0d1b2b;
+  border:1px solid #38586e;border-radius:15px;overflow:hidden;
+  box-shadow:0 24px 80px #000b}
+.jobs-dialog[open]{display:flex;flex-direction:column}
+.jobs-dialog::backdrop{background:#020812e8;backdrop-filter:blur(5px)}
+.jobs-dialog-scroll{min-height:0;flex:1;overflow:auto;overscroll-behavior:contain}
+.jobs-dialog-scroll table{min-width:1040px}
+.jobs-dialog-scroll th{position:sticky;top:0;background:#101e30;z-index:1}
+.jobs-dialog-scroll td{padding:10px 14px;overflow-wrap:anywhere;max-width:240px}
+.jobs-dialog-scroll tbody tr{cursor:default}
+.jobs-dialog .history-pager,.jobs-dialog .tool-call-header,.jobs-dialog .tool-call-toolbar{flex:none}
+body.jobs-open{overflow:hidden}
+@media(max-width:700px){
+  .jobs-dialog{width:100vw;max-height:100dvh;height:100dvh;border:0;border-radius:0}
+  .jobs-dialog .tool-call-header,.jobs-dialog .tool-call-toolbar{padding:15px}
+}

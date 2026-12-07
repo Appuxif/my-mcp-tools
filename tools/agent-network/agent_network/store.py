@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 from datetime import datetime
+from dataclasses import dataclass
 import secrets
 import sqlite3
 import threading
@@ -27,6 +28,19 @@ MAX_SUBNOTES = 100
 MAX_CONTEXT_BYTES = 128 * 1024
 MAX_INSTRUCTIONS_BYTES = 128 * 1024
 MAX_TOOL_ARGUMENT_BYTES = 256 * 1024
+
+
+@dataclass(frozen=True)
+class LocalAgentAccess:
+    """Internal identity supplied only by the authenticated local CLI adapter."""
+    agent_id: str
+
+
+AgentCredential = str | LocalAgentAccess
+
+
+class InvalidAgentToken(PermissionError):
+    """Expected authentication rejection, distinct from OS permission errors."""
 
 
 def now() -> float:
@@ -492,9 +506,10 @@ class Store(JobsMixin):
                     (cutoff,)
                 )
             }
+            job_counts = self.dashboard_job_counts()
             for agent in agents:
                 agent["pending_messages"] = pending.get(agent["agent_id"], 0)
-                agent["jobs"] = self.jobs_for_owner(agent["agent_id"])
+                agent["job_counts"] = job_counts.get(agent["agent_id"], {"total": 0, "running": 0})
 
             channels = [dict(r) for r in self.db.execute(
                 "SELECT c.channel_id, c.agent_id, a.name AS agent_name, c.kind,"
@@ -948,7 +963,7 @@ class Store(JobsMixin):
             )
             return self._public(self._agent(agent_id))
 
-    def _activity(self, agent_id: str, token: str, polled: bool,
+    def _activity(self, agent_id: str, token: AgentCredential, polled: bool,
                   source: str) -> None:
         if source == "dashboard":
             self.dashboard_auth(agent_id, token)
@@ -965,11 +980,15 @@ class Store(JobsMixin):
             raise ValueError("Unknown agent_id")
         return row
 
-    def verify(self, agent_id: str, token: str) -> sqlite3.Row:
+    def verify(self, agent_id: str, token: AgentCredential) -> sqlite3.Row:
         with self.lock:
             row = self._agent(agent_id)
+            if isinstance(token, LocalAgentAccess):
+                if token.agent_id != agent_id:
+                    raise InvalidAgentToken("Invalid agent identity")
+                return row
             if not token:
-                raise PermissionError("Invalid agent token")
+                raise InvalidAgentToken("Invalid agent token")
             hashed = digest(token)
             if not secrets.compare_digest(row["token_hash"], hashed):
                 scoped = self.db.execute(
@@ -978,7 +997,7 @@ class Store(JobsMixin):
                     (agent_id, hashed, now() - CHAT_TOKEN_IDLE_SECONDS),
                 ).fetchone()
                 if scoped is None:
-                    raise PermissionError("Invalid agent token")
+                    raise InvalidAgentToken("Invalid agent token")
                 with self.db:
                     self.db.execute(
                         "UPDATE agent_chat_tokens SET last_used_at=? WHERE token_id=?",
@@ -1279,7 +1298,7 @@ class Store(JobsMixin):
             raise ValueError("Agent name must be 1..64 letters, digits, '.', '-' or '_'")
         role = role.strip()
         kind = kind.strip().lower()
-        if not role or len(role) > 120 or kind not in ("chatgpt", "codex", "claude", "dashboard", "other"):
+        if not role or len(role) > 120 or kind not in ("chatgpt", "codex", "claude", "dashboard", "telegram", "other"):
             raise ValueError("Invalid role or kind")
         if len(purpose) > 1000 or len(description) > 2000:
             raise ValueError("Profile field too long")
@@ -1317,6 +1336,24 @@ class Store(JobsMixin):
             )
             return {"agent": self._public(self._agent(agent_id)), "token": secret, "created": True}
 
+    def ensure_telegram_agent(self, name: str) -> dict:
+        """Internal provisioning by the configured human-operated adapter.
+
+        Reuse the same identity and teams across restarts. Never claim an
+        existing non-Telegram identity or return an agent credential.
+        """
+        with self.lock:
+            existing = self.db.execute("SELECT * FROM agents WHERE name=?", (name,)).fetchone()
+            if existing is not None:
+                if existing["kind"] != "telegram":
+                    raise ValueError("Telegram agent name is already used by another kind")
+                return self._public(existing)
+            return self.register(
+                name, "Human operator", "telegram",
+                purpose="Human-operated Telegram messaging interface",
+                teams=["default"],
+            )["agent"]
+
     def update_profile(self, agent_id: str, token: str, *, role: str = "",
                        purpose: str = "", description: str = "") -> dict:
         self.verify(agent_id, token)
@@ -1328,7 +1365,7 @@ class Store(JobsMixin):
                 (role.strip(), purpose, description, now(), agent_id))
             return self._public(self._agent(agent_id))
 
-    def touch_mcp(self, agent_id: str, token: str, *, polled: bool = False) -> None:
+    def touch_mcp(self, agent_id: str, token: AgentCredential, *, polled: bool = False) -> None:
         self.verify(agent_id, token)
         with self.lock, self.db:
             stamp = now()
@@ -1409,7 +1446,7 @@ class Store(JobsMixin):
             result.update(status=row["status"], deliver_at=row["deliver_at"])
         return result
 
-    def send(self, sender_id: str, token: str, to: str, body: str,
+    def send(self, sender_id: str, token: AgentCredential, to: str, body: str,
              task_id: str = "", client_message_id: str = "",
              source: str = "mcp", *, delay_seconds=None, deliver_at=None) -> dict:
         self._activity(sender_id, token, polled=False, source=source)
@@ -1498,7 +1535,7 @@ class Store(JobsMixin):
                 "SELECT count(*) FROM messages WHERE status='scheduled' AND deliver_at>?",(stamp,)).fetchone()[0]
             return {"items":[dict(r) for r in rows],"total":total}
 
-    def inbox(self, agent_id: str, token: str, limit: int = 30,
+    def inbox(self, agent_id: str, token: AgentCredential, limit: int = 30,
               source: str = "mcp") -> list[dict]:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be 1..100")
@@ -1516,7 +1553,7 @@ class Store(JobsMixin):
                 (agent_id, now() - MESSAGE_TTL_SECONDS, limit)).fetchall()
             return [dict(x) for x in rows]
 
-    def acknowledge(self, agent_id: str, token: str, message_id: str,
+    def acknowledge(self, agent_id: str, token: AgentCredential, message_id: str,
                     source: str = "mcp") -> dict:
         self._activity(agent_id, token, polled=False, source=source)
         with self.lock, self.db:
@@ -1572,7 +1609,7 @@ class Store(JobsMixin):
                 len(note["description"].encode("utf-8")) + parts["used"])
         return parts["total"], used
 
-    def create_note(self, agent_id: str, token: str, title: str,
+    def create_note(self, agent_id: str, token: AgentCredential, title: str,
                     description: str) -> dict:
         """Create a private draft; caller must separately send its ID."""
         self.touch_mcp(agent_id, token)
@@ -1590,7 +1627,7 @@ class Store(JobsMixin):
             return {"note_id": note_id, "status": "draft",
                     "expires_at": stamp + NOTE_TTL_SECONDS}
 
-    def add_to_note(self, agent_id: str, token: str, note_id: str,
+    def add_to_note(self, agent_id: str, token: AgentCredential, note_id: str,
                     title: str, description: str) -> dict:
         self.touch_mcp(agent_id, token)
         size = self._note_fields(title, description)
@@ -1610,7 +1647,7 @@ class Store(JobsMixin):
             )
             return {"note_id": note_id, "subnote_id": subnote_id}
 
-    def update_subnote(self, agent_id: str, token: str, note_id: str,
+    def update_subnote(self, agent_id: str, token: AgentCredential, note_id: str,
                        subnote_id: str, title: str, description: str) -> dict:
         self.touch_mcp(agent_id, token)
         size = self._note_fields(title, description)
@@ -1635,7 +1672,7 @@ class Store(JobsMixin):
             return {"note_id": note_id, "subnote_id": subnote_id,
                     "updated": True}
 
-    def remove_from_note(self, agent_id: str, token: str, note_id: str,
+    def remove_from_note(self, agent_id: str, token: AgentCredential, note_id: str,
                          subnote_id: str) -> dict:
         self.touch_mcp(agent_id, token)
         with self.lock, self.db:
@@ -1649,7 +1686,7 @@ class Store(JobsMixin):
             return {"note_id": note_id, "subnote_id": subnote_id,
                     "removed": True}
 
-    def finalize_note(self, agent_id: str, token: str, note_id: str) -> dict:
+    def finalize_note(self, agent_id: str, token: AgentCredential, note_id: str) -> dict:
         """Lock the note permanently. Explicit send_message is still required."""
         self.touch_mcp(agent_id, token)
         with self.lock, self.db:
@@ -1670,7 +1707,7 @@ class Store(JobsMixin):
                     "subnote_count": count,
                     "expires_at": note["created_at"] + NOTE_TTL_SECONDS}
 
-    def read_note(self, agent_id: str, token: str, note_id: str) -> dict:
+    def read_note(self, agent_id: str, token: AgentCredential, note_id: str) -> dict:
         """Read own draft or a finalized note by a currently shared-team peer."""
         self.touch_mcp(agent_id, token)
         with self.lock:
@@ -1805,7 +1842,7 @@ class Store(JobsMixin):
                     "instructions": instructions, "updated_at": stamp,
                     "revision": expected_revision + 1, "bytes": size}
 
-    def read_instructions(self, agent_id: str, token: str) -> dict:
+    def read_instructions(self, agent_id: str, token: AgentCredential) -> dict:
         """An agent can read its own instructions, but never change them."""
         self.touch_mcp(agent_id, token)
         with self.lock:
@@ -1818,7 +1855,7 @@ class Store(JobsMixin):
                     "updated_at": row["updated_at"] if row else None,
                     "bytes": len(content.encode("utf-8"))}
 
-    def save_context(self, agent_id: str, token: str, context: str) -> dict:
+    def save_context(self, agent_id: str, token: AgentCredential, context: str) -> dict:
         """Replace this agent's long-lived compact summary, never its credentials."""
         self.touch_mcp(agent_id, token)
         if not isinstance(context, str) or not context.strip():
@@ -1856,7 +1893,7 @@ class Store(JobsMixin):
                     "updated_at": row["updated_at"],
                     "bytes": len(row["context"].encode("utf-8"))}
 
-    def read_context(self, agent_id: str, token: str) -> dict:
+    def read_context(self, agent_id: str, token: AgentCredential) -> dict:
         """Read only the caller's durable summary; no message TTL applies."""
         self.touch_mcp(agent_id, token)
         with self.lock:
@@ -1869,7 +1906,7 @@ class Store(JobsMixin):
             return {"exists": True, "context": row["context"],
                     "updated_at": row["updated_at"]}
 
-    def update_task(self, agent_id: str, token: str, task: str, status: str) -> dict:
+    def update_task(self, agent_id: str, token: AgentCredential, task: str, status: str) -> dict:
         self.touch_mcp(agent_id, token)
         if len(task) > 1000 or status not in ("idle", "working", "blocked", "done", "failed"):
             raise ValueError("Invalid task or status")

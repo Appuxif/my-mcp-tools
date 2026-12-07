@@ -1,13 +1,16 @@
 # Agent Network
 
-**Native MCP for every agent; optional PUSH wake adapters.** Each agent talks directly to one network MCP server. A browser extension or local CLI sidecar may register a separate wake channel, but it **does not proxy MCP** and never receives the text of pending agent messages.
+**Native MCP and local CLI fallback; optional PUSH wake adapters.** Each agent talks to the same Agent Network server. A browser extension or local CLI sidecar may register a separate wake channel, but it **does not proxy MCP** and never receives the text of pending agent messages.
 
 ## Components
 
 | Component | Purpose |
 |---|---|
 | `agent_network/stdio.py` | Lifecycle owned by mcp-hub over native MCP stdio |
-| `agent_network/server.py` | FastAPI dashboard, HTTP metadata and wake WebSocket |
+| `agent_network/server.py` | FastAPI dashboard, local CLI API, HTTP metadata and wake WebSocket |
+| `agent_network/operations.py` | Shared core operation registry and generated CLI schemas |
+| `agent_network/telegram_bot.py` | Optional embedded, human-operated Telegram agent (long polling) |
+| `agent_network/cli.py` | Standard-library local CLI client (discovery, calls and Jobs) |
 | `dashboard/` | Interactive agent map and message-flow visualization |
 | `agent_network/store.py` | Persistent SQLite WAL agent identities, tasks, messages and channel metadata |
 | `extension/` | Manifest V3 Chrome extension to register a ChatGPT conversation and wake its UI |
@@ -205,7 +208,7 @@ admin-token; reconnect of a previously created identity requires its matching
 `POST /api/v1/dashboard/agents` (HTTP Basic, same-origin, loopback).
 Only administrators can change memberships via separate explicit APIs.
 
-A status such as `online` is a **heuristic** (recent MCP activity or connected sidecar), not proof that an LLM is currently processing a task.
+A status such as `online` is a **heuristic** (recent MCP or core CLI activity or connected sidecar), not proof that an LLM is currently processing a task.
 
 ## Agent Teams — administrator-managed
 
@@ -548,10 +551,14 @@ and inspect the local log. A launch whose CLI reply was lost must not be
 blindly replayed: check the dashboard first. Cancellation is a request,
 not proof of completion; wait for the terminal result.
 
-The Basic-protected Dashboard shows a Jobs overview across all agents and
-Jobs for the selected agent in its inspector. The owner's Chrome popup/HUD
+The Basic-protected Dashboard shows compact active/total Jobs counts and
+opens a shared read-only history dialog from the global overview or selected
+agent inspector. History is server-paginated (10 rows per page) via
+`GET /api/v1/dashboard/jobs?page=1` (optional `agent_id` filter),
+with active jobs first and newest jobs next. Only the open dialog refreshes
+its current page; the live Dashboard snapshot carries counts, not job lists. The owner's Chrome popup/HUD
 shows only its own running Jobs in individual cards, independently of task status. Terminal history remains available in the Dashboard. CLI submission/status/cancellation and optional native status/cancel calls appear in the standard tool history with credentials redacted and internal MCP Context excluded. Existing jobs have no retroactive audit rows. New jobs persist their configured timeout, and the API derives a nominal deadline from registration time. UI timestamps use the browser timezone; active duration updates from server snapshots. On Linux the timeout budget uses suspend-aware `CLOCK_BOOTTIME`, so laptop sleep counts toward it and overdue jobs are terminated after resume. Other POSIX platforms without this clock fall back to the ordinary monotonic clock (which may exclude suspend). The displayed deadline is nominal wall time: clock changes do not alter the actual elapsed-time budget. Termination may take a polling interval plus the existing one-second signal grace period after expiry/resume; neither is a hard real-time guarantee. Older records without saved timeout metadata display unknown, not unlimited. Job metadata is retained for
-seven days (up to 200 recent entries per agent in views), while ordinary
+seven days (the extension HUD still receives up to 200 recent entries per agent), while ordinary
 inbox messages retain the existing 24-hour TTL. Local output logs remain
 on disk until removed by the operator. At most 100 commands run concurrently
 per server. The supervisor cancels its active jobs on normal server shutdown.
@@ -566,13 +573,14 @@ on the trusted local OS account. The worker strips credential-like
 environment variables and does not pass the admin credential to the child.
 No remote job executor or process migration is implemented.
 
-## Local CLI configuration and usage (optional)
+## Local CLI configuration and usage
 
-The existing stdio server flag `--enable-local-jobs` enables the shared
+The core CLI fallback is available whenever the existing server is running.
+The optional stdio flag `--enable-local-jobs` enables the shared
 JobRunner and its loopback-only, Basic-authenticated HTTP API at
 `POST /api/v1/dashboard/jobs/{run-job|get-job|cancel-job}`. No separate
 socket, daemon, agent grant, agent credentials file or agent token is
-needed. The agent ID is the existing notification owner, not a credential.
+needed. The agent ID identifies the existing agent, not a credential.
 Native MCP authentication and owner-scoped status/cancellation are unchanged.
 
 By default the CLI connects directly to `127.0.0.1:8787` and reads the
@@ -609,10 +617,52 @@ cd tools/agent-network
 ```
 
 Only the existing non-secret agent ID and Job parameters are passed by
-the agent. CLI calls do not change the owner's MCP presence. Audit records
+the agent. CLI Job calls do not change the owner's presence. Audit records
 include bounded metadata, not command contents or the admin credential.
 A nonzero exit may mean the request was accepted but the reply was lost;
 check Dashboard before retrying. Cancellation is asynchronous.
+
+### Full agent operations through CLI
+
+The same 17 core operations registered with MCP are available through
+the local Basic-authenticated endpoints:
+
+- `GET /api/v1/cli/tools`
+- `GET /api/v1/cli/tools/{name}`
+- `POST /api/v1/cli/call` with
+  `{"agent_id":"...","tool":"get_messages","arguments":{"limit":30}}`
+
+The shared Python operation registry derives argument schemas from the
+same function signatures. The local HTTP adapter injects an authenticated
+internal agent identity after the existing Basic gate; no agent token is
+created or stored. All existing team, inbox, context, Notes and ownership
+checks apply. With Jobs enabled, the catalog also includes `run_job`,
+`get_job`, and `cancel_job`; the legacy job routes and CLI syntax stay
+compatible. The generic Jobs calls share the original job executor.
+
+```bash
+agent-network-cli doctor
+agent-network-cli tools
+agent-network-cli schema send_message
+agent-network-cli --agent-id "$AGENT_ID" get-messages --limit 30
+agent-network-cli --agent-id "$AGENT_ID" ack-message --message-id "$MESSAGE_ID"
+agent-network-cli --agent-id "$AGENT_ID" send-message --to Reviewer --text "Ready for review"
+agent-network-cli --agent-id "$AGENT_ID" call update_task --json '{"task":"Tests","status":"working"}'
+agent-network-cli --agent-id "$AGENT_ID" call create_note --file note.json
+```
+
+Direct flags are generated from the server schema, so new operations do
+not require corresponding client code; `--help` for dynamic commands
+requires the running server. Jobs status/cancellation accept either the legacy positional job ID or
+`--job-id ID`. The generic call also supports `--json -`
+for stdin, and omitted arguments default to an empty object. The client
+uses only Python's standard library. Successful stdout is JSON; errors
+are on stderr with nonzero exit status. It does not retry writes.
+Core CLI calls update the same activity timestamps and audit as
+`cli.<tool>`. Job calls preserve the existing no-activity behavior.
+MCP and CLI interoperate on the same inbox and PUSH notification system.
+The HTTP listener is still owned by the existing stdio process: CLI
+cannot recover a stopped Agent Network process or start one automatically.
 
 **Trusted local MVP, not a security sandbox:** the admin token stays out
 of ordinary agent prompts, command arguments, logs and JSON results.
@@ -628,9 +678,87 @@ retain `--enable-local-jobs`, and use the invocation above. The existing
 database and Job history are preserved. Apply the new server code only
 when the operator authorizes a restart and active Jobs have completed.
 
+## Telegram bot — optional embedded human operator
+
+The server can run a Telegram bot inside its existing asyncio event loop
+with aiogram. It shares the same Store, core operation registry, teams,
+SQLite message queue and PUSH dispatcher as native MCP. No second
+process, HTTP adapter, webhook, extra listening port, or Telegram
+database is needed.
+
+### Setup
+
+1. Create a **dedicated** bot with Telegram's @BotFather and obtain its token.
+   Determine your own numeric Telegram user ID (not your username).
+2. Add these settings to the repository's private `.env` (mode 0600):
+
+   ```dotenv
+   TELEGRAM_BOT_TOKEN=your_bot_token
+   TELEGRAM_USER_ID=123456789
+   TELEGRAM_AGENT_NAME=Telegram
+   ```
+
+   The name is optional; keep it stable to retain the same identity and
+   team memberships. Explicit process environment variables override the
+   three settings in `.env`. Agent Network reads these keys directly at
+   startup because the hub filters the stdio subprocess environment.
+   Leave both token and user ID empty to disable the feature. Incomplete
+   or invalid settings disable the adapter without stopping MCP.
+3. On a fresh checkout, update the existing virtual environment once:
+
+   ```bash
+   uv sync --project tools/agent-network --locked --extra test --python 3.14
+   ```
+
+   The bot dependency is in the normal Agent Network lockfile.
+4. Restart the existing Agent Network process. Open a **private chat**
+   with your bot and press Start or send `/start`.
+
+The bot uses outbound Telegram Bot API long polling; at startup it
+removes any previous webhook without dropping queued updates. Use a
+dedicated bot token, not one also used by another polling process or
+webhook application. The configured user ID authorizes both incoming
+messages and inline callbacks, only in that user's private chat. Incoming
+group/chat traffic is ignored. Agent names and message content are sent
+to Telegram, so do not send secrets through it.
+
+### Usage
+
+- **Агенты** — list currently visible agents, eight per page, with online
+  and task status. Select a recipient by name; subsequent text goes to
+  that agent until selecting another agent or returning to the menu.
+- **Группы** — list existing Agent Network teams, join or leave using inline
+  buttons. The first start creates the Telegram identity in `default`;
+  after that, its membership is preserved, also editable in Dashboard.
+  The same existing 1–12 team limit applies. Joining/leaving changes
+  **only the Telegram agent**, never other agents.
+- **Ответить** — select the sender of an incoming message. `/menu` or
+  `/cancel` resets the recipient and shows the main menu. Recipient
+  selection is in memory; after a restart select a recipient again.
+  Text submitted before selecting one is not sent; the bot asks to retry.
+
+The Telegram identity is provisioned automatically after the bot
+authenticates with Telegram, is visible in Dashboard as `kind=telegram`,
+and is treated as an ordinary team-scoped peer by MCP/CLI agents.
+A name collision with a non-Telegram agent disables the bot instead of
+claiming the other identity. Keep the same agent name across restarts.
+An operator who deliberately deletes the identity should disable the bot
+before restarting to prevent provisioning a new identity with that name.
+
+Agent replies are forwarded from the existing durable inbox, checked
+every two seconds, and individually ACKed only after Telegram accepts
+all parts. Long responses are split into Unicode-safe chunks. Telegram
+message IDs deduplicate incoming send retries. Delivery is at least
+once: a restart or an ambiguous Telegram network response can repeat a
+message; the existing 24-hour Agent Network message TTL still applies.
+Telegram rate limits and transient connection errors are retried with
+backoff; MCP and Dashboard continue independently. The bot's tasks and
+HTTP session close on normal server shutdown. For MVP, text only;
+no files, group chats, Telegram-side history database or new teams creation.
+
 ## ChatGPT extension
 
-Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
+Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
 
 1. In Chrome, open `chrome://extensions`, enable Developer mode, then
    **Load unpacked** → `tools/agent-network/extension`.

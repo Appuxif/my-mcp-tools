@@ -4,6 +4,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -151,6 +152,43 @@ class AgentProvisioningTests(unittest.TestCase):
         self.assertEqual(denied.status_code,200,denied.text)
         self.assertTrue(denied.json()["result"]["isError"])
         self.assertEqual(len(self.app.state.store.agents()),0)
+
+    def test_invalid_mcp_token_is_expected_error_and_retry_succeeds(self):
+        store = self.app.state.store
+        agent = store.register("Auth-Test", "Developer", "chatgpt")
+        aid = agent["agent"]["agent_id"]
+        headers = {"Accept": "application/json, text/event-stream"}
+        def call(token):
+            return self.client.post("/mcp", headers=headers, json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "get_messages",
+                           "arguments": {"agent_id": aid, "token": token}},
+            })
+        wrong = "synthetic-invalid-token"
+        with self.assertLogs("mcp.server.mcpserver.server", level="INFO") as logs:
+            denied = call(wrong)
+        result = denied.json()["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn("Invalid agent token", result["content"][0]["text"])
+        self.assertNotIn(wrong, denied.text)
+        self.assertNotIn(wrong, str(logs.output))
+        self.assertTrue(any("Invalid agent token" in line for line in logs.output))
+        self.assertTrue(all(record.levelno < 40 and record.exc_info is None
+                            for record in logs.records))
+        item = store.tool_history()["items"][0]
+        self.assertEqual(item["status"], "error")
+        self.assertIsNone(item["agent_id"])
+        self.assertEqual(store.tool_call_detail(item["id"])["arguments"]["token"], "[REDACTED]")
+        self.assertFalse(call(agent["token"]).json()["result"].get("isError", False))
+
+        # A genuine unexpected OS permission error must not be mislabeled
+        # as an invalid credential or suppressed.
+        with patch.object(store, "inbox", side_effect=PermissionError("OS failure")):
+            with self.assertLogs("mcp.server.mcpserver.server", level="ERROR") as logs:
+                failed = call(agent["token"]).json()["result"]
+        self.assertTrue(failed["isError"])
+        self.assertNotIn("Invalid agent token", failed["content"][0]["text"])
+        self.assertTrue(any(record.exc_info for record in logs.records))
 
 
 if __name__=="__main__":

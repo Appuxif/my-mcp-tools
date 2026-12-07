@@ -179,6 +179,10 @@ class CodexTests(unittest.TestCase):
             self.assertEqual(execute.call_args.args[0][:4],
                              ["codex", "queue", "--thread", "thread-1"])
             self.assertIn("--resume", execute.call_args.args[0])
+            command=execute.call_args.args[0]
+            prompt=command[command.index("--message")+1]
+            self.assertIn("agent-network-cli --agent-id agent-1 get-messages",prompt)
+            self.assertIn("agent-network-cli --agent-id agent-1 ack-message --message-id MESSAGE_ID",prompt)
         output.stderr = "Warning: failed to resume"
         with patch("agent_network.codex_adapter.shutil.which", return_value="/bin/codex"), patch(
             "agent_network.codex_adapter.subprocess.run", return_value=output

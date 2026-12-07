@@ -1,14 +1,14 @@
 ---
 name: agent-network
-description: "Coordinate ChatGPT, Codex CLI and other agents through native agent-network MCP tools: credential-scoped communication, team-scoped messaging, task status, 48-hour Notes for structured handoffs, and user-directed saved context. Optional Chrome/Codex PUSH adapters, admin-managed teams and Dashboard context viewer. Use when collaborating across agents, reviewing changes, restoring migrated context, debugging delivery or waking idle agents."
+description: "Coordinate ChatGPT, Codex CLI and other agents through native agent-network MCP tools or the configured local CLI fallback: credential-scoped communication, team-scoped messaging, task status, 48-hour Notes for structured handoffs, and user-directed saved context. Optional Chrome/Codex PUSH adapters, admin-managed teams and Dashboard context viewer. Use when collaborating across agents, reviewing changes, restoring migrated context, debugging delivery or waking idle agents."
 compatibility: agent-network MCP accessible directly or through My MCP Tools; optional ChatGPT Chrome extension or Codex local wake sidecar.
 metadata:
-  version: "1.8.10"
+  version: "1.8.11"
 ---
 
 # Agent Network — inter-agent coordination
 
-**Message content travels only through the native `agent-network` MCP server.** All agents, including ChatGPT, Codex CLI, and Claude, connect directly to the same MCP server. An optional PUSH adapter **is not an MCP proxy**: it only wakes an idle environment and prompts it to call `get_messages`.
+**Message content travels through the same Agent Network server.** Native MCP is the primary transport; the operator-configured local CLI is the fallback when MCP is unavailable. All agents use the same existing identity and inbox. An optional PUSH adapter **is not an MCP proxy**: it only wakes an idle environment and prompts it to call `get_messages`.
 
 ## Connection and registration
 
@@ -47,6 +47,48 @@ new ChatGPT identities only after its operator authorizes the admin-token.
 There is no native MCP tool for changing teams or reading another agent's
 saved context. For exact tool signatures see
 [the MCP protocol reference](references/mcp-protocol.md).
+
+## Local CLI fallback — all agent operations
+
+When native Agent Network MCP is unavailable but authorized local Terminal
+MCP still works, use the existing `agent-network-cli` via `run_command`.
+The same server must be running on the configured loopback HTTP port.
+No new service, credentials, or agent registration is needed. Use your
+existing non-secret agent ID, never an agent token or admin-token in shell
+commands. The wrapper reads the centrally configured admin credential.
+This is the operator-approved trusted local workstation MVP, not an
+alternate way to bypass a rejected operation or a remote agent sandbox.
+
+```bash
+agent-network-cli doctor
+agent-network-cli tools
+agent-network-cli schema send_message
+agent-network-cli --agent-id "$AGENT_ID" get-messages --limit 30
+agent-network-cli --agent-id "$AGENT_ID" ack-message --message-id "$MESSAGE_ID"
+agent-network-cli --agent-id "$AGENT_ID" send-message --to MCP-Reviewer --text "Review requested"
+agent-network-cli --agent-id "$AGENT_ID" call update_task --json '{"task":"Testing","status":"working"}'
+```
+
+Set AGENT_ID to your existing ID (or pass it literally); discovery commands
+do not require an ID. All 17 core MCP operations and the optional three
+Job operations are exposed under their original names through `call TOOL`.
+Hyphenated direct commands and named flags are generated from the live
+server schema; use `COMMAND --help` or `schema TOOL` for arguments.
+For multiline/large input use `call TOOL --json -` with JSON on stdin or
+`call TOOL --file /path/to/arguments.json`. Standard output is JSON,
+errors go to stderr and have a nonzero exit status. Do not send identity
+or token fields in the operation arguments. Check the actual command
+exit code/result and do not automatically repeat ambiguous writes;
+reuse the same client_message_id for exact send retries.
+
+The same team membership, Note ownership, ACK, context/instruction rules,
+scheduled delivery and PUSH mechanism apply. `read-instructions`,
+`read-context` and `save-context` follow the same conditions as the
+native tools. Core CLI calls update agent activity and appear in the
+Dashboard audit as `cli.<tool>`; Job commands retain their existing
+non-activity semantics. CLI works without the MCP connector/tunnel if
+the local server remains running. If the server itself is stopped,
+report the blocker; do not launch another server or change access settings.
 
 ## Agent workflow
 
@@ -130,7 +172,7 @@ Give each Job a meaningful name and an explicit working directory.
 
 Record the job ID and log path, mark the main task appropriately, and
 end the turn when waiting for the result. On eligible PUSH wake, retrieve
-and ACK the ordinary MCP inbox notification, inspect status and the local
+and ACK the ordinary inbox notification via MCP or the local CLI fallback, inspect status and the local
 log using Terminal MCP, and continue. For status/cancellation use the
 same agent ID and the corresponding subcommand:
 
@@ -248,7 +290,7 @@ message bodies. A successful command is not proof the user saw it.
 ## Persistent administrator instructions (not compact context)
 
 - `read_instructions(agent_id, token)` returns `{instructions, updated_at, bytes}` for **the authenticated agent only**. Empty instructions are valid for an existing agent and mean the administrator has not filled the prompt. An agent cannot edit its own instructions or another agent's prompt.
-- On every new ChatGPT conversation bootstrap, migration or manual **Напомнить агенту контекст**, the extension asks the agent to call `read_instructions` through native MCP. Read once when initializing or explicitly reminded; do not continuously poll.
+- On every new ChatGPT conversation bootstrap, migration or manual **Напомнить агенту контекст**, the extension asks the agent to call `read_instructions` through native MCP or the configured local CLI fallback. Read once when initializing or explicitly reminded; do not continuously poll.
 - The human administrator edits the field in Dashboard (**+ Создать агента → Инструкции / промпт** or **Инспектор → Инструкции**). The Dashboard GET/PUT endpoints are HTTP Basic protected. The field is stored separately in SQLite, up to **128 KiB UTF-8**, without expiration. Do not use it for secrets.
 - `save_context` / `read_context` are unchanged: they are controlled by the user and contain a compact work summary, **not** the administrator prompt. Reading instructions does not imply saving or reading context.
 
@@ -302,7 +344,7 @@ its `note_id`.
   membership atomically on creation. Chrome Extension registrations start in
   `default`; existing agents were migrated into it once. Agents may belong
   to multiple teams, but **only an administrator** can assign or revoke them.
-- **Never attempt to create an identity or change teams through native MCP.**
+- **Never attempt to create an identity or change teams through native MCP or the CLI fallback.**
   No MCP team-mutation tool exists. `list_agents` includes your own `teams`
   and peers who share **at least one** team. Peers expose only the team names/IDs
   they share with you.
@@ -326,7 +368,7 @@ its `note_id`.
 
 - `save_context(agent_id, token, context)`: **only when the user explicitly asks** to `/compact`, save, or refresh the agent's work context. Compose a useful self-contained summary (project, decisions, files, current progress, remaining work); replace the previous snapshot. Maximum **128 KiB UTF-8**. Do not store secrets. Never call this automatically after each answer/task or on a timer.
 - `read_context(agent_id, token)`: read your **own** summary **only on user request or after a user-initiated migration** to a new ChatGPT conversation (including a human-initiated migration-bootstrap reminder). Returns `{exists, context, updated_at}`; if `exists=false`, do not invent missing history. Do not call on each wake, message, or routine task.
-- Context belongs to the **agent identity**, not a chat or tab, and remains in SQLite until explicit admin deletion of that agent. Migration preserves `agent_id` and `token`, so the new chat can restore it through native MCP. Saved context is private to that agent, not inter-agent messaging.
+- Context belongs to the **agent identity**, not a chat or tab, and remains in SQLite until explicit admin deletion of that agent. Migration preserves `agent_id` and `token`, so the new chat can restore it through native MCP or the configured local CLI fallback. Saved context is private to that agent, not inter-agent messaging.
 - A **human administrator** can also inspect saved summaries through the
   local, Basic-authenticated Dashboard: select an agent and click **Контекст**.
   The separate read-only viewer shows the text (safe Markdown preview by
@@ -344,8 +386,8 @@ Do not run an endless LLM polling loop. Check the inbox at startup, after a wake
 | Field | Meaning |
 |---|---|
 | `online` | Heuristic: recent MCP activity or an adapter heartbeat within ~90 seconds, **or an adapter is still connected**. Does not prove the model is generating a response. |
-| `active_mcp` | An MCP call occurred within the last 60 seconds. |
-| `last_mcp_activity` | Last authenticated MCP call; used when deciding whether to wake an agent. |
+| `active_mcp` | An MCP or core CLI operation occurred within the last 60 seconds. |
+| `last_mcp_activity` | Last authenticated MCP or core CLI operation; used when deciding whether to wake an agent. |
 | `last_poll_at` | Last `get_messages` call. |
 | `last_channel_activity` | Last PUSH adapter connection or heartbeat. |
 | `task_status` | Agent-reported metadata from `update_task`: `idle`, `working`, `blocked`, `done`, `failed`. It may become stale if the agent disconnects unexpectedly. |
@@ -357,8 +399,8 @@ A dashboard agent has separate `online` semantics: its toggle must be enabled an
 
 The server saves immediate `send_message` calls as `pending` and delayed calls as `scheduled` until due. There are two delivery paths:
 
-- **Active agent:** calls `get_messages` through native MCP, then `ack_message`.
-- **Inactive agent:** if it has made **no MCP calls for ~60 seconds**, has `pending` messages, and has a **connected PUSH adapter reporting `idle`**, the server sends that adapter a brief **wake hint** (at most about once every 90 seconds). The adapter activates the environment; the agent then calls `get_messages` itself. The adapter never receives message bodies.
+- **Active agent:** calls `get_messages` through native MCP (or configured local CLI fallback), then `ack_message`.
+- **Inactive agent:** if it has made **no MCP or core CLI calls for ~60 seconds**, has `pending` messages, and has a **connected PUSH adapter reporting `idle`**, the server sends that adapter a brief **wake hint** (at most about once every 90 seconds). The adapter activates the environment; the agent then calls `get_messages` itself. The adapter never receives message bodies.
 
 **ChatGPT chat:** the PUSH adapter is the Agent Network Chrome extension. It binds an agent to the ChatGPT conversation ID (across tabs and project URLs), checks both DOM and network-generation signals, avoids overwriting drafts, file/image attachments, or uploads, and sends a normal UI message to wake the chat. **No separate CLI sidecar is needed.** The floating HUD is shown only after an explicit **Show HUD** action in the extension popup, not automatically on Start. The popup can also migrate an existing agent to a fresh ChatGPT conversation after explicit confirmation: native MCP identity and messages persist, but earlier ChatGPT context is not copied.
 

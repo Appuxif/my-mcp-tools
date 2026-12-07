@@ -164,6 +164,11 @@ class CliConfigTests(unittest.TestCase):
             with self.assertRaises((ValueError,TypeError)):
                 cli.load_config()
 
+    def test_job_commands_accept_schema_flags_and_legacy_positional_ids(self):
+        for name in ("get-job","cancel-job"):
+            for args in (["job-123"],["--job-id","job-123"]):
+                self.assertEqual(cli.job_arguments(name,args),{"job_id":"job-123"})
+
     def test_no_redirect_or_proxy_and_no_raw_error_output(self):
         with patch("agent_network.cli.http.client.HTTPConnection") as factory:
             connection=factory.return_value
