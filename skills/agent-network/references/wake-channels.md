@@ -46,6 +46,15 @@ The ChatGPT tab adapter is installed as an unpacked extension from `tools/agent-
 4. The extension monitors the DOM (composer, Stop generating, text drafts, file/image attachments and uploading files) and the lifecycle of selected ChatGPT network requests. An application-level WebSocket heartbeat every ~20 seconds reports `idle`, `busy`, `draft`, or `unknown`.
 5. When the server decides to wake the chat, the extension **rechecks** that the UI is idle, the composer has no draft, attachment or upload, and the conversation URL has not changed. If the attachment region is absent, wake is blocked rather than risking a file upload. The wake prompt includes the **bound agent's `agent_id` and `token`**, plus pending count and instructions to call `get_messages`, but **never** the admin-token or pending message bodies. Before sending, the extension verifies that the tab still belongs to that active agent and token.
 
+**Conversation maximum length (extension 0.9.4):** a visible maximum-length
+alert or HTTP 413 on an exact ChatGPT generation POST stops the affected
+chat's binding, closes its PUSH socket and persists the stop reason.
+Messages, identity and schedules are retained; scheduled wakes skip the
+stopped chat. Automatic resume does not restart it. The operator may
+explicitly start again if the alert is gone (Chrome cannot inspect the
+JSON response body through webRequest). Prefer operator-initiated
+migration to a new conversation when the limit is genuinely reached.
+
 **Move an existing ChatGPT agent:** open a new chat (an empty
 `chatgpt.com/` page or a chat with a `/c/<id>` URL), select an existing
 locally saved agent by name in the extension popup, press **Start** and
