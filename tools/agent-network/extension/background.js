@@ -1,5 +1,5 @@
 /* MV3 wake adapter: only UI observations + wake signals; never proxies MCP calls. */
-importScripts('network-state.js', 'agent-status.js', 'message-queue.js');
+importScripts('network-state.js', 'agent-status.js', 'message-queue.js', 'chat-counts.js');
 const traffic = new AgentNetworkTraffic.TrafficTracker();
 const completionFilter = { urls: ['https://chatgpt.com/backend-api/*'] };
 // Associate a limit response with the conversation at request start. A
@@ -402,6 +402,58 @@ const askTab = async (tabId, msg) => {
     return rawTabMessage(tabId,msg);
   }
 };
+// Counting is optional metadata; an unavailable content script must not
+// prevent creating or moving an agent. Test harnesses load this module too.
+const chatCounts=typeof AgentNetworkChatCounts!=='undefined'?AgentNetworkChatCounts:null;
+const chatCountLocks=new Map();
+async function captureChatCount(tabId,key) {
+  if(!chatCounts||!key)return null;
+  try {
+    const tab=await chrome.tabs.get(Number(tabId));
+    if(chatKey(tab?.url)!==key)return null;
+    const snapshot=await askTab(tabId,{type:'agent:chat-count-snapshot'});
+    const after=await chrome.tabs.get(Number(tabId));
+    return snapshot?.ok && chatKey(snapshot.url)===key && chatKey(after?.url)===key
+      ? snapshot:null;
+  } catch {return null;}
+}
+async function refreshChatCount(tabId,key) {
+  if(!chatCounts||!key)return null;
+  const lockKey=key;
+  const previous=chatCountLocks.get(lockKey)||Promise.resolve();
+  const work=previous.catch(()=>{}).then(async()=>{
+    const record=(await storage())[key];
+    if(!record)return null;
+    const snapshot=await captureChatCount(tabId,key);
+    if(!snapshot)return chatCounts.summary(record.chatSession);
+    const observed=chatCounts.observe(record.chatSession,snapshot);
+    if(observed===(record.chatSession||null))return chatCounts.summary(observed);
+    return updateRecords(records=>{
+      const current=records[key];
+      if(!current || current.agentId!==record.agentId ||
+         current.chatCredentialId!==record.chatCredentialId ||
+         (current.chatSession?.startedAt||null)!==(record.chatSession?.startedAt||null))
+        return null;
+      current.chatSession=chatCounts.observe(current.chatSession,snapshot);
+      return chatCounts.summary(current.chatSession);
+    });
+  });
+  chatCountLocks.set(lockKey,work);
+  try{return await work;}
+  finally{if(chatCountLocks.get(lockKey)===work)chatCountLocks.delete(lockKey);}
+}
+function chatCountSummary(record) {
+  return chatCounts?.summary(record?.chatSession)||null;
+}
+async function countChanged(message,sender) {
+  const key=chatKey(message.url);
+  if(!key||sender?.frameId!==0||sender?.tab?.id==null||
+     chatKey(sender.url)!==key||chatKey(sender.tab.url)!==key)return {counted:false};
+  const tab=await chrome.tabs.get(sender.tab.id).catch(()=>null);
+  if(chatKey(tab?.url)!==key)return {counted:false};
+  return {counted:!!(await refreshChatCount(sender.tab.id,key))};
+}
+
 async function fetchJSON(server, path, payload) {
   const r = await fetch(server + path, {
     method: payload ? 'POST' : 'GET',
@@ -606,6 +658,7 @@ async function resumeAll() {
       owner=tabs.find(tab=>chatKey(tab.url)===key);
     if (owner) {
       try {await connect(owner.id,record);} catch {/* reconnect next alarm */}
+      if(chatCounts && !record.chatSession)void refreshChatCount(owner.id,key).catch(()=>{});
     }
   }
 }
@@ -620,8 +673,9 @@ async function hudStatus(sender) {
   if (!record) return {visible:false};
   const server=record.server || await serverForTab(tabId,record);
   const connected=connections.get(Number(record.ownerTabId))?.socket.readyState===WebSocket.OPEN;
+  const chatSession=await refreshChatCount(tabId,key).catch(()=>chatCountSummary(record));
   const base={
-    visible:true,name:record.name,role:record.role,active:!!record.active,
+    chatSession,visible:true,name:record.name,role:record.role,active:!!record.active,
     connected:!!connected,server,chatUrl:sender.tab.url,agentId:record.agentId
   };
   try {
@@ -1242,6 +1296,7 @@ async function finalizePendingTransfer(pending) {
        (source.chatCredentialId||null)!==(pending.sourceTokenId||null))
       throw Error('Невозможно восстановить перенос: локальная привязка изменилась.');
     const moved={...next,active:!chatExhausted(to),bootstrapDone:true,bootstrapMigrated:true};
+    moved.chatSession=next.chatSession??null;
     delete moved.stopReason;
     if(chatExhausted(to))moved.stopReason=LIMIT_REASON;
     delete entries[from];
@@ -1528,6 +1583,7 @@ async function migrateAgent(tabId,expectedAgentId,fromChatUrl,expectedDestinatio
     if((await storage())[targetKey])
       throw Error('Целевая беседа уже занята во время переноса.');
 
+    next.chatSession=chatCounts?.baseline(await captureChatCount(tabId,targetKey))||null;
     const pending={
       key:pendingTransferKey(old),server,agentId:old.agentId,
       transferId:prepared.transfer_id,sourceTokenId:old.chatCredentialId||null,
@@ -1723,15 +1779,20 @@ async function registerConversation(tabId, profile) {
     });
     throw error;
   }
+  const initialChatSession=created && chatCounts
+    ? chatCounts.baseline(await captureChatCount(tabId,key)) : null;
   await updateRecords(entries=>{
     if(old && entries[key]?.agentId!==old.agentId)
       throw Error('Agent binding changed during registration');
     if(!old && entries[key])
       throw Error('Conversation was bound to another agent during registration');
+    const latestChatSession=entries[key]?.chatSession;
     entries[key]={
       ...record,bootstrapDone:true,active:!exhaustedChats.has(key),
       ownerTabId:(!wasActive || created) ? Number(tabId) : old.ownerTabId,
     };
+    if(created)entries[key].chatSession=initialChatSession;
+    else entries[key].chatSession=latestChatSession??record.chatSession??null;
     if(exhaustedChats.has(key))entries[key].stopReason=LIMIT_REASON;
     else delete entries[key].stopReason;
   });
@@ -2050,6 +2111,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   (async () => {
     switch (message?.type) {
       case 'network:conversation-exhausted': return reportExhausted(message,sender);
+      case 'network:chat-count-changed': return countChanged(message,sender);
       case 'queue:authorize-submit':
         if(!messageQueues||!queueDocument(sender))throw Error('Invalid queue document');
         return {allowed:await messageQueues.authorize(sender.tab.id,message.armId,
@@ -2087,6 +2149,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       case 'network:status': {
         const {key,record:initialRecord}=await currentRecord(message.tabId);
         const ui=initialRecord ? await probe(message.tabId,initialRecord) : null;
+        const chatSession=initialRecord ? await refreshChatCount(message.tabId,key).catch(()=>chatCountSummary(initialRecord)) : null;
         const record=key ? (await storage())[key] || null : null;
         const server=await serverForTab(message.tabId,record);
         // Destination URL is private to trusted popup; content scripts
@@ -2098,7 +2161,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         const deferred=!sender?.tab
           ? (await deferredChatBindings())[String(message.tabId)] : null;
         return {
-          server,
+          server,chatSession,
           deferredBinding:deferred ? {
             kind:deferred.kind,state:deferred.state,
             targetUrl:deferred.targetUrl||null,

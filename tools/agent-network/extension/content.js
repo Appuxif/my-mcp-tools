@@ -94,6 +94,91 @@
     observer.observe(document.documentElement,{childList:true,subtree:true,characterData:true});
     check();
   }
+  // Only message metadata, never read the text of a conversation.
+  function chatCountSnapshot() {
+    const url=location.href;
+    const entries=[];
+    const seenIds=new Set();
+    const add=(id,role,turn=null)=>{
+      if(!['user','assistant'].includes(role)||!id||seenIds.has(role+':'+id))return;
+      entries.push({id,role,turn});
+      seenIds.add(role+':'+id);
+    };
+    let source='legacy',atTail=true;
+    if(location.pathname.includes('/c/') && document.readyState!=='loading') {
+      // Current ChatGPT renders only a window of its transcript. The
+      // accepted prompt and assistant response wrappers carry stable IDs.
+      // H4 role labels, reasoning/tool cards and nested DIL components
+      // are not additional messages.
+      const virtualTurns=[...document.querySelectorAll(
+        'main [data-rail-chat-transcript] [data-virtualized-turn]')];
+      if(virtualTurns.length) {
+        source='virtualized';
+        const last=virtualTurns.at(-1);
+        const windowNode=last.parentElement;
+        const fullList=windowNode?.parentElement;
+        // The virtual window is offset inside a full-height list. Do not
+        // initialize a baseline while viewing historical scrollback.
+        // Use actual list geometry, not scrollTop or a fixed viewport size.
+        const windowRect=windowNode?.getBoundingClientRect();
+        const fullRect=fullList?.getBoundingClientRect();
+        atTail=!!(windowRect && fullRect && fullRect.height>0 &&
+          Math.abs(fullRect.bottom-windowRect.bottom)<=8);
+        for(const turnNode of virtualTurns) {
+          for(const node of turnNode.querySelectorAll(
+            '[data-accepted-prompt-id], [data-chatgpt-assistant-response][data-chatgpt-search-message-ids]')) {
+            if(node.hasAttribute('data-accepted-prompt-id')) {
+              add(node.getAttribute('data-accepted-prompt-id'),'user');
+            } else {
+              for(const id of (node.getAttribute('data-chatgpt-search-message-ids')||'').trim().split(/\s+/))
+                add(id,'assistant');
+            }
+          }
+        }
+      } else {
+        // Legacy ChatGPT layout.
+        for(const node of document.querySelectorAll('main [data-message-author-role][data-message-id]')) {
+          const role=node.getAttribute('data-message-author-role');
+          const id=node.getAttribute('data-message-id');
+          const turnNode=node.closest('[data-testid^="conversation-turn-"]');
+          const match=turnNode?.getAttribute('data-testid')?.match(/^conversation-turn-(\d+)$/);
+          add(id,role,match?Number(match[1]):null);
+        }
+      }
+    }
+    // An empty/loading transcript is not a valid baseline for an existing chat.
+    return {url,ready:entries.length>0,entries,source,atTail};
+  }
+
+  // Observe metadata changes independently of the HUD and of PUSH activity.
+  // Send only a notification; the worker requests a fresh snapshot, validates
+  // the conversation, and serializes persistence with binding operations.
+  if(typeof MutationObserver!=='undefined') {
+    let countTimer=null,lastSignature=null,notifying=false;
+    const notify=async()=>{
+      countTimer=null;
+      if(notifying)return;
+      const snap=chatCountSnapshot();
+      if(!snap.ready)return;
+      const signature=JSON.stringify([snap.url,snap.atTail,snap.entries]);
+      if(signature===lastSignature)return;
+      notifying=true;
+      try {
+        const result=await chrome.runtime.sendMessage({type:'network:chat-count-changed',url:snap.url});
+        if(result?.ok)lastSignature=signature;
+      } catch {} finally {notifying=false;}
+    };
+    const observer=new MutationObserver(()=>{
+      if(countTimer===null)countTimer=setTimeout(()=>void notify(),350);
+    });
+    observer.observe(document.documentElement,{subtree:true,childList:true,
+      attributes:true,attributeFilter:['data-message-id','data-message-author-role','data-testid',
+        'data-accepted-prompt-id','data-chatgpt-search-message-ids','data-virtualized-turn','data-turn-key']});
+    // Periodic fallback for a temporarily suspended worker, or missed mutations.
+    setInterval(()=>void notify(),5000);
+    void notify();
+  }
+
   function state(allowNewChat=false) {
     if (conversationExhausted()) {
       reportLimit();
@@ -226,8 +311,10 @@
     // Ignore messages for other content scripts. In particular, the HUD owns
     // "network:hud-show" and must be the only responder for it.
     if (!['agent:probe','agent:send','agent:queue-arm','agent:queue-disarm',
-          'agent:queue-state'].includes(message?.type))return false;
+          'agent:queue-state','agent:chat-count-snapshot'].includes(message?.type))return false;
     (async () => {
+      if(message.type==='agent:chat-count-snapshot')
+        return {ok:true,...chatCountSnapshot()};
       if(message.type==='agent:queue-state')
         return {ok:true,armId:queueArm?.id||null,url:location.href};
       if(message.type==='agent:queue-disarm'){

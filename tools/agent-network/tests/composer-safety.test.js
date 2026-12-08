@@ -8,9 +8,29 @@ const code = fs.readFileSync(path.join(__dirname, '..', 'extension', 'content.js
 
 function chat({
   attached=false,fileSelected=false,attachAfterInsert=false,text='',
-  url='https://chatgpt.com/c/test',alertText='',alertVisible=true,alertAfterInsert='',authorize=async()=>({ok:true,allowed:true})
+  url='https://chatgpt.com/c/test',alertText='',alertVisible=true,alertAfterInsert='',chatEntries=[],virtualEntries=null,virtualTail=true,authorize=async()=>({ok:true,allowed:true})
 }={}) {
-  let listener, clicks=0,pagehide,observer;
+  let listener, clicks=0,pagehide;
+  const observers=[];
+  const countReports=[];
+  const virtualList={getBoundingClientRect(){return {height:20000,bottom:20000};}};
+  const virtualWindow={parentElement:virtualList,getBoundingClientRect(){
+    return {height:3000,bottom:virtualTail?20000:7000};
+  }};
+  function virtualTurns(){
+    return (virtualEntries||[]).map(turn=>({
+      parentElement:virtualWindow,
+      querySelectorAll(selector){
+        assert.equal(selector,'[data-accepted-prompt-id], [data-chatgpt-assistant-response][data-chatgpt-search-message-ids]');
+        return turn.map(attrs=>({
+          hasAttribute(name){return Object.hasOwn(attrs,name);},
+          getAttribute(name){return attrs[name]??null;},
+          get textContent(){throw Error('Message body must not be read');}
+        }));
+      }
+    }));
+  }
+
   const reports=[];
   const alert={textContent:alertText,getClientRects:()=>alertVisible?[{}]:[]};
   const timers=new Map();let timerId=0;
@@ -41,13 +61,23 @@ function chat({
         if (selector === '#composer-submit-button') return send;
         return null;
       },
-      querySelectorAll(selector) {return selector==='[role="alert"]' && alert.textContent?[alert]:[];},
+      querySelectorAll(selector) {
+        if(selector==='[role="alert"]')return alert.textContent?[alert]:[];
+        if(selector==='main [data-rail-chat-transcript] [data-virtualized-turn]')return virtualTurns();
+
+        if(selector==='main [data-message-author-role][data-message-id]')return chatEntries.map(item=>({
+          getAttribute(name){return name==='data-message-author-role'?item.role:name==='data-message-id'?item.id:null;},
+          closest(){return item.turn==null?null:{getAttribute(){return 'conversation-turn-'+item.turn;}};},
+          get textContent(){throw Error('Message body must not be read');},
+        }));
+        return [];
+      },
       documentElement:{},
       createRange(){return {selectNodeContents(){}};},
       execCommand(_command,_flag,value){if(attachAfterInsert) tray.childElementCount=1;if(alertAfterInsert)alert.textContent=alertAfterInsert;input.innerText=value;return true;},
     },
-    chrome:{runtime:{onMessage:{addListener(fn){listener=fn;}},sendMessage:msg=>{if(msg.type==='network:conversation-exhausted'){reports.push(msg);return Promise.resolve({ok:true,stopped:true});}return authorize(msg);}}},
-    MutationObserver:class {constructor(fn){observer=fn;}observe(){}},
+    chrome:{runtime:{onMessage:{addListener(fn){listener=fn;}},sendMessage:msg=>{if(msg.type==='network:conversation-exhausted'){reports.push(msg);return Promise.resolve({ok:true,stopped:true});}if(msg.type==='network:chat-count-changed'){countReports.push(msg);return Promise.resolve({ok:true,counted:true});}return authorize(msg);}}},
+    MutationObserver:class {constructor(fn){observers.push(fn);}observe(){}},
     getSelection(){return selection;},
     HTMLTextAreaElement:class {},
     HTMLInputElement:class {},
@@ -64,7 +94,10 @@ function chat({
   const run=message => new Promise(resolve => listener(message,null,resolve));
   return {
     run,clicks:()=>clicks,hide:()=>pagehide?.(),reports,
-    changeAlert:value=>{alert.textContent=value;observer?.();},
+    changeAlert:value=>{alert.textContent=value;for(const fn of observers)fn();},
+    countReports,changeEntries:value=>{chatEntries=value;for(const fn of observers)fn();},
+    changeVirtual:(value,tail=true)=>{virtualEntries=value;virtualTail=tail;for(const fn of observers)fn();},
+
     changeText:value=>{input.innerText=value;},
     unrelated(messageType){
       let responded=false;
@@ -233,4 +266,59 @@ test('DOM observer reports a manual submission limit without any probe',async()=
   await new Promise(resolve=>setTimeout(resolve,140));
   assert.equal(page.reports.length,1);
   assert.equal(page.reports[0].type,'network:conversation-exhausted');
+});
+
+test('chat count snapshot reads only IDs, roles and optional turn indices',async()=>{
+  const page=chat({chatEntries:[
+    {id:'u1',role:'user',turn:2},
+    {id:'a1',role:'assistant',turn:3},
+    {id:'a1',role:'assistant',turn:3},
+    {id:'tool1',role:'tool',turn:3},
+    {id:'a2',role:'assistant',turn:null},
+    {id:null,role:'assistant',turn:4},
+  ]});
+  const snapshot=await page.run({type:'agent:chat-count-snapshot'});
+  assert.equal(snapshot.ready,true);
+  assert.deepEqual(JSON.parse(JSON.stringify(snapshot.entries)),[
+    {id:'u1',role:'user',turn:2},{id:'a1',role:'assistant',turn:3},{id:'a2',role:'assistant',turn:null}
+  ]);
+  assert.equal(page.countReports.length,1);
+  assert.deepEqual(JSON.parse(JSON.stringify(page.countReports[0])),{
+    type:'network:chat-count-changed',url:'https://chatgpt.com/c/test'
+  });
+  page.changeEntries([{id:'u1',role:'user',turn:2},{id:'a3',role:'assistant',turn:5}]);
+  await new Promise(resolve=>setTimeout(resolve,400));
+  assert.equal(page.countReports.length,2);
+});
+test('empty/loading or new chat transcript is not a baseline',async()=>{
+  const empty=chat();
+  assert.equal((await empty.run({type:'agent:chat-count-snapshot'})).ready,false);
+  const blank=chat({url:'https://chatgpt.com/',chatEntries:[{id:'u1',role:'user',turn:0}]});
+  assert.equal((await blank.run({type:'agent:chat-count-snapshot'})).ready,false);
+});
+
+const accepted=id=>({'data-accepted-prompt-id':id,'data-chatgpt-search-message-ids':id});
+const assistant=ids=>({'data-chatgpt-assistant-response':'','data-chatgpt-search-message-ids':ids});
+test('current virtualized ChatGPT layout extracts accepted user and assistant response IDs',async()=>{
+  const page=chat({virtualEntries:[
+    [accepted('u0'),assistant('a0 a0')],
+    [accepted('u1'),assistant('a1 a1'),assistant('a2 a2')],
+  ]});
+  const snapshot=await page.run({type:'agent:chat-count-snapshot'});
+  assert.equal(snapshot.source,'virtualized');
+  assert.equal(snapshot.atTail,true);
+  assert.equal(snapshot.ready,true);
+  assert.deepEqual(JSON.parse(JSON.stringify(snapshot.entries)),[
+    {id:'u0',role:'user',turn:null},{id:'a0',role:'assistant',turn:null},
+    {id:'u1',role:'user',turn:null},{id:'a1',role:'assistant',turn:null},
+    {id:'a2',role:'assistant',turn:null}
+  ]);
+  assert.equal(page.countReports.length,1);
+  page.changeVirtual([[accepted('old'),assistant('older older')]],false);
+  const history=await page.run({type:'agent:chat-count-snapshot'});
+  assert.equal(history.atTail,false);
+  page.changeVirtual([[accepted('u1'),assistant('a1 a1'),assistant('a2 a2')],
+    [accepted('u2'),assistant('a3 a3')]],true);
+  await new Promise(resolve=>setTimeout(resolve,400));
+  assert.equal(page.countReports.length,2);
 });

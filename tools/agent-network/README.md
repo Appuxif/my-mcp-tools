@@ -758,7 +758,28 @@ no files, group chats, Telegram-side history database or new teams creation.
 
 ## ChatGPT extension
 
-Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
+Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
+
+**ChatGPT conversation counters:** the HUD and popup show separately the
+number of user messages, ChatGPT messages, and their sum since this local
+agent binding began. Automated wake prompts count as user messages if
+rendered in the chat. Counts persist in Chrome local storage through
+reloads and Stop/Start; migrating an agent starts a new baseline in the
+destination. Existing bindings without stored metadata start at first
+successful observation and are labeled accordingly. For the virtualized
+layout the baseline is initialized only when the end of the conversation
+is rendered; scrolling into older history cannot initialize or increase
+the count. If an entire virtualized window is missed and has no known
+message anchor, the counter conservatively excludes that window rather
+than treating old history as new, marks the counts as lower bounds, and
+continues counting subsequent messages. No message bodies,
+tokens, or backend conversation API calls are used for counting. The
+extension deduplicates rendered message IDs and excludes pre-binding
+history; a new ID on a session turn counts as another message, while
+rerenders of the same ID do not. Unseen branches, unloaded history and
+missing/changed DOM metadata may cause undercounts. These counts are
+not token usage or a fixed predictor of the conversation length limit.
+
 
 1. In Chrome, open `chrome://extensions`, enable Developer mode, then
    **Load unpacked** → `tools/agent-network/extension`.

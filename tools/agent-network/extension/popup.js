@@ -184,6 +184,13 @@ async function refresh() {
            : '',
          s.entry.stopReason==='conversation_too_large'
            ? 'Достигнута максимальная длина чата. Перенеси агента в новую беседу.' : '',
+         s.chatSession
+           ? 'ChatGPT · пользователь: '+(s.chatSession.gap?'≥':'')+s.chatSession.user+
+             ' · ChatGPT: '+(s.chatSession.gap?'≥':'')+s.chatSession.assistant+
+             ' · всего: '+(s.chatSession.gap?'≥':'')+s.chatSession.total+'\n'+
+             (s.chatSession.late?'С начала наблюдения: ':'С привязки: ')+
+             new Date(s.chatSession.startedAt).toLocaleString()+(s.chatSession.gap?' · возможен пропуск':'')
+           : 'ChatGPT: ожидание метаданных конца беседы',
          'WebSocket: ' + (s.connected ? 'подключён' : 'отключён'),
          'Состояние: ' + (s.ui?.state || 'неизвестно'),
          'Сеть: ' + (s.ui?.network || 'нет данных') +

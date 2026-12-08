@@ -22,7 +22,7 @@ function networkHarness({
   bindForeignDuringLegacyHud=false,
   registrationDelay=0,transferCommitDelay=0,sendDelay=0,socketStartsOpen=true,noAdmin=false,
   rotatedToken=null,remoteAgentIds=null,remoteProfiles=[],registryFails=false,networkDown=false,
-  remoteBindConflict=false,queueSupport=false,realTraffic=false,
+  remoteBindConflict=false,queueSupport=false,realTraffic=false,countSupport=false,initialTranscripts={},
 }={}) {
   const data = {
     agentsByChat:initial || {},
@@ -33,7 +33,7 @@ function networkHarness({
     ...(initialDeferred ? {deferredChatBindings:initialDeferred} : {}),
     ...(noAdmin ? {} : {adminTokenByServer:{'http://127.0.0.1:8787':ADMIN_TEST_TOKEN}}),
   };
-  const tabs = new Map(urls.map((url,i)=>[i+10,{id:i+10,url}]));
+  const tabs = new Map(urls.map((url,i)=>[i+10,{id:i+10,url,transcript:initialTranscripts[i+10]||[]} ]));
   const events=[],sockets=[],listeners={},intervals=new Map();
   const sessionData={},queueArms=new Map();
   const adminTeamMembership=new Map();
@@ -71,6 +71,11 @@ function networkHarness({
             return {ok:true};
           case 'agent:queue-state':
             return {ok:true,armId:queueArms.get(tabId)||null,url:tabs.get(tabId)?.url};
+          case 'agent:chat-count-snapshot': {
+            if(!countSupport)throw Error('Count unavailable');
+            const t=tabs.get(tabId);
+            return {ok:true,url:t.url,ready:!!t.transcript?.length,entries:structuredClone(t.transcript||[])};
+          }
           case 'agent:probe':
             if(tabs.get(tabId)?.limitAlert)return {ok:true,state:'exhausted',url:tabs.get(tabId).url};
             if(queueSupport)return {ok:true,state:tabs.get(tabId)?.queueState||'idle',url:tabs.get(tabId)?.url};
@@ -356,6 +361,7 @@ function networkHarness({
   const context=vm.createContext({
     chrome,URL,console,fetch,WebSocket:Socket,AbortSignal,
     ...(queueSupport?{AgentNetworkMessageQueue:require('../extension/message-queue.js')}:{}),
+    ...(countSupport?{AgentNetworkChatCounts:require('../extension/chat-counts.js')}:{}),
     Promise,setTimeout,importScripts(){},
     setInterval(fn){const id=nextIntervalId++;intervals.set(id,fn);return id;},
     clearInterval(id){intervals.delete(id);},
@@ -377,6 +383,8 @@ function networkHarness({
     for(let i=0;i<12;i++)await new Promise(resolve=>setImmediate(resolve));
   };
   return {data,tabs,sockets,events,context,request,popupRequest,start,tick,queueArms,sessionData,
+    countReport:(id,url=tabs.get(id)?.url,frameId=0)=>new Promise(resolve=>listeners.message(
+      {type:'network:chat-count-changed',url},{tab:structuredClone(tabs.get(id)),url,frameId},resolve)),
     limitReport:(id,url=tabs.get(id)?.url,frameId=0)=>new Promise(resolve=>listeners.message(
       {type:'network:conversation-exhausted',url},{tab:structuredClone(tabs.get(id)),url,frameId},resolve)),
     requestStart:details=>listeners.before(details),
@@ -2820,4 +2828,69 @@ test('exhausted DOM at socket open prevents registration, even before a wake',as
   assert.equal(h.data.agentsByChat[PLAIN].active,false);
   assert.equal(h.sockets[0].closed,true);
   assert.equal(h.events.filter(e=>e.payload?.type==='register').length,0);
+});
+
+const msg=(id,role,turn)=>({id,role,turn});
+const oldTranscript=[msg('old-u','user',10),msg('old-a','assistant',11)];
+const newTranscript=[...oldTranscript,msg('u1','user',12),msg('a1','assistant',13)];
+test('chat session begins at bind, counts new visible chat messages once across tabs and restarts',async()=>{
+  const h=networkHarness({countSupport:true,initialTranscripts:{10:oldTranscript,11:oldTranscript}});
+  await h.start(10);
+  assert.equal(h.data.agentsByChat[PLAIN].chatSession.user,0);
+  assert.equal(h.data.agentsByChat[PLAIN].chatSession.late,false);
+  h.tabs.get(10).transcript=newTranscript;
+  h.tabs.get(11).transcript=newTranscript;
+  await Promise.all([h.countReport(10),h.countReport(11),h.countReport(10)]);
+  const status=await h.popupRequest(10,'network:status');
+  assert.equal(status.chatSession.user,1);
+  assert.equal(status.chatSession.assistant,1);
+  assert.equal(status.chatSession.total,2);
+  assert.equal(status.chatSession.baseline,undefined);
+  assert.equal(status.chatSession.counted,undefined);
+  await h.popupRequest(10,'network:stop');
+  await h.start(11);
+  assert.equal(h.data.agentsByChat[PLAIN].chatSession.user,1);
+  const restarted=networkHarness({countSupport:true,urls:[PLAIN],initial:structuredClone(h.data.agentsByChat),
+    initialTranscripts:{10:[...newTranscript,msg('u2','user',14),msg('a2','assistant',15)]}});
+  await restarted.tick();
+  await restarted.countReport(10);
+  assert.equal((await restarted.popupRequest(10,'network:status')).chatSession.total,4);
+  await restarted.limitReport(10);
+  assert.equal((await restarted.popupRequest(10,'network:status')).chatSession.total,4);
+});
+test('migration resets chat counters against destination transcript and ignores stale source notifications',async()=>{
+  const h=networkHarness({countSupport:true,urls:[PLAIN,OTHER],initialTranscripts:{
+    10:oldTranscript,11:[msg('destination-u','user',0),msg('destination-a','assistant',1)]}});
+  await h.start(10);
+  h.tabs.get(10).transcript=newTranscript;
+  await h.countReport(10);
+  assert.equal(h.data.agentsByChat[PLAIN].chatSession.user,1);
+  const id=h.data.agentsByChat[PLAIN].agentId;
+  const preview=await h.popupRequest(11,'network:migration-preview',{name:'Same-Agent'});
+  const moved=await h.popupRequest(11,'network:migrate',{
+    agentId:preview.agentId,fromChatUrl:preview.fromChatUrl,expectedDestination:preview.toChatUrl
+  });
+  assert.equal(moved.ok,true,moved.error);
+  assert.equal(h.data.agentsByChat[PLAIN],undefined);
+  assert.equal(h.data.agentsByChat[OTHER].agentId,id);
+  assert.equal(h.data.agentsByChat[OTHER].chatSession.user,0);
+  assert.equal(h.data.agentsByChat[OTHER].chatSession.assistant,0);
+  await h.countReport(10);
+  assert.equal((await h.countReport(11,PLAIN)).counted,false);
+  h.tabs.get(11).transcript.push(msg('fresh-u','user',2),msg('fresh-a','assistant',3));
+  await h.countReport(11);
+  assert.equal((await h.popupRequest(11,'network:status')).chatSession.total,2);
+});
+test('pre-upgrade agent or unavailable binding baseline starts explicitly late on first ready snapshot',async()=>{
+  const h=networkHarness({countSupport:true,urls:[PLAIN]});
+  await h.start(10);
+  assert.equal(h.data.agentsByChat[PLAIN].chatSession,null);
+  h.tabs.get(10).transcript=newTranscript;
+  await h.countReport(10);
+  const first=(await h.popupRequest(10,'network:status')).chatSession;
+  assert.equal(first.late,true);
+  assert.equal(first.total,0);
+  h.tabs.get(10).transcript=[...newTranscript,msg('u2','user',14)];
+  await h.countReport(10);
+  assert.equal((await h.popupRequest(10,'network:status')).chatSession.total,1);
 });

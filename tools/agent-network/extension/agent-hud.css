@@ -206,3 +206,13 @@ button:focus-visible { outline: 2px solid #58e1cf; outline-offset: 2px; }
 .job-details{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 9px;border-top:1px solid #293c53;padding-top:7px;margin-top:7px;line-height:1.4}
 .job-label{color:#8fa6bc;font-size:10px}
 .job-value{color:#d9e7f6;text-align:right;font-size:11px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+
+
+.chat-session-counts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr));
+  gap:6px; }
+.chat-session-counts > div { background:#13273a; border:1px solid #2b4357;
+  border-radius:8px; padding:6px; min-width:0; }
+.chat-session-counts strong { display:block; font-size:17px; color:#d7e9f9;
+  font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.chat-session-counts small { display:block; color:#95aac1; font-size:9px; }
+.chat-count-note { color:#95aac1; font-size:9px; margin:4px 0 10px; }

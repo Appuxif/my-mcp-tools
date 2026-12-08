@@ -71,6 +71,13 @@
       '      <div class="stat"><strong id="pending">—</strong><small>Входящая очередь</small></div>',
       '      <div class="stat"><strong id="sent">—</strong><small>Отправлено за 24 ч</small></div>',
       '    </div>',
+      '    <div class="section-label">ТЕКУЩАЯ БЕСЕДА CHATGPT</div>',
+      '    <div class="chat-session-counts">',
+      '      <div><strong id="chat-user-count">—</strong><small>Пользователь</small></div>',
+      '      <div><strong id="chat-assistant-count">—</strong><small>ChatGPT</small></div>',
+      '      <div><strong id="chat-total-count">—</strong><small>Всего</small></div>',
+      '    </div>',
+      '    <div id="chat-count-note" class="chat-count-note">Ожидание метаданных конца беседы</div>',
       '    <div class="section-label">ПОСЛЕДНИЕ СООБЩЕНИЯ</div>',
       '    <div class="message out"><span class="arrow">↗</span>',
       '      <span id="last-out" class="message-name">Нет сообщений</span>',
@@ -448,6 +455,16 @@
     counter.hidden=!unread;
     text('sent',status ?
       (status.sentCountIsLowerBound ? '≥' : '')+status.sent24h : '—');
+    const session=data.chatSession;
+    const countText=value=>value==null?'—':(session?.gap?'≥':'')+value;
+    text('chat-user-count',countText(session?.user));
+    text('chat-assistant-count',countText(session?.assistant));
+    text('chat-total-count',countText(session?.total));
+    text('chat-count-note',session
+      ? (session.late?'С начала наблюдения: ':'С привязки: ')+new Date(session.startedAt).toLocaleString()+
+        (session.gap?' · возможен пропуск':'')
+      : 'Ожидание метаданных конца беседы',
+      'Локальный счётчик уникальных сообщений, не размер контекста в токенах');
     message('out',status?.lastOutbound);
     message('in',status?.lastInbound);
     text('task',status?.task || 'Нет задачи',status?.task || '');

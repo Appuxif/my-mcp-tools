@@ -58,6 +58,7 @@ function createPage(registered=true, {delayInitialStatus=false}={}) {
     ok:true,visible:true,name:'Chopper-Developer',agentId:'a',active:true,
     connected:true,server:'http://127.0.0.1:8787',chatUrl,ui:'busy',
     updatedAt:Date.now(),
+    chatSession:{user:5,assistant:4,total:9,startedAt:Date.now(),late:false},
     status:{
       name:'Chopper-Developer',role:'Developer',
       pending:3,sent24h:7,sentCountIsLowerBound:false,
@@ -187,6 +188,9 @@ test('HUD stays absent until explicit Show and then renders its metadata',async(
   assert.equal(page.els.get('name').textContent,'Chopper-Developer');
   assert.equal(page.els.get('pending').textContent,'3');
   assert.equal(page.els.get('sent').textContent,'7');
+  assert.equal(page.els.get('chat-user-count').textContent,'5');
+  assert.equal(page.els.get('chat-assistant-count').textContent,'4');
+  assert.equal(page.els.get('chat-total-count').textContent,'9');
   assert.equal(page.els.get('last-out').textContent,'Chopper-Reviewer');
   assert.match(page.els.get('last-out-time').textContent,/✓/);
   assert.equal(page.els.get('last-in').textContent,'Chopper-Reviewer');
