@@ -22,7 +22,7 @@ function networkHarness({
   bindForeignDuringLegacyHud=false,
   registrationDelay=0,transferCommitDelay=0,sendDelay=0,socketStartsOpen=true,noAdmin=false,
   rotatedToken=null,remoteAgentIds=null,remoteProfiles=[],registryFails=false,networkDown=false,
-  remoteBindConflict=false,queueSupport=false,
+  remoteBindConflict=false,queueSupport=false,realTraffic=false,
 }={}) {
   const data = {
     agentsByChat:initial || {},
@@ -72,6 +72,7 @@ function networkHarness({
           case 'agent:queue-state':
             return {ok:true,armId:queueArms.get(tabId)||null,url:tabs.get(tabId)?.url};
           case 'agent:probe':
+            if(tabs.get(tabId)?.limitAlert)return {ok:true,state:'exhausted',url:tabs.get(tabId).url};
             if(queueSupport)return {ok:true,state:tabs.get(tabId)?.queueState||'idle',url:tabs.get(tabId)?.url};
             if(probeDraftAfterPrimer && primerSubmitted)
               return {state:'draft',reason:'composer contains user text'};
@@ -79,7 +80,7 @@ function networkHarness({
               remainingBusyProbes--;
               return {state:'busy',reason:'stop-generation control'};
             }
-            return {state:'idle'};
+            return {state:'idle',url:tabs.get(tabId)?.url};
           case 'agent:send': {
             if(queueSupport&&message.queueArmId){
               const allowed=await new Promise(resolve=>listeners.message({
@@ -358,7 +359,7 @@ function networkHarness({
     Promise,setTimeout,importScripts(){},
     setInterval(fn){const id=nextIntervalId++;intervals.set(id,fn);return id;},
     clearInterval(id){intervals.delete(id);},
-    AgentNetworkTraffic:{
+    AgentNetworkTraffic:realTraffic?require('../extension/network-state.js'):{
       TrafficTracker:class{started(){}finished(){}clear(){}snapshot(){return {phase:'idle',activeRequests:0}}},
       combineState(dom){return {state:dom}},
     }
@@ -376,6 +377,11 @@ function networkHarness({
     for(let i=0;i<12;i++)await new Promise(resolve=>setImmediate(resolve));
   };
   return {data,tabs,sockets,events,context,request,popupRequest,start,tick,queueArms,sessionData,
+    limitReport:(id,url=tabs.get(id)?.url,frameId=0)=>new Promise(resolve=>listeners.message(
+      {type:'network:conversation-exhausted',url},{tab:structuredClone(tabs.get(id)),url,frameId},resolve)),
+    requestStart:details=>listeners.before(details),
+    requestEnd:details=>listeners.done(details),
+    requestError:details=>listeners.failed(details),
     queueRequest:(id,type,extra={})=>popupRequest(id,type,extra,'chrome-extension://test-extension/queue.html'),
     queueTick:(id,armId=queueArms.get(id),documentId='doc-'+id)=>
       new Promise(resolve=>listeners.message({type:'queue:tick',armId},
@@ -2703,4 +2709,115 @@ test('background integrates tab-local queues with real queue engine and loading 
   const other=await h.queueRequest(11,'queue:status');
   assert.equal(other.queue.enabled,false);
   assert.equal(other.queue.items[0].text,'other');
+});
+
+const limitRequest=(id='limit-1',tabId=10,extra={})=>({
+  requestId:id,tabId,method:'POST',url:'https://chatgpt.com/backend-api/f/conversation',...extra
+});
+
+test('413 completion automatically stops shared agent, persists identity, and never resumes',async()=>{
+  const h=networkHarness({realTraffic:true,socketStartsOpen:false});
+  await h.start(10);
+  h.sockets[0].open();await h.tick();
+  const before=structuredClone(h.data.agentsByChat[PLAIN]);
+  // Manual generation in a non-owner tab is equally authoritative.
+  const req=limitRequest('manual',11);
+  h.requestStart(req);h.requestEnd({...req,statusCode:413});
+  await h.tick();
+  const after=h.data.agentsByChat[PLAIN];
+  assert.equal(after.active,false);
+  assert.equal(after.stopReason,'conversation_too_large');
+  assert.equal(after.agentId,before.agentId);
+  assert.equal(after.token,before.token);
+  assert.equal(after.bootstrapDone,before.bootstrapDone);
+  assert.equal(h.sockets[0].closed,true);
+  assert.equal((await h.request(11,'network:status')).ui.state,'exhausted');
+  await h.alarm();assert.equal(h.sockets.length,1);
+  h.sockets[0].receive({type:'wake',wake_id:'late',pending_count:1});await h.tick();
+  assert.equal(h.events.filter(e=>e.type==='agent:send').length,0);
+  const restarted=networkHarness({initial:structuredClone(h.data.agentsByChat),urls:[PLAIN],realTraffic:true});
+  await restarted.tick();await restarted.alarm();
+  assert.equal(restarted.sockets.length,0);
+  restarted.tabs.get(10).limitAlert=true;
+  assert.equal((await restarted.start(10)).ok,false);
+  // An explicit Start, unlike a resume alarm, may recover from a false
+  // positive 413 after the alert has disappeared.
+  restarted.tabs.get(10).limitAlert=false;
+  assert.equal((await restarted.start(10)).ok,true);
+  assert.equal(restarted.data.agentsByChat[PLAIN].active,true);
+  assert.equal(restarted.data.agentsByChat[PLAIN].stopReason,undefined);
+});
+
+test('unrelated 413, normal completion, aborted request and unmatched 413 do not stop agent',async()=>{
+  const h=networkHarness({realTraffic:true,urls:[PLAIN]});
+  await h.start(10);
+  for(const [req,statusCode] of [
+    [limitRequest('upload',10,{url:'https://chatgpt.com/backend-api/files'}),413],
+    [limitRequest('prepare',10,{url:'https://chatgpt.com/backend-api/f/conversation/prepare'}),413],
+    [limitRequest('get',10,{method:'GET'}),413],
+    [limitRequest('ok'),200],
+    [limitRequest('other'),429],
+  ]){h.requestStart(req);h.requestEnd({...req,statusCode});}
+  const aborted=limitRequest('aborted');
+  h.requestStart(aborted);h.requestError(aborted);
+  h.requestEnd({...aborted,statusCode:413});
+  h.requestEnd({...limitRequest('unknown'),statusCode:413});
+  await h.tick();
+  assert.equal(h.data.agentsByChat[PLAIN].active,true);
+  assert.equal(h.sockets[0].closed,false);
+});
+
+test('late API error and stale DOM reports cannot stop the new conversation after navigation',async()=>{
+  const h=networkHarness({realTraffic:true,urls:[PLAIN,OTHER]});
+  await h.start(10);
+  const profile={name:'Other-Agent',role:'Dev',purpose:'',description:''};
+  await h.popupRequest(11,'network:start',{profile});
+  const req=limitRequest('late');
+  h.requestStart(req);await h.navigate(10,OTHER);
+  h.requestEnd({...req,statusCode:413});await h.tick();
+  assert.equal((await h.limitReport(10,PLAIN)).stopped,false);
+  assert.equal((await h.limitReport(10,OTHER,1)).stopped,false);
+  assert.equal(h.data.agentsByChat[OTHER].active,true);
+  assert.equal(h.data.agentsByChat[OTHER].stopReason,undefined);
+  assert.equal(h.data.agentsByChat[PLAIN].active,true);
+});
+
+test('visible exhaustion reported from another tab stops the owner; fresh migration is active',async()=>{
+  const h=networkHarness({urls:[PROJECT,PLAIN,OTHER],realTraffic:true});
+  await h.start(10);
+  const id=h.data.agentsByChat[PLAIN].agentId;
+  assert.equal((await h.limitReport(11)).stopped,true);
+  assert.equal(h.data.agentsByChat[PLAIN].active,false);
+  assert.equal(h.sockets[0].closed,true);
+  const preview=await h.popupRequest(12,'network:migration-preview',{name:'Same-Agent'});
+  const moved=await h.popupRequest(12,'network:migrate',{
+    agentId:preview.agentId,fromChatUrl:preview.fromChatUrl,expectedDestination:preview.toChatUrl
+  });
+  assert.equal(moved.ok,true,moved.error);
+  assert.equal(h.data.agentsByChat[PLAIN],undefined);
+  assert.equal(h.data.agentsByChat[OTHER].agentId,id);
+  assert.equal(h.data.agentsByChat[OTHER].active,true);
+  assert.equal(h.data.agentsByChat[OTHER].stopReason,undefined);
+});
+
+test('exhausted DOM detected during PUSH probe stops without submitting a wake',async()=>{
+  const h=networkHarness({urls:[PLAIN],realTraffic:true,socketStartsOpen:false});
+  await h.start(10);
+  h.sockets[0].open();await h.tick();
+  h.tabs.get(10).limitAlert=true;
+  h.sockets[0].receive({type:'wake',wake_id:'blocked',pending_count:1});
+  await h.tick();
+  assert.equal(h.events.filter(e=>e.type==='agent:send').length,0);
+  assert.equal(h.data.agentsByChat[PLAIN].active,false);
+  assert.equal(h.sockets[0].closed,true);
+});
+
+test('exhausted DOM at socket open prevents registration, even before a wake',async()=>{
+  const h=networkHarness({urls:[PLAIN],realTraffic:true,socketStartsOpen:false});
+  await h.start(10);
+  h.tabs.get(10).limitAlert=true;
+  h.sockets[0].open();await h.tick();
+  assert.equal(h.data.agentsByChat[PLAIN].active,false);
+  assert.equal(h.sockets[0].closed,true);
+  assert.equal(h.events.filter(e=>e.payload?.type==='register').length,0);
 });

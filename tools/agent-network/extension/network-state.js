@@ -18,6 +18,12 @@
     }
   }
 
+  // webRequest exposes status, not the response JSON. Be conservative only
+  // for the exact ChatGPT completion endpoint (never uploads or prepare).
+  function conversationLimitResponse(details) {
+    return completionRequest(details) && details.statusCode === 413;
+  }
+
   class TrafficTracker {
     constructor(options = {}) {
       this.active = new Map();
@@ -68,6 +74,7 @@
   }
 
   function combineState(domState, network) {
+    if (domState === 'exhausted') return {state:'exhausted', reason:'conversation_too_large'};
     // Network activity takes precedence over a missing or stale DOM spinner.
     if (network.phase === 'running' || network.phase === 'settling') {
       return { state: 'busy', reason: 'network ' + network.phase };
@@ -81,7 +88,7 @@
     };
   }
 
-  const api = { completionRequest, TrafficTracker, combineState };
+  const api = { completionRequest, conversationLimitResponse, TrafficTracker, combineState };
   globalThis.AgentNetworkTraffic = api;
   if (typeof module !== 'undefined') module.exports = api;
 })();

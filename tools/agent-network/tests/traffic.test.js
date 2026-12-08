@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { TrafficTracker, completionRequest, combineState } = require('../extension/network-state.js');
+const { TrafficTracker, completionRequest, conversationLimitResponse, combineState } = require('../extension/network-state.js');
 
 const request = (requestId, path = '/backend-api/f/conversation', tabId = 3) => ({
   url: 'https://chatgpt.com' + path,
@@ -47,4 +47,17 @@ test('stale in-flight request cannot accidentally mark agent idle', () => {
   assert.equal(t.snapshot(3, 301).phase, 'unknown');
   t.clear(3);
   assert.equal(t.snapshot(3, 301).phase, 'idle');
+});
+
+test('only 413 on exact completion POST is a network limit signal',()=>{
+  assert.equal(conversationLimitResponse({...request('1'),statusCode:413}),true);
+  assert.equal(conversationLimitResponse({...request('2','/backend-api/conversation'),statusCode:413}),true);
+  assert.equal(conversationLimitResponse({...request('3','/backend-api/f/conversation/prepare'),statusCode:413}),false);
+  assert.equal(conversationLimitResponse({...request('4'),method:'GET',statusCode:413}),false);
+  assert.equal(conversationLimitResponse({...request('5'),statusCode:429}),false);
+  assert.equal(conversationLimitResponse({...request('6'),statusCode:200}),false);
+});
+test('conversation exhaustion takes precedence over network busy or settling',()=>{
+  for(const phase of ['running','settling','idle','unknown'])
+    assert.equal(combineState('exhausted',{phase}).state,'exhausted');
 });

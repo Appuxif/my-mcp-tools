@@ -50,7 +50,55 @@
 
   const newChatPage = () => location.pathname === '/' ||
     /^\/g\/[^/]+(?:\/project)?\/?$/.test(location.pathname);
+  // Match the alert itself, not a message containing quoted error text.
+  // No dependence on generated CSS classes or the enabled composer.
+  function conversationExhausted() {
+    if (!location.pathname.includes('/c/')) return false;
+    return [...document.querySelectorAll('[role="alert"]')].some(alert =>
+      alert.getClientRects().length > 0 &&
+      (typeof getComputedStyle!=='function' || getComputedStyle(alert).visibility==='visible') &&
+      /вы достигли максимальной длины (?:этого )?(?:обсуждения|разговора|чата)|you(?:['’]ve| have) reached the maximum length (?:for|of) this (?:conversation|chat)/i
+        .test(alert.textContent || ''));
+  }
+  let reportedLimitUrl=null;
+  function reportLimit() {
+    const url=location.href;
+    if (reportedLimitUrl===url || !conversationExhausted()) return;
+    reportedLimitUrl=url;
+    // Background verifies the sender and the live tab URL before stopping.
+    Promise.resolve().then(()=>chrome.runtime.sendMessage({
+      type:'network:conversation-exhausted',url,
+    })).then(result=>{
+      if((!result?.ok || !result.stopped) && reportedLimitUrl===url) reportedLimitUrl=null;
+    }).catch(()=>{if(reportedLimitUrl===url)reportedLimitUrl=null;});
+  }
+  function assertNotExhausted() {
+    if (!conversationExhausted()) return;
+    reportLimit();
+    const error=Error('Conversation maximum length reached; start a new chat');
+    error.code='conversation_too_large';
+    throw error;
+  }
+  // React may render the alert long after a manual or automated submission.
+  // Coalesce DOM mutations, and check again on each probe / before submit.
+  if(typeof MutationObserver!=='undefined') {
+    let limitTimer=null;
+    const check=()=>{
+      limitTimer=null;
+      if(!conversationExhausted()) {reportedLimitUrl=null;return;}
+      reportLimit();
+    };
+    const observer=new MutationObserver(()=>{
+      if(limitTimer===null)limitTimer=setTimeout(check,100);
+    });
+    observer.observe(document.documentElement,{childList:true,subtree:true,characterData:true});
+    check();
+  }
   function state(allowNewChat=false) {
+    if (conversationExhausted()) {
+      reportLimit();
+      return {state:'exhausted',reason:'conversation_too_large',url:location.href};
+    }
     const input = editor();
     if (!input || (!location.pathname.includes('/c/') &&
         !(allowNewChat && newChatPage())) || document.readyState === 'loading')
@@ -130,16 +178,19 @@
         throw Error('Conversation changed while waiting for the editor');
       readiness = state(allowNewChat);
     }
+    if (readiness.state === 'exhausted') assertNotExhausted();
     if (readiness.state !== 'idle')
       throw Error('Chat not ready (' + readiness.state + '): ' + (readiness.reason || 'unknown reason'));
     const input = editor();
     assertArmed(queueArmId,expectedUrl);
+    assertNotExhausted();
     setText(input, text);
     const deadline = Date.now() + 6000;
     while (Date.now() < deadline) {
       assertArmed(queueArmId,expectedUrl);
       if (location.href !== expectedUrl)
         throw Error('Conversation changed while sending');
+      assertNotExhausted();
       if (isGenerating()) throw Error('Chat started generating before submit');
       if (hasComposerAttachments(input))
         throw Error('Attachment appeared before wake submit; prompt left in composer');
@@ -159,6 +210,7 @@
              button!==one(sendSelectors)||button.disabled||button.getAttribute('aria-disabled')==='true')
             throw Error('Queue submission cancelled; prompt left in composer');
         }
+        assertNotExhausted();
         try {button.click();}
         catch(error){error.clickAttempted=true;throw error;}
         return { submitted: true };
@@ -185,6 +237,7 @@
       if(message.type==='agent:queue-arm'){
         if(typeof message.armId!=='string'||location.href!==message.url||
            !location.pathname.includes('/c/'))throw Error('Conversation changed');
+        assertNotExhausted();
         disarmQueue();
         queueArm={id:message.armId,url:message.url};
         queueTimer=setInterval(()=>void queueTick(),1000);
@@ -203,7 +256,7 @@
           if (message.wakeId) seen.add(message.wakeId);
           return { ok: true, ...result };
         } catch(error){
-          return {ok:false,notSubmitted:!error.clickAttempted,error:String(error.message||error)};
+          return {ok:false,notSubmitted:!error.clickAttempted,error:String(error.message||error),code:error.code};
         } finally {sending=false;}
       }
       return { ok: false, error: 'Unknown operation' };

@@ -182,6 +182,8 @@ async function refresh() {
            ? 'Перенос в '+s.pendingTransfer.toChatUrl+
              ' ожидает подтверждения сервера. Токен исходного чата заблокирован.'
            : '',
+         s.entry.stopReason==='conversation_too_large'
+           ? 'Достигнута максимальная длина чата. Перенеси агента в новую беседу.' : '',
          'WebSocket: ' + (s.connected ? 'подключён' : 'отключён'),
          'Состояние: ' + (s.ui?.state || 'неизвестно'),
          'Сеть: ' + (s.ui?.network || 'нет данных') +

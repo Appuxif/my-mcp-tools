@@ -8,9 +8,11 @@ const code = fs.readFileSync(path.join(__dirname, '..', 'extension', 'content.js
 
 function chat({
   attached=false,fileSelected=false,attachAfterInsert=false,text='',
-  url='https://chatgpt.com/c/test',authorize=async()=>({ok:true,allowed:true})
+  url='https://chatgpt.com/c/test',alertText='',alertVisible=true,alertAfterInsert='',authorize=async()=>({ok:true,allowed:true})
 }={}) {
-  let listener, clicks=0,pagehide;
+  let listener, clicks=0,pagehide,observer;
+  const reports=[];
+  const alert={textContent:alertText,getClientRects:()=>alertVisible?[{}]:[]};
   const timers=new Map();let timerId=0;
   const tray={childElementCount:attached ? 1 : 0, textContent:''};
   const file={files:fileSelected ? [{name:'private.pdf'}] : []};
@@ -39,11 +41,13 @@ function chat({
         if (selector === '#composer-submit-button') return send;
         return null;
       },
-      querySelectorAll() {return [];},
+      querySelectorAll(selector) {return selector==='[role="alert"]' && alert.textContent?[alert]:[];},
+      documentElement:{},
       createRange(){return {selectNodeContents(){}};},
-      execCommand(_command,_flag,value){if(attachAfterInsert) tray.childElementCount=1;input.innerText=value;return true;},
+      execCommand(_command,_flag,value){if(attachAfterInsert) tray.childElementCount=1;if(alertAfterInsert)alert.textContent=alertAfterInsert;input.innerText=value;return true;},
     },
-    chrome:{runtime:{onMessage:{addListener(fn){listener=fn;}},sendMessage:authorize}},
+    chrome:{runtime:{onMessage:{addListener(fn){listener=fn;}},sendMessage:msg=>{if(msg.type==='network:conversation-exhausted'){reports.push(msg);return Promise.resolve({ok:true,stopped:true});}return authorize(msg);}}},
+    MutationObserver:class {constructor(fn){observer=fn;}observe(){}},
     getSelection(){return selection;},
     HTMLTextAreaElement:class {},
     HTMLInputElement:class {},
@@ -59,7 +63,8 @@ function chat({
   vm.runInNewContext(code,globals);
   const run=message => new Promise(resolve => listener(message,null,resolve));
   return {
-    run,clicks:()=>clicks,hide:()=>pagehide?.(),
+    run,clicks:()=>clicks,hide:()=>pagehide?.(),reports,
+    changeAlert:value=>{alert.textContent=value;observer?.();},
     changeText:value=>{input.innerText=value;},
     unrelated(messageType){
       let responded=false;
@@ -191,4 +196,41 @@ test('a user draft edit during queue authorization prevents submitting changed t
   await ready;page.changeText('my draft');release();
   assert.equal((await sending).ok,false);
   assert.equal(page.clicks(),0);
+});
+
+const LIMIT_RU='Вы достигли максимальной длины этого обсуждения, но можете продолжить обсуждение, начав новый чат.';
+const LIMIT_EN="You've reached the maximum length for this conversation, but you can keep talking by starting a new chat.";
+test('visible RU/EN length alerts block probing and sending and notify background once',async()=>{
+  for(const alertText of [LIMIT_RU,LIMIT_EN]){
+    const page=chat({alertText});
+    const probe=await page.run({type:'agent:probe'});
+    assert.equal(probe.state,'exhausted');
+    assert.equal(probe.reason,'conversation_too_large');
+    const result=await page.run({type:'agent:send',url:'https://chatgpt.com/c/test',text:'Wake'});
+    assert.equal(result.ok,false);
+    assert.equal(result.code,'conversation_too_large');
+    assert.equal(result.notSubmitted,true);
+    assert.equal(page.clicks(),0);
+    assert.equal(page.reports.length,1);
+  }
+});
+test('hidden limit alerts and unrelated errors do not block an idle composer',async()=>{
+  for(const page of [chat({alertText:LIMIT_RU,alertVisible:false}),chat({alertText:'Something went wrong'})]){
+    assert.equal((await page.run({type:'agent:probe'})).state,'idle');
+    assert.equal(page.reports.length,0);
+  }
+});
+test('limit alert arriving after prompt insertion prevents click',async()=>{
+  const page=chat({alertAfterInsert:LIMIT_RU});
+  const result=await page.run({type:'agent:send',url:'https://chatgpt.com/c/test',text:'Wake'});
+  assert.equal(result.ok,false);
+  assert.equal(result.code,'conversation_too_large');
+  assert.equal(page.clicks(),0);
+});
+test('DOM observer reports a manual submission limit without any probe',async()=>{
+  const page=chat();
+  page.changeAlert(LIMIT_RU);
+  await new Promise(resolve=>setTimeout(resolve,140));
+  assert.equal(page.reports.length,1);
+  assert.equal(page.reports[0].type,'network:conversation-exhausted');
 });

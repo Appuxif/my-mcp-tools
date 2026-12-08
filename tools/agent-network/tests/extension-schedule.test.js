@@ -41,7 +41,7 @@ function harness({state='idle',active=true,open=true,sendDelay=0,probeMutate=nul
         events.push({type:msg.type,tabId:id,message:msg});
         if(msg.type==='agent:probe'){
           if(probeMutate)probeMutate(data);
-          return {state};
+          return {state,url:tabs.get(id)?.url};
         }
         if(msg.type==='agent:send') {
           if(sendDelay) await new Promise(done=>setTimeout(done,sendDelay));
@@ -251,4 +251,18 @@ test('server-scoped schedule cannot run same UUID on different server',async()=>
   await h.alarm();
   assert.equal(h.sent().length,0);
   assert.equal(h.data.agentSchedulesById[SCOPED].lastAttempt.state,'skipped');
+});
+
+test('schedule detects exhaustion, stops binding, preserves schedule and sends nothing',async()=>{
+  const h=harness();
+  await h.save();
+  h.setState('exhausted');
+  await h.alarm();
+  assert.equal(h.sent().length,0);
+  assert.equal(h.data.agentsByChat[KEY].active,false);
+  assert.equal(h.data.agentsByChat[KEY].stopReason,'conversation_too_large');
+  assert.equal(h.data.agentSchedulesById[SCOPED].enabled,true);
+  h.setState('idle');
+  await h.alarm();
+  assert.equal(h.sent().length,0);
 });
