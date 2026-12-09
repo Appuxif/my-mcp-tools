@@ -195,7 +195,8 @@ def positive_timeout(value):
 
 
 def job_arguments(op, argv):
-    parser = argparse.ArgumentParser(prog="agent-network-cli " + op)
+    parser = argparse.ArgumentParser(prog="agent-network-cli " + op,
+        description="Deprecated; use run-job-chain." if op == "run-job" else None)
     if op == "run-job":
         parser.add_argument("--command", required=True, help="Bash command or compound script")
         parser.add_argument("--cwd", type=Path, default=Path.cwd())
@@ -218,7 +219,7 @@ def main(argv=None):
         prog="agent-network-cli",
         description="Local Agent Network fallback. JSON output; no agent token needed.",
         epilog="Commands: tools, schema TOOL, doctor, call TOOL [--json JSON|--file PATH], "
-               "run-job, get-job, cancel-job, or any tool name with hyphens and named flags "
+               "run-job-chain, get-job, cancel-job (legacy run-job is deprecated), or any tool name with hyphens and named flags "
                "(e.g. get-messages --limit 30). Use tools to discover all commands. "
                "Pass --agent-id before the command; use --json - to read stdin.")
     parser.add_argument("--agent-id", help="Your existing agent ID (required for calls)")
@@ -242,7 +243,7 @@ def main(argv=None):
                 raise ValueError("Invalid tool catalog")
             result = catalog if op == "tools" else {
                 "ok": True, "port": port, "tools": len(catalog["tools"]),
-                "jobs_enabled": any(tool.get("name") == "run_job" for tool in catalog["tools"]),
+                "jobs_enabled": any(tool.get("name") in ("run_job_chain", "run_job") for tool in catalog["tools"]),
             }
         elif op == "schema":
             sub = argparse.ArgumentParser(prog="agent-network-cli schema")

@@ -89,7 +89,7 @@
       '    </div>',
       '    <div class="task"><span class="task-label">Задача</span>',
       '      <span id="task" class="task-text">—</span></div>',
-      '    <div id="jobs-row" class="jobs-section" hidden><div class="section-label">АКТИВНЫЕ JOBS</div>',
+      '    <div id="jobs-row" class="jobs-section" hidden><div class="section-label">JOBS · АКТИВНЫЕ И ПОСЛЕДНИЕ ЦЕПОЧКИ</div>',
       '      <div id="jobs" class="job-list"></div></div>',
       '    <div class="signals">',
       '      <div class="signal">MCP <strong id="mcp">—</strong></div>',

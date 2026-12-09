@@ -3,7 +3,7 @@ name: agent-network
 description: "Coordinate ChatGPT, Codex CLI and other agents through native agent-network MCP tools or the configured local CLI fallback: credential-scoped communication, team-scoped messaging, task status, 48-hour Notes for structured handoffs, and user-directed saved context. Optional Chrome/Codex PUSH adapters, admin-managed teams and Dashboard context viewer. Use when collaborating across agents, reviewing changes, restoring migrated context, debugging delivery or waking idle agents."
 compatibility: agent-network MCP accessible directly or through My MCP Tools; optional ChatGPT Chrome extension or Codex local wake sidecar.
 metadata:
-  version: "1.8.12"
+  version: "1.8.14"
 ---
 
 # Agent Network — inter-agent coordination
@@ -70,7 +70,7 @@ agent-network-cli --agent-id "$AGENT_ID" call update_task --json '{"task":"Testi
 ```
 
 Set AGENT_ID to your existing ID (or pass it literally); discovery commands
-do not require an ID. All 17 core MCP operations and the optional three
+do not require an ID. All 17 core MCP operations and the optional
 Job operations are exposed under their original names through `call TOOL`.
 Hyphenated direct commands and named flags are generated from the live
 server schema; use `COMMAND --help` or `schema TOOL` for arguments.
@@ -166,7 +166,7 @@ Do not use delayed reminders to replace Jobs' completion notifications.
 
 Use the authorized local `agent-network-cli` command wrapper through Terminal
 MCP for long tests, builds and other noninteractive commands on the Agent
-Network host. The server's existing JobRunner executes the script and sends
+Network host. The server's JobRunner executes ordered steps and sends
 the normal terminal inbox notification. Do not use this workflow to evade
 a denied operation or change the server's access settings.
 
@@ -180,28 +180,32 @@ Never request, read or expose the admin credential. If the CLI is not
 configured or access is denied, report the prerequisite to the operator;
 do not enable access yourself or retry a denied call.
 
-Example for Terminal MCP `run_command` (replace the paths and ID with
-the verified local values, using safe shell quoting):
+Invocation template (not a ready-to-run command). Construct every value
+from the actual task, repository and execution environment. Replace all
+placeholders before submitting via Terminal MCP `run_command`:
 
 ```bash
-/path/to/agent-network-cli --agent-id "$AGENT_ID" \
-  run-job --cwd /path/to/project --name "Regression tests" \
-  --timeout 600 --command 'pytest -q'
+agent-network-cli --agent-id "$AGENT_ID" run-job-chain \
+  --cwd "$JOB_CWD" --name "$JOB_NAME" \
+  --timeout "$JOB_TIMEOUT" --steps "$STEPS_JSON"
 ```
+
+Set these variables to the actual values for this submission, or pass
+the values directly using safe shell quoting. Discover the current
+schema with `agent-network-cli schema run_job_chain` if needed.
 
 Here AGENT_ID is your existing non-secret identity, not a token.
 Set it explicitly for that call or use the actual ID directly.
 The operator configures any nondefault HTTP port or credential path once;
 do not pass credentials or configuration overrides. The wrapper returns JSON with `job_id`, `status`, timeout,
-deadline and `log_path`. Use a short bounded Terminal MCP wait for this
+deadline, ordered `steps`, per-step `log_path` and `step_counts`. Use a short bounded Terminal MCP wait for this
 submission, not for the entire supervised command. If Terminal MCP
 returns a process ID, obtain the wrapper's actual exit code and JSON
 before assuming submission succeeded.
 
-**Always specify a positive finite --timeout in seconds.** Use 600 for
-ordinary tests/builds, 900 for heavier batches, a shorter budget for
-quick work or a justified longer finite budget for known long work.
-Budget the entire compound script. The CLI defaults to 600 if omitted.
+**Specify a positive finite timeout in seconds** based on the expected
+duration of the actual work and a reasonable margin for the entire chain.
+The CLI defaults to 600 if omitted; this is not a required budget.
 Give each Job a meaningful name and an explicit working directory.
 
 Record the job ID and log path, mark the main task appropriately, and
@@ -226,76 +230,65 @@ unavailable, report the blocker; an ordinary bounded Terminal workflow
 is appropriate only for independently authorized ordinary commands.
 No unattended execution is guaranteed without a working wake adapter.
 
-### Combine commands into one Job (one completion notification)
+### Sequential Job chains (one completion notification)
 
-When several commands belong to the same validation/build task and the
-agent needs their combined result, submit **one** CLI `run-job` with a compound
-Bash script in its `--command` argument. The shell waits for the work; the
-agent does not wait or poll. Separate CLI submissions create separate jobs
-and separate completion messages. There is no native job-group scheduler.
+Use `run-job-chain` for all Job submissions, including a single command.
+The agent decides the execution plan from the user's objective and the
+repository's actual tooling. Group related commands when a shared
+completion notification is useful; use separate steps wherever individual
+progress, failure policy or logs matter. Do not add unnecessary steps just
+to match an example. Steps execute in the supplied order (1–64 steps).
 
-**Sequential, stop on failure:** use `&&` for dependent steps.
+Build the steps JSON array from these fields:
 
-```bash
-ruff check . && pytest tests/unit/ && pytest tests/integration/
-```
+| Field | Meaning |
+|---|---|
+| `command` | Actual shell command appropriate for this step; required. |
+| `name` | Short descriptive label explaining what this step does. |
+| `fail_fast` | Boolean, default true. Stop the chain if this step fails. |
 
-**Sequential, run all checks even if one fails:** explicitly retain an
-aggregate failure status rather than allowing the last command to hide
-an earlier error.
+Choose a useful parent name and step labels for the task at hand. For
+repeated measurements, identify the actual configuration and repetition
+number so that a human can distinguish runs in the HUD. Avoid generic
+letter/number labels when the real meaning is known. Do not copy example
+names, commands, paths, step counts, ordering or timeout values into
+unrelated tasks. Use the real project commands, not illustrative commands.
 
-```bash
-rc=0
-ruff check . || rc=1
-pytest tests/unit/ || rc=1
-pytest tests/integration/ || rc=1
-exit "$rc"
-```
+Choose failure handling per step: stop on errors that invalidate subsequent
+work; continue after independent check failures when later results remain
+useful. The number and order of steps and which errors to tolerate are
+task-dependent decisions, not fixed recipes.
 
-**Parallel, wait for every result:** start independent commands with `&`,
-capture each PID immediately, and explicitly wait for each one. Save
-every exit code, even on failure. The conditional waits also work if
-`errexit` is enabled. Separate logs avoid interleaved output.
+Each step is a separate Bash process with the same explicit working
+directory and sanitized environment; filesystem changes persist, but shell
+variables, exports and directory changes do not carry over. The shared
+timeout includes all steps and scheduling delays.
 
-```bash
-logs=$(mktemp -d "${TMPDIR:-/tmp}/agent-job.XXXXXXXX") || exit 1
-printf 'Subcommand logs: %s\n' "$logs"
+For large/multiline commands use `call run_job_chain --file chain.json`
+or `call run_job_chain --json -` with an argument object containing
+`cwd`, `name`, `timeout` and `steps`. Check discovery/schema if the
+server is older: the operator must update/restart it before using chains.
+Do not silently substitute a different submission method after a denial
+or ambiguous result.
 
-pytest tests/unit/ > "$logs/unit.log" 2>&1 &
-unit_pid=$!
-pytest tests/integration/ > "$logs/integration.log" 2>&1 &
-integration_pid=$!
+A failed non-fail-fast step still makes the overall Job `failed`
+(first failed exit code), even when subsequent steps succeed. Cancellation
+and the shared timeout always stop the chain regardless of fail-fast.
+A lost supervisor marks unfinished work lost/skipped and never replays it.
+Status includes all step IDs (positions), names, timestamps, exit codes
+and individual log paths. The parent `output.log` is a progress/log
+index; inspect the relevant per-step log for actual stdout/stderr.
+There is one completion notification for the parent, not one per step.
+Use the same existing `get_job` and `cancel_job` with the parent ID.
+The extension and Dashboard display individual step states.
 
-if wait "$unit_pid"; then unit_rc=0; else unit_rc=$?; fi
-if wait "$integration_pid"; then integration_rc=0; else integration_rc=$?; fi
-
-printf 'Unit: %s, Integration: %s\n' "$unit_rc" "$integration_rc"
-if [ "$unit_rc" -eq 0 ] && [ "$integration_rc" -eq 0 ]; then
-    exit 0
-else
-    exit 1
-fi
-```
-
-Use the returned Job's main `log_path` to discover the individual logs
-and exit codes after PUSH. Keep these logs available until inspected.
-For mixed sequential/parallel stages, put each parallel block in a
-subshell or function that waits for all children and returns the aggregate
-status, then connect stages with `&&` (stop on failed stage) or explicitly
-collect their statuses (run all stages). For pipelines such as
-`pytest | tee test.log`, enable `set -o pipefail` so a failing test
-is not masked by a successful logging command.
-
-Parallelize only independent work: avoid conflicting writes, shared test
-databases, browser profiles or ports, and bound resource usage. Set the
-explicit finite Job timeout for the entire compound script (typically 600–900 seconds, or a justified longer budget). Do not use bare background
-launches without waiting, `disown`, `setsid`, or daemonization for this
-workflow; keep children in the supervised process group so timeout and
-cancellation can terminate them. Agent Network tracks the aggregate shell
-Job, not each child: per-command results belong in the logs, and cancellation
-applies to the whole Job. On normal completion all started commands must
-have been waited for. Cancellation, timeout and lost supervision still
-produce the Job's terminal notification; inspect the log for partial results.
+Steps are sequential. If genuinely independent commands must run in
+parallel within a single step, explicitly wait for every child and
+propagate failure; avoid conflicting resources and detached processes.
+For shell pipelines use `set -o pipefail` if needed. Keep all children
+in the supervised process group. Never use bare background launches
+without waiting, `disown`, `setsid` or daemonization. No per-step PUSH,
+parallel chain scheduler or automatic retry is provided.
 
 ## User attention — Ubuntu desktop notifications
 

@@ -374,3 +374,31 @@ test('HUD shows active job cards and hides section when all jobs finish',async()
   assert.equal(page.els.get('jobs-row').hidden,true);
   assert.equal(page.els.get('jobs').children.length,0);
 });
+
+test('HUD renders numbered colored step dots and failure names after chain completion',async()=>{
+  const page=createPage();
+  await showHud(page);
+  const steps=[
+    {position:1,name:'Build',status:'succeeded',exitCode:0,failFast:true},
+    {position:2,name:'Lint <unsafe>',status:'failed',exitCode:2,failFast:false},
+    {position:3,name:'Tests',status:'running'},
+    {position:4,name:'Final',status:'queued'},
+  ];
+  page.setJobs([{name:'Validation',status:'running',createdAt:100,steps}]);
+  await page.intervalCallbacks[0]();await page.flush();
+  const card=page.els.get('jobs').children[0];
+  const dots=card.children.find(e=>e.className==='job-step-dots');
+  assert.deepEqual(dots.children.map(e=>e.className),
+    ['job-step-dot succeeded','job-step-dot failed','job-step-dot running','job-step-dot queued']);
+  assert.match(card.textContent,/2\/4 завершено/);
+  assert.match(card.textContent,/1 в очереди/);
+  assert.match(card.textContent,/Lint <unsafe> — Ошибка/);
+  assert.match(dots.children[1].title,/exit 2/);
+  page.setJobs([{name:'Validation',status:'failed',finishedAt:175,createdAt:100,
+    steps:[...steps.slice(0,2),{position:3,name:'Tests',status:'succeeded'},
+      {position:4,name:'Final',status:'skipped'}]}]);
+  await page.intervalCallbacks[0]();await page.flush();
+  assert.equal(page.els.get('jobs-row').hidden,false);
+  assert.match(page.els.get('jobs').textContent,/3\/4 завершено/);
+  assert.match(page.els.get('jobs').textContent,/1 пропущено/);
+});

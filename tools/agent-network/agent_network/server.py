@@ -28,12 +28,19 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from mcp.server.mcpserver import MCPServer, Context
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .store import InvalidAgentToken, LocalAgentAccess, Store, opaque_id
 from .operations import build_operations, mcp_wire_signature
 from .job_runner import JobRunner
 from .telegram_bot import TelegramConfig, run_telegram
+
+
+class JobStep(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    command: str = Field(min_length=1, max_length=100000)
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    fail_fast: bool = True
 
 
 @dataclass
@@ -680,12 +687,13 @@ def create_app(config: Config | None = None) -> FastAPI:
         """One implementation shared by the original job API and generic CLI."""
         if runner is None:
             raise HTTPException(403, "Local jobs are disabled")
-        if operation not in ("run-job", "get-job", "cancel-job"):
+        if operation not in ("run-job", "run-job-chain", "get-job", "cancel-job"):
             raise HTTPException(404, "Unknown job operation")
         try:
             if not isinstance(body, dict):
                 raise ValueError("Invalid request")
             expected = ({"agent_id", "command", "cwd", "name", "timeout"} if operation == "run-job"
+                        else {"agent_id", "steps", "cwd", "name", "timeout"} if operation == "run-job-chain"
                         else {"agent_id", "job_id"})
             if set(body) != expected:
                 raise ValueError("Invalid fields")
@@ -699,8 +707,18 @@ def create_app(config: Config | None = None) -> FastAPI:
                 return value
 
             agent_id = field("agent_id", 128)
-            if operation == "run-job":
-                command = field("command", 100000)
+            if operation in ("run-job", "run-job-chain"):
+                if operation == "run-job":
+                    command = field("command", 100000)
+                else:
+                    steps = body["steps"]
+                    if not isinstance(steps, list) or not 1 <= len(steps) <= 64:
+                        raise ValueError("Expected 1–64 steps")
+                    # Nested strict validation also applies to direct HTTP calls.
+                    steps = [JobStep.model_validate(step).model_dump(exclude_unset=True) for step in steps]
+                    for step in steps:
+                        if step.get("name") is None:
+                            step.pop("name", None)
                 cwd = field("cwd", 4096)
                 name = field("name", 200, optional=True)
                 timeout = body["timeout"]
@@ -724,6 +742,9 @@ def create_app(config: Config | None = None) -> FastAPI:
                 if operation == "run-job":
                     metadata = {"name": name, "timeout": timeout}
                     job = runner.admin_run(agent_id, admin_token, command, cwd, name, timeout)
+                elif operation == "run-job-chain":
+                    metadata = {"name": name, "timeout": timeout, "step_count": len(steps)}
+                    job = runner.admin_run_chain(agent_id, admin_token, steps, cwd, name, timeout)
                 elif operation == "cancel-job":
                     job = runner.admin_cancel(agent_id, job_id)
                 else:
@@ -754,7 +775,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         require_dashboard_admin(req)
         if runner is None:
             raise HTTPException(403, "Local jobs are disabled")
-        if operation not in ("run-job", "get-job", "cancel-job"):
+        if operation not in ("run-job", "run-job-chain", "get-job", "cancel-job"):
             raise HTTPException(404, "Unknown job operation")
         body = await read_cli_json(req)
         return await asyncio.to_thread(perform_local_job, operation, body)
@@ -764,9 +785,18 @@ def create_app(config: Config | None = None) -> FastAPI:
         # from submission, status lookup or cancellation.
         def run_job(agent_id: str, token: LocalAgentAccess, command: str,
                     cwd: str, name: str = "Shell command", timeout: float = 600.0) -> dict:
-            """Launch a supervised local command; cwd is absolute, timeout in seconds."""
+            """Deprecated: use run_job_chain, even for one step. Legacy single-command launch."""
             return perform_local_job("run-job", dict(agent_id=agent_id, command=command,
                                                      cwd=cwd, name=name, timeout=timeout))
+
+        def run_job_chain(agent_id: str, token: LocalAgentAccess, steps: list[JobStep],
+                          cwd: str, name: str = "Job chain", timeout: float = 600.0) -> dict:
+            """Launch 1–64 sequential steps with independent names, logs and fail_fast
+            (default true per step). A single shared finite timeout covers the
+            whole chain. A non-fail-fast error permits later steps, but the
+            overall job still fails. Use get_job/cancel_job with the returned ID."""
+            return perform_local_job("run-job-chain", dict(agent_id=agent_id, steps=steps,
+                                                           cwd=cwd, name=name, timeout=timeout))
 
         def get_job(agent_id: str, token: LocalAgentAccess, job_id: str) -> dict:
             """Read an owned job's status and log path."""
@@ -776,7 +806,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             """Request cancellation of an owned job; await its terminal notification."""
             return perform_local_job("cancel-job", dict(agent_id=agent_id, job_id=job_id))
 
-        for handler in (run_job, get_job, cancel_job):
+        for handler in (run_job, run_job_chain, get_job, cancel_job):
             operations.add(handler)
             cli_handlers[handler.__name__] = handler  # Jobs already audit in perform_local_job.
 

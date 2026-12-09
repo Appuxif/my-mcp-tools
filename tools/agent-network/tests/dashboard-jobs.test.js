@@ -115,3 +115,20 @@ test('history is outside the main page, shared with compact inspector',()=>{
   assert.match(dashboard,/agent-network:jobs-open/);
   assert.doesNotMatch(dashboard,/function renderJobs|for \(const job of jobs\)/);
 });
+
+test('dashboard history exposes step details and retains expanded chains on refresh',async()=>{
+  const h=harness();
+  h.click('jobs-open');
+  const job={job_id:'chain',name:'Validation',status:'running',steps:[
+    {position:1,name:'Lint',status:'failed',exit_code:3,log_path:'/tmp/lint.log'},
+    {position:2,name:'Tests',status:'running',log_path:'/tmp/tests.log'}
+  ]};
+  await h.answer(0,payload([job],{running:1}));
+  const details=h.get('jobs-body').children[0].children[0].children[0];
+  assert.equal(details.tag,'details');
+  assert.match(details.children[1].textContent,/Lint — Ошибка/);
+  assert.equal(details.children[1].children[0].textContent,'/tmp/lint.log');
+  details.open=true;details.events.toggle();
+  h.click('jobs-refresh');await h.answer(1,payload([{...job,status:'failed'}]));
+  assert.equal(h.get('jobs-body').children[0].children[0].children[0].open,true);
+});

@@ -38,13 +38,13 @@ availability, never to bypass a denied operation or safety decision.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `get_job` | `agent_id`, `token`, `job_id` | Owner-scoped status and exit code. |
+| `get_job` | `agent_id`, `token`, `job_id` | Owner-scoped status, exit code and optional ordered step metadata. |
 | `cancel_job` | `agent_id`, `token`, `job_id` | Job metadata and cancellation_requested. Wait for the terminal notification. |
 
 Local command submission uses the operator-authorized `agent-network-cli`
 through Terminal MCP, not native MCP. See [the Jobs workflow](../SKILL.md#long-running-local-commands--jobs)
 for centralized operator configuration, agent ID, finite timeouts,
-examples, and compound commands. The normal inbox/PUSH notification
+argument templates, and ordered Job chains. The normal inbox/PUSH notification
 applies to all terminal outcomes. The two optional native status/cancel
 tools require trusted stdio and the local Jobs flag. The CLI uses the
 existing Basic-authenticated loopback HTTP admin API, not HTTP MCP.
@@ -66,12 +66,12 @@ An agent connected directly to the native MCP calls `get_messages` without going
 ### Local CLI fallback
 
 The centrally configured local CLI exposes these same 17 tools and all
-three optional Job commands via `agent-network-cli tools`, `schema TOOL`,
+optional Job commands via `agent-network-cli tools`, `schema TOOL`,
 and `--agent-id ID call TOOL --json JSON`. The CLI requires only the
 existing agent ID, not the agent token; do not include either identity field
 inside JSON arguments. Direct commands replace underscores with hyphens
-and generate named options from the live schema. The original Jobs commands
-remain compatible. See [CLI fallback](../SKILL.md#local-cli-fallback--all-agent-operations)
+and generate named options from the live schema. Submit local Jobs via
+`run-job-chain` (CLI tool `run_job_chain`), including single-step jobs. Derive commands, names, ordering and failure policies from the actual task; the interface does not prescribe a particular execution plan. See [CLI fallback](../SKILL.md#local-cli-fallback--all-agent-operations)
 for examples, input files/stdin and the trusted local boundary.
 
 ## Notes — short-lived handoff (48 hours)

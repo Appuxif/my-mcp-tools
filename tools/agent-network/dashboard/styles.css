@@ -491,3 +491,8 @@ body.jobs-open{overflow:hidden}
   .jobs-dialog{width:100vw;max-height:100dvh;height:100dvh;border:0;border-radius:0}
   .jobs-dialog .tool-call-header,.jobs-dialog .tool-call-toolbar{padding:15px}
 }
+
+.jobs-chain-details{margin-top:6px;color:#a8bbd0;font-size:11px}
+.jobs-chain-details summary{cursor:pointer}
+.jobs-chain-step{border-top:1px solid #2d4054;margin-top:5px;padding-top:5px;overflow-wrap:anywhere}
+.jobs-chain-step .jobs-log-path{margin-top:3px}

@@ -46,10 +46,14 @@
       role: agent.role || '',
       task: agent.current_task || '',
       taskStatus: agent.task_status || 'idle',
-      jobs: activeJobs(agent.jobs).map(j=>({
+      jobs: visibleJobs(agent.jobs).map(j=>({
         name:j.name,status:j.status,exitCode:j.exit_code,
         createdAt:j.created_at,finishedAt:j.finished_at,
         timeoutKnown:j.timeout_known===true,timeoutSeconds:j.timeout_seconds??null,deadlineAt:j.deadline_at??null,
+        ...(Array.isArray(j.steps)&&j.steps.length?{steps:j.steps.map(s=>({
+          position:s.position,name:s.name,status:s.status,exitCode:s.exit_code,
+          failFast:s.fail_fast===true,startedAt:s.started_at,finishedAt:s.finished_at,
+        }))}:{}),
       })),
       online: !!agent.online,
       activeMcp: !!agent.active_mcp,
@@ -114,10 +118,51 @@
   function activeJobs(jobs) {
     return Array.isArray(jobs)?jobs.filter(job=>job?.status==='running'):[];
   }
+  const jobLabels={running:'Выполняется',succeeded:'Завершено',failed:'Ошибка',
+    cancelled:'Отменено',timed_out:'Таймаут',lost:'Связь потеряна',queued:'В очереди',skipped:'Пропущено'};
+  function visibleJobs(jobs) {
+    if(!Array.isArray(jobs))return [];
+    // Preserve legacy active-only cards. Keep the last 3 terminal chains
+    // visible, so fast chains and their failures do not disappear.
+    const recent=jobs.filter(j=>j&&j.status!=='running'&&Array.isArray(j.steps)&&j.steps.length)
+      .sort((a,b)=>(b.finished_at??b.finishedAt??0)-(a.finished_at??a.finishedAt??0)).slice(0,3);
+    return [...activeJobs(jobs),...recent];
+  }
+  function stepProgress(steps) {
+    const counts={total:steps.length,queued:0,running:0,succeeded:0,failed:0,skipped:0,cancelled:0};
+    for(const s of steps) {
+      if(['failed','timed_out','lost'].includes(s.status))counts.failed++;
+      else if(['cancelled','skipped'].includes(s.status))counts[s.status]++;
+      else if(['queued','running','succeeded'].includes(s.status))counts[s.status]++;
+    }
+    return counts;
+  }
+  function renderSteps(card,steps,add) {
+    const c=stepProgress(steps);
+    add(card,'div','job-step-summary',
+      (c.succeeded+c.failed+c.cancelled)+'/'+c.total+' завершено · '+c.succeeded+' успешно · '+c.running+' выполняется · '+c.queued+' в очереди · '+c.failed+' ошибок'+
+      (c.skipped?' · '+c.skipped+' пропущено':'')+(c.cancelled?' · '+c.cancelled+' отменено':''));
+    const dots=add(card,'div','job-step-dots','');
+    for(const step of steps) {
+      const status=Object.hasOwn(jobLabels,step.status)?step.status:'unknown';
+      const label=jobLabels[status]||'Неизвестно';
+      const description=step.position+'. '+(step.name||'Шаг')+' — '+label+
+        (step.exitCode!=null?' (exit '+step.exitCode+')':'')+
+        (step.failFast?' · fail-fast':'');
+      const dot=add(dots,'span','job-step-dot '+status,String(step.position));
+      dot.title=description;
+      dot.setAttribute('aria-label',description);
+    }
+    for(const step of steps.filter(s=>['running','failed','timed_out','lost','cancelled'].includes(s.status))) {
+      const status=step.status;
+      add(card,'div','job-step-line '+status,step.position+'. '+(step.name||'Шаг')+' — '+jobLabels[status]+
+        (step.exitCode!=null?' (exit '+step.exitCode+')':''));
+    }
+  }
   // Render actual block elements, not whitespace-sensitive text. Shared by
   // popup and shadow HUD. Job names are untrusted and only use textContent.
   function renderActiveJobs(container, jobs, now, doc) {
-    const active=activeJobs(jobs);
+    const active=visibleJobs(jobs);
     const scroll=container.scrollTop;
     const add=(parent,tag,className,value)=>{
       const node=doc.createElement(tag);
@@ -131,7 +176,8 @@
       const timing=jobTiming(job,now);
       const card=add(container,'div','job-card','');
       add(card,'div','job-name',String(job.name||'Команда'));
-      add(card,'div','job-running','Выполняется');
+      add(card,'div','job-running '+(Object.hasOwn(jobLabels,job.status)?job.status:''),Object.hasOwn(jobLabels,job.status)?jobLabels[job.status]:'Неизвестно');
+      if(Array.isArray(job.steps)&&job.steps.length)renderSteps(card,job.steps,add);
       const details=add(card,'div','job-details','');
       for(const [label,value] of [
         ['Запуск',timing.start],['Длительность',timing.elapsed],
@@ -145,7 +191,7 @@
     return active.length;
   }
 
-  const api = {summarize, ago, latestInteraction, jobTiming, activeJobs, renderActiveJobs};
+  const api = {summarize, ago, latestInteraction, jobTiming, activeJobs, visibleJobs, stepProgress, renderActiveJobs};
   globalThis.AgentNetworkStatus = api;
   if (typeof module !== 'undefined') module.exports = api;
 })();

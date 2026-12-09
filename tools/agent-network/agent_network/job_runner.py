@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import shutil
 import subprocess
 import threading
 import time
@@ -63,10 +64,35 @@ class JobRunner:
         return self._run(agent_id, admin_secret, command, cwd, name, timeout,
                          lambda *args, **kw: self.store.admin_register_job(agent_id, *args, **kw))
 
-    def _run(self, agent_id, token, command, cwd, name, timeout, register):
+    def admin_run_chain(self, agent_id, admin_secret, steps, cwd, name, timeout):
+        """Submit one sequential chain under the existing local admin boundary."""
+        with self.store.lock:
+            self.store._agent(agent_id)
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 64:
+            raise ValueError("Expected 1–64 steps")
+        validated = []
+        for step in steps:
+            if not isinstance(step, dict) or set(step) - {"command", "name", "fail_fast"}:
+                raise ValueError("Invalid step fields")
+            command = step.get("command")
+            label = step.get("name", f"Step {len(validated)+1}")
+            fail_fast = step.get("fail_fast", True)
+            if (not isinstance(command, str) or not command.strip() or len(command)>100000
+                or "\x00" in command or not isinstance(label, str) or not label.strip()
+                or len(label)>200 or "\x00" in label or type(fail_fast) is not bool
+                or admin_secret in command or admin_secret in label):
+                raise ValueError("Invalid step")
+            command.encode("utf-8")
+            label.encode("utf-8")
+            validated.append({"command": command, "name": label.strip(), "fail_fast": fail_fast})
+        return self._run(agent_id, admin_secret, "", cwd, name or "Job chain", timeout,
+                         lambda *args, **kw: self.store.admin_register_job(agent_id, *args, **kw),
+                         steps=validated)
+
+    def _run(self, agent_id, token, command, cwd, name, timeout, register, *, steps=None):
         if os.name != "posix":
             raise ValueError("Local jobs require Linux or macOS")
-        if not command.strip() or len(command) > 100000 or "\x00" in command:
+        if steps is None and (not command.strip() or len(command) > 100000 or "\x00" in command):
             raise ValueError("Invalid command")
         if not token or any(token in s for s in (command, cwd, name)):
             raise ValueError("Do not include agent credentials in job arguments")
@@ -90,17 +116,27 @@ class JobRunner:
             folder = self.directory / jid
             folder.mkdir(mode=0o700)
             log = folder / "output.log"
-            log.touch(mode=0o600)
-            # Sample the two clocks together, before registration. The
-            # persisted deadline is nominal wall time; the execution budget
-            # includes registration and worker scheduling delays.
-            started = timeout_clock()
-            created_at = time.time()
-            job = register(jid, label, socket.gethostname(), str(log), timeout, created_at=created_at)
+            try:
+                log.touch(mode=0o600)
+                if steps is not None:
+                    for position, step in enumerate(steps, 1):
+                        path = folder / f"step-{position:02d}.log"
+                        path.touch(mode=0o600)
+                        step["log_path"] = str(path)
+                # Sample both clocks before registration; one shared budget.
+                started = timeout_clock()
+                created_at = time.time()
+                extra = {"steps": steps} if steps is not None else {}
+                job = register(jid, label, socket.gethostname(), str(log), timeout,
+                               created_at=created_at, **extra)
+            except Exception:
+                shutil.rmtree(folder, ignore_errors=True)
+                raise
             active = ActiveJob(agent_id)
             self.active[jid] = active
             active.thread = threading.Thread(
-                target=self._work, args=(jid,active,command,str(workdir),env,log,timeout,started),
+                target=self._work if steps is None else self._work_chain,
+                args=(jid,active,command if steps is None else steps,str(workdir),env,log,timeout,started),
                 name="agent-job-"+jid[:8], daemon=True)
             try:
                 active.thread.start()
@@ -123,7 +159,7 @@ class JobRunner:
             pass
         return process.wait()
 
-    def _work(self, jid, active, command, cwd, env, log, timeout, started):
+    def _execute_command(self, active, command, cwd, env, log, timeout, started):
         process = None
         status, code = "failed", None
         try:
@@ -159,26 +195,70 @@ class JobRunner:
                 code = self._terminate(process)
             with log.open("ab") as stream:
                 stream.write(b"\n[Agent Network: command could not be executed or supervised]\n")
+        return status, code
+
+    def _work(self, jid, active, command, cwd, env, log, timeout, started):
+        status, code = "failed", None
+        try:
+            status, code = self._execute_command(active, command, cwd, env, log, timeout, started)
         finally:
-            finished_at = time.time()
-            active.finished.set()
-            # A transient storage error must not cause a completed command
-            # to be replayed or forgotten while the supervisor is alive.
-            delay = .2
-            while True:
-                try:
-                    self.store.finish_job(jid, status, code, finished_at=finished_at)
+            self._finalize(jid, active, status, code)
+
+    def _work_chain(self, jid, active, steps, cwd, env, log, timeout, started):
+        status, code = "succeeded", 0
+        try:
+            for position, step in enumerate(steps, 1):
+                if active.cancel.is_set():
+                    status, code = "cancelled", None
                     break
-                except PermissionError:
-                    break  # The owner was deleted by the administrator.
-                except Exception:
-                    logger.exception("Could not finalize job %s", jid)
-                    if self.closing:
-                        break  # Startup recovery will report lost contact.
-                    time.sleep(delay)
-                    delay = min(delay * 2, 2)
-            with self.lock:
-                self.active.pop(jid, None)
+                if timeout is not None and timeout_clock()-started >= timeout:
+                    status, code = "timed_out", None
+                    break
+                with log.open("a", encoding="utf-8") as stream:
+                    stream.write(f"Step {position}: {step['name']} — {step['log_path']}\n")
+                self.store.start_job_step(jid, position)
+                outcome, exit_code = self._execute_command(
+                    active, step["command"], cwd, env, Path(step["log_path"]), timeout, started)
+                self.store.finish_job_step(jid, position, outcome, exit_code)
+                with log.open("a", encoding="utf-8") as stream:
+                    stream.write(f"Step {position}: {outcome}, exit={exit_code}\n")
+                if outcome in ("cancelled", "timed_out"):
+                    status, code = outcome, exit_code
+                    break
+                if outcome != "succeeded":
+                    # Preserve the first failure unless a later cancellation
+                    # or global timeout terminates the chain.
+                    if status == "succeeded":
+                        status, code = outcome, exit_code
+                    if step["fail_fast"]:
+                        break
+        except PermissionError:
+            status, code = "cancelled", None
+        except Exception:
+            # Never replay a command after a persistence/supervision error.
+            logger.exception("Could not supervise chain %s", jid)
+            status, code = "failed", None
+        finally:
+            self._finalize(jid, active, status, code)
+
+    def _finalize(self, jid, active, status, code):
+        finished_at = time.time()
+        active.finished.set()
+        delay = .2
+        while True:
+            try:
+                self.store.finish_job(jid, status, code, finished_at=finished_at)
+                break
+            except PermissionError:
+                break  # Owner deleted.
+            except Exception:
+                logger.exception("Could not finalize job %s", jid)
+                if self.closing:
+                    break
+                time.sleep(delay)
+                delay = min(delay * 2, 2)
+        with self.lock:
+            self.active.pop(jid, None)
 
     def cancel(self, agent_id, token, job_id):
         with self.lock:

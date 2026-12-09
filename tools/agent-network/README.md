@@ -535,11 +535,33 @@ without waiting for the command. Never include secrets in shell arguments
 or labels. Standard input of the child is closed; output is stored under
 `jobs/<job_id>/output.log`. Read the log with Terminal MCP.
 
-For batches use one `--command` containing a compound Bash script, with
-`&&` for dependent steps or parallel children using `&` and explicit
-waits for every PID. Propagate aggregate failure and keep children in
-the supervised process group. The timeout covers the whole script.
-See [Agent Network skill examples](../../skills/agent-network/SKILL.md#combine-commands-into-one-job-one-completion-notification).
+Use `run-job-chain` for new submissions (including a single command).
+Each chain consists of 1–64 sequential steps, with independent logs and
+durable status, timestamps and exit codes. For example:
+
+```bash
+agent-network-cli --agent-id "$AGENT_ID" run-job-chain --cwd "$PWD" \
+  --name "Validation" --timeout 900 \
+  --steps '[{"name":"Type check","command":"mypy .","fail_fast":false},{"name":"Lint","command":"ruff check .","fail_fast":false},{"name":"Tests","command":"pytest -q"}]'
+```
+
+The step-level `fail_fast` defaults to true. Failure then skips all
+remaining steps. False continues subsequent steps while preserving the
+overall failed status and first nonzero exit code. Cancellation and the
+shared timeout always stop the chain. Steps are separate Bash processes
+with the same initial cwd/environment; files persist, shell state does not.
+The parent log is a step index; actual stdout/stderr is in
+`jobs/<job_id>/step-NN.log` (returned in each step's metadata).
+`get_job` returns `steps` and `step_counts` for chains; ordinary
+legacy job responses remain unchanged. Steps can be queued, running,
+succeeded, failed, cancelled, timed_out, lost or skipped. The parent
+remains running until the entire chain terminates. Recovery marks a
+running step lost and queued steps skipped without replaying commands.
+
+The old `run-job` CLI command and `run_job` operation are deprecated,
+but their arguments, single-command output log and behavior are retained
+for existing agents. No change to existing native MCP status/cancel tools.
+See [Agent Network skill examples](../../skills/agent-network/SKILL.md#sequential-job-chains-one-completion-notification).
 
 When the job reaches any terminal state (`succeeded`, `failed`, `cancelled`,
 `timed_out`, or `lost`), its status and one self-addressed inbox notification
@@ -557,11 +579,11 @@ agent inspector. History is server-paginated (10 rows per page) via
 `GET /api/v1/dashboard/jobs?page=1` (optional `agent_id` filter),
 with active jobs first and newest jobs next. Only the open dialog refreshes
 its current page; the live Dashboard snapshot carries counts, not job lists. The owner's Chrome popup/HUD
-shows only its own running Jobs in individual cards, independently of task status. Terminal history remains available in the Dashboard. CLI submission/status/cancellation and optional native status/cancel calls appear in the standard tool history with credentials redacted and internal MCP Context excluded. Existing jobs have no retroactive audit rows. New jobs persist their configured timeout, and the API derives a nominal deadline from registration time. UI timestamps use the browser timezone; active duration updates from server snapshots. On Linux the timeout budget uses suspend-aware `CLOCK_BOOTTIME`, so laptop sleep counts toward it and overdue jobs are terminated after resume. Other POSIX platforms without this clock fall back to the ordinary monotonic clock (which may exclude suspend). The displayed deadline is nominal wall time: clock changes do not alter the actual elapsed-time budget. Termination may take a polling interval plus the existing one-second signal grace period after expiry/resume; neither is a hard real-time guarantee. Older records without saved timeout metadata display unknown, not unlimited. Job metadata is retained for
+shows its own running Jobs plus the three most recent terminal chains in individual cards, independently of task status. Numbered dots show queued (gray), running (blue), succeeded (green), failed/timed_out/lost (red), and cancelled/skipped (dashed gray) steps. Running/failed steps are named and all dots have status tooltips. The Dashboard history also exposes per-step logs and results. CLI submission/status/cancellation and optional native status/cancel calls appear in the standard tool history with credentials redacted and internal MCP Context excluded. Existing jobs have no retroactive audit rows. New jobs persist their configured timeout, and the API derives a nominal deadline from registration time. UI timestamps use the browser timezone; active duration updates from server snapshots. On Linux the timeout budget uses suspend-aware `CLOCK_BOOTTIME`, so laptop sleep counts toward it and overdue jobs are terminated after resume. Other POSIX platforms without this clock fall back to the ordinary monotonic clock (which may exclude suspend). The displayed deadline is nominal wall time: clock changes do not alter the actual elapsed-time budget. Termination may take a polling interval plus the existing one-second signal grace period after expiry/resume; neither is a hard real-time guarantee. Older records without saved timeout metadata display unknown, not unlimited. Job metadata is retained for
 seven days (the extension HUD still receives up to 200 recent entries per agent), while ordinary
 inbox messages retain the existing 24-hour TTL. Local output logs remain
-on disk until removed by the operator. At most 100 commands run concurrently
-per server. The supervisor cancels its active jobs on normal server shutdown.
+on disk until removed by the operator. At most 100 supervised Jobs run concurrently
+per server; each chain runs one step at a time. The supervisor cancels its active jobs on normal server shutdown.
 After a hard crash, unreconciled jobs are marked `lost` on server startup
 and notify the owner; an orphaned local subprocess may still exist, so
 inspect the machine before retrying. Cancellation/timeout signal the command's
@@ -578,7 +600,7 @@ No remote job executor or process migration is implemented.
 The core CLI fallback is available whenever the existing server is running.
 The optional stdio flag `--enable-local-jobs` enables the shared
 JobRunner and its loopback-only, Basic-authenticated HTTP API at
-`POST /api/v1/dashboard/jobs/{run-job|get-job|cancel-job}`. No separate
+`POST /api/v1/dashboard/jobs/{run-job-chain|run-job|get-job|cancel-job}`. No separate
 socket, daemon, agent grant, agent credentials file or agent token is
 needed. The agent ID identifies the existing agent, not a credential.
 Native MCP authentication and owner-scoped status/cancellation are unchanged.
@@ -610,8 +632,8 @@ repository's executable on PATH once, or agents can use its absolute path.
 
 ```bash
 cd tools/agent-network
-./agent-network-cli --agent-id "$AGENT_ID" run-job --cwd "$PWD" \
-  --name "Regression tests" --timeout 600 --command 'pytest -q'
+./agent-network-cli --agent-id "$AGENT_ID" run-job-chain --cwd "$PWD" \
+  --name "Regression tests" --timeout 600 --steps '[{"name":"Tests","command":"pytest -q"}]'
 ./agent-network-cli --agent-id "$AGENT_ID" get-job "$JOB_ID"
 ./agent-network-cli --agent-id "$AGENT_ID" cancel-job "$JOB_ID"
 ```
@@ -636,8 +658,8 @@ The shared Python operation registry derives argument schemas from the
 same function signatures. The local HTTP adapter injects an authenticated
 internal agent identity after the existing Basic gate; no agent token is
 created or stored. All existing team, inbox, context, Notes and ownership
-checks apply. With Jobs enabled, the catalog also includes `run_job`,
-`get_job`, and `cancel_job`; the legacy job routes and CLI syntax stay
+checks apply. With Jobs enabled, the catalog includes `run_job_chain`,
+`get_job`, `cancel_job`, and deprecated `run_job`;  the legacy job routes and CLI syntax stay
 compatible. The generic Jobs calls share the original job executor.
 
 ```bash
@@ -758,7 +780,7 @@ no files, group chats, Telegram-side history database or new teams creation.
 
 ## ChatGPT extension
 
-Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
+Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
 
 **ChatGPT conversation counters:** the HUD and popup show separately the
 number of user messages, ChatGPT messages, and their sum since this local
@@ -779,6 +801,21 @@ history; a new ID on a session turn counts as another message, while
 rerenders of the same ID do not. Unseen branches, unloaded history and
 missing/changed DOM metadata may cause undercounts. These counts are
 not token usage or a fixed predictor of the conversation length limit.
+
+
+**PUSH draft recovery:** the extension tracks the exact prompt it inserted
+in the current document and live PUSH connection. If the button remains
+disabled or a click does not produce a submission, the original draft
+can be retried on the existing 20-second heartbeat (up to five minutes
+and three total clicks). A real generation POST prevents replay, even
+when its response is an error. Recovery is authorized again immediately
+before clicking and stops on changed text, user edits, attachments,
+visible error alerts, Stop, navigation/reload, or connection loss.
+It never adopts existing or pasted drafts based on a wake-looking prefix,
+and never inserts a second copy. No extra persistent prompt storage is
+used. A draft left by an older extension or an interrupted connection
+requires manual review/submission. Scheduled prompts, manual identity
+reminders and the deferred message queue retain their existing behavior.
 
 
 1. In Chrome, open `chrome://extensions`, enable Developer mode, then

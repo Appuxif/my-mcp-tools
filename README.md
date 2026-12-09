@@ -135,7 +135,7 @@ message/task/context/Notes tools, including scheduled delivery. The same core op
 flag enables the shared JobRunner and owner-scoped status/cancellation;
 command submission uses the trusted local CLI via the existing loopback HTTP Basic admin API,
 with one centralized admin credential and only the agent ID for notification ownership.
-Completion notifications use the existing inbox and PUSH. This MVP assumes
+Submit sequential Job chains using the CLI with per-step status, logs and optional fail-fast; the old single-command launch remains compatible but deprecated. Completion notifications use the existing inbox and PUSH. This MVP assumes
 a trusted personal workstation and genuine server ownership of the port; see
 the Agent Network README for the explicitly accepted local impersonation risk. An optional embedded Telegram bot gives the human operator a private inline-button messaging interface; set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_USER_ID` in the local `.env` and restart Agent Network (see [Telegram setup](tools/agent-network/README.md#telegram-bot--optional-embedded-human-operator)). The temporary 48-hour Notes mechanism lets
 agents collect multiple findings before sharing a single completed report:

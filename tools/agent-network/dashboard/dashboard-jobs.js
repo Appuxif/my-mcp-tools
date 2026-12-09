@@ -2,7 +2,7 @@
 (() => {
   const $=id=>document.getElementById(id);
   const labels={running:'Выполняется',succeeded:'Готово',failed:'Ошибка',
-    cancelled:'Отменена',timed_out:'Таймаут',lost:'Связь потеряна'};
+    cancelled:'Отменена',timed_out:'Таймаут',lost:'Связь потеряна',queued:'В очереди',skipped:'Пропущено'};
   const add=(parent,tag,value='',className='')=>{
     const el=document.createElement(tag);
     el.textContent=String(value);
@@ -44,6 +44,7 @@
   }
   const dialog=$('jobs-dialog');
   let agentId=null,page=1,pages=1,generation=0,busy=false;
+  const expandedChains=new Set();
   function empty(message){
     const body=$('jobs-body');
     body.replaceChildren();
@@ -61,7 +62,24 @@
     if(!data.items.length)empty('Команд пока нет.');
     for(const job of data.items){
       const row=add(body,'tr');
-      add(row,'td',job.name||'Shell command').title=job.job_id;
+      const nameCell=add(row,'td',job.name||'Shell command');
+      nameCell.title=job.job_id;
+      if(Array.isArray(job.steps)&&job.steps.length) {
+        const details=add(nameCell,'details','','jobs-chain-details');
+        details.open=expandedChains.has(job.job_id);
+        details.addEventListener('toggle',()=>{
+          if(details.open)expandedChains.add(job.job_id);else expandedChains.delete(job.job_id);
+        });
+        const done=job.steps.filter(s=>s.status==='succeeded').length;
+        add(details,'summary',done+'/'+job.steps.length+' готово');
+        for(const step of job.steps) {
+          const known=Object.hasOwn(labels,step.status);
+          const item=add(details,'div',step.position+'. '+step.name+' — '+(known?labels[step.status]:'Неизвестно')+
+            (step.exit_code!=null?' (exit '+step.exit_code+')':''),'jobs-chain-step job-status'+(known?' '+step.status:''));
+          item.title=step.log_path||'';
+          if(step.log_path)add(item,'code',step.log_path,'jobs-log-path');
+        }
+      }
       add(row,'td',job.agent_name||'—');
       const known=Object.hasOwn(labels,job.status);
       add(row,'td',known?labels[job.status]:'Неизвестно',

@@ -55,6 +55,18 @@ small.hint{display:block;color:#8096af;font-size:10px;margin:9px 0 0;line-height
 .job-details{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 9px;border-top:1px solid #293c53;padding-top:7px;margin-top:7px;line-height:1.4}
 .job-label{color:#8fa6bc;font-size:10px}
 .job-value{color:#d9e7f6;text-align:right;font-size:11px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+
+.job-step-summary{font-size:10px;color:#b8cde0;margin-top:7px;line-height:1.5}
+.job-step-dots{display:flex;flex-wrap:wrap;gap:5px;margin:7px 0}
+.job-step-dot{display:grid;place-items:center;width:21px;height:21px;border-radius:50%;font-size:10px;font-weight:700;background:#43536a;color:#e3eaf3;border:1px solid #718097}
+.job-step-dot.succeeded{background:#175f50;border-color:#56ca9e;color:#e2fff3}
+.job-step-dot.running{background:#184c85;border-color:#83bcff;color:#e5f2ff;box-shadow:0 0 0 2px #28587c55}
+.job-step-dot.failed,.job-step-dot.timed_out,.job-step-dot.lost{background:#7b303e;border-color:#f18c95;color:#ffe7e8}
+.job-step-dot.cancelled,.job-step-dot.skipped{background:#283747;border-style:dashed;color:#9faec0}
+.job-step-line{font-size:10px;overflow-wrap:anywhere;margin:3px 0;color:#a9ccf7}
+.job-step-line.failed,.job-step-line.timed_out,.job-step-line.lost,.job-running.failed,.job-running.timed_out,.job-running.lost{color:#f5a0aa}
+.job-step-line.cancelled,.job-running.cancelled{color:#a3b4c7}
+.job-running.succeeded{color:#7ce2b5}
 </style>
 </head>
 <body>
@@ -120,7 +132,7 @@ small.hint{display:block;color:#8096af;font-size:10px;margin:9px 0 0;line-height
 </section>
 
 <section class="section" id="jobs-section" hidden>
-  <div class="section-title">АКТИВНЫЕ JOBS · ЭТОТ АГЕНТ</div>
+  <div class="section-title">JOBS · АКТИВНЫЕ И ПОСЛЕДНИЕ ЦЕПОЧКИ</div>
   <div id="jobs-list" class="job-list" role="status">Загрузка…</div>
   <div class="agent-actions"><button class="secondary" id="jobs-refresh" type="button">↻ Обновить Jobs</button></div>
 </section>

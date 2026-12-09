@@ -580,5 +580,5 @@ test('popup shows separate running job cards and removes completed jobs on refre
   jobs[1].status='failed';
   await p.click('jobs-refresh');
   assert.equal(list.children.length,0);
-  assert.equal(list.textContent,'Нет выполняющихся Jobs');
+  assert.equal(list.textContent,'Нет активных Jobs или недавних цепочек');
 });

@@ -3,7 +3,7 @@ name: terminal-workflows
 description: Safely inspect and modify local files, run commands and tests, manage bounded processes, and automate project workflows through Terminal MCP on Ubuntu/macOS. Use for repository work, shell scripts, Python builds/tests, process inspection, Blender headless tasks, and diagnostics, while preserving existing user files and sessions.
 compatibility: My MCP Tools hub connected to a Terminal MCP server; Linux/macOS command details depend on host.
 metadata:
-  version: "1.0.10"
+  version: "1.0.12"
 ---
 
 # Terminal workflows
@@ -110,15 +110,20 @@ status and logs on wake before retrying. For independently authorized
 ordinary commands without Jobs, use bounded `run_command` and
 `get_process_status`; do not promise unattended continuation.
 
-**Batch long commands into one Job:** when only the combined result matters,
-pass one Bash script to the CLI's `run-job --command`. Chain dependent steps
-with `&&`; for independent checks that must all run, preserve failures
-explicitly. For parallel steps use `&`, save each PID, and wait for every
-child, collecting exit codes even when some fail. Use `set -o pipefail`
-for pipelines. Do not detach children or forget a wait; keep separate
-logs, avoid shared-resource conflicts, and explicitly set `--timeout`
-for the entire batch (usually 600 or 900 seconds). One Job means one
-terminal inbox notification. See [tested Bash patterns](../agent-network/SKILL.md#combine-commands-into-one-job-one-completion-notification).
+**Chain long commands into one Job:** submit ordered named steps with
+`run-job-chain --steps` (JSON array), even for a single command. Use one
+parent ID, explicit cwd and finite timeout for the whole chain. Derive the
+actual commands, number/order of steps, descriptive labels, time budget
+and failure policy from the task and project tooling. Templates only
+describe the interface, not a required execution plan. Each step
+has its own log and status; `fail_fast: true` is the default, while
+`false` allows later checks to run but preserves the overall failure.
+Cancellation/timeout stop the chain. Read actual step logs using their
+returned paths; the parent log is an index. One terminal inbox notification.
+For independent parallel work inside a step, explicitly wait for all children
+and propagate failures; no detached processes. Use `set -o pipefail`
+for pipelines where appropriate. See
+[Job chain workflow](../agent-network/SKILL.md#sequential-job-chains-one-completion-notification).
 
 **Python project:** identify interpreter/venv, build system and runtime → run tests using the project's interpreter → avoid global `pip` installation. Preserve lockfiles unless dependencies changed intentionally.
 

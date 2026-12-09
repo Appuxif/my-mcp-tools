@@ -216,3 +216,15 @@ button:focus-visible { outline: 2px solid #58e1cf; outline-offset: 2px; }
   font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
 .chat-session-counts small { display:block; color:#95aac1; font-size:9px; }
 .chat-count-note { color:#95aac1; font-size:9px; margin:4px 0 10px; }
+
+.job-step-summary{font-size:10px;color:#b8cde0;margin-top:7px;line-height:1.5}
+.job-step-dots{display:flex;flex-wrap:wrap;gap:5px;margin:7px 0}
+.job-step-dot{display:grid;place-items:center;width:21px;height:21px;border-radius:50%;font-size:10px;font-weight:700;background:#43536a;color:#e3eaf3;border:1px solid #718097}
+.job-step-dot.succeeded{background:#175f50;border-color:#56ca9e;color:#e2fff3}
+.job-step-dot.running{background:#184c85;border-color:#83bcff;color:#e5f2ff;box-shadow:0 0 0 2px #28587c55}
+.job-step-dot.failed,.job-step-dot.timed_out,.job-step-dot.lost{background:#7b303e;border-color:#f18c95;color:#ffe7e8}
+.job-step-dot.cancelled,.job-step-dot.skipped{background:#283747;border-style:dashed;color:#9faec0}
+.job-step-line{font-size:10px;overflow-wrap:anywhere;margin:3px 0;color:#a9ccf7}
+.job-step-line.failed,.job-step-line.timed_out,.job-step-line.lost,.job-running.failed,.job-running.timed_out,.job-running.lost{color:#f5a0aa}
+.job-step-line.cancelled,.job-running.cancelled{color:#a3b4c7}
+.job-running.succeeded{color:#7ce2b5}

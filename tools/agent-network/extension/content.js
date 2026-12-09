@@ -223,6 +223,104 @@
     }
   }
 
+  // Only a prompt inserted by this document's adapter can be retried.
+  // Never adopt arbitrary drafts (including pasted wake-looking text).
+  const WAKE_RETRY_MS=5*60_000, WAKE_MAX_CLICKS=3;
+  let ownedWake=null;
+  const composerText=input=>(input?.value??input?.innerText??input?.textContent??'')
+    .replace(/\r\n/g,'\n').trim();
+  function ownsWake(wake) {
+    return !!wake && ownedWake===wake && location.href===wake.url &&
+      !!editor() && composerText(editor())===wake.text &&
+      !hasComposerAttachments(editor()) && !conversationExhausted();
+  }
+  function visibleAlert() {
+    return [...document.querySelectorAll('[role="alert"]')].some(el=>{
+      const rect=el.getBoundingClientRect?.();
+      return !!el.textContent?.trim() && el.getClientRects().length>0 &&
+        (!rect || (rect.width>1 && rect.height>1)) &&
+        (typeof getComputedStyle!=='function'||getComputedStyle(el).visibility==='visible');
+    });
+  }
+  // Any real user edit revokes ownership permanently, even if the old
+  // text is later restored. Programmatic insertion occurs before arming.
+  document.addEventListener?.('beforeinput',event=>{
+    if(ownedWake && event.isTrusted && (event.target===editor()||editor()?.contains?.(event.target)))
+      abandonWake();
+  },true);
+  document.addEventListener?.('input',event=>{
+    if(ownedWake && event.isTrusted && (event.target===editor()||editor()?.contains?.(event.target)))
+      abandonWake();
+  },true);
+  function abandonWake() {ownedWake=null;}
+  function acceptedWake(wake) {
+    if(ownedWake===wake)ownedWake=null;
+    seen.add(wake.id);
+    return {ok:true,submitted:true};
+  }
+  function pendingResult(wake) {
+    return {ok:false,retryableWake:true,notSubmitted:wake.clicks===0,
+      error:'Wake remains in composer; waiting for send control'};
+  }
+  async function submitOwnedWake(wake,waitMs) {
+    const deadline=Date.now()+waitMs;
+    do {
+      assertNotExhausted();
+      if(!ownsWake(wake)) {
+        abandonWake();
+        return {ok:false,notSubmitted:wake.clicks===0,error:'Wake draft changed or was removed'};
+      }
+      // Busy after a click is positive acceptance evidence. Busy before
+      // the first click is not; wait without touching the draft.
+      if(isGenerating() && wake.clicks>0)return acceptedWake(wake);
+      if(visibleAlert() || Date.now()-wake.createdAt>=WAKE_RETRY_MS ||
+         wake.clicks>=WAKE_MAX_CLICKS) {
+        abandonWake();
+        return {ok:false,notSubmitted:wake.clicks===0,error:'Wake retry stopped'};
+      }
+      const button=one(sendSelectors);
+      if(!isGenerating() && button && !button.disabled &&
+         button.getAttribute('aria-disabled')!=='true' &&
+         (!button.getClientRects || button.getClientRects().length>0)) {
+        const permission=await chrome.runtime.sendMessage({
+          type:'network:authorize-wake-submit',wakeId:wake.id,url:wake.url,
+        });
+        assertNotExhausted();
+        if(!ownsWake(wake)) {
+          abandonWake();
+          return {ok:false,notSubmitted:wake.clicks===0,error:'Wake draft changed'};
+        }
+        if(!permission?.ok||!permission.allowed) {
+          abandonWake();
+          return {ok:false,notSubmitted:wake.clicks===0,error:'Wake submission no longer authorized'};
+        }
+        if(!isGenerating() && !visibleAlert() && button===one(sendSelectors) &&
+           !button.disabled && button.getAttribute('aria-disabled')!=='true' &&
+           (!button.getClientRects || button.getClientRects().length>0)) {
+          wake.clicks++;
+          // A thrown click has ambiguous side effects. Do not replay it.
+          try {button.click();}
+          catch(error){abandonWake();error.clickAttempted=true;throw error;}
+          // A click alone is not proof of acceptance. The background also
+          // checks exact completion POSTs, including error responses.
+          await sleep(800);
+          if(location.href!==wake.url || ownedWake!==wake) {
+            abandonWake();
+            return {ok:false,notSubmitted:false,error:'Wake document or draft changed'};
+          }
+          if(isGenerating() || (editor() && !composerText(editor())))return acceptedWake(wake);
+          if(!ownsWake(wake) || visibleAlert()) {
+            abandonWake();
+            return {ok:false,notSubmitted:false,error:'Wake changed or rejected'};
+          }
+          return pendingResult(wake);
+        }
+      }
+      if(Date.now()>=deadline)break;
+      await sleep(100);
+    } while(Date.now()<deadline);
+    return pendingResult(wake);
+  }
   let queueArm=null,queueTimer=null,queueTicking=false,sending=false;
   function disarmQueue(armId=null) {
     if(armId&&queueArm?.id!==armId)return;
@@ -241,12 +339,12 @@
       // A temporarily suspended worker may be woken by the next tick.
     } finally {queueTicking=false;}
   }
-  globalThis.addEventListener?.('pagehide',()=>disarmQueue());
+  globalThis.addEventListener?.('pagehide',()=>{disarmQueue();abandonWake();});
   function assertArmed(armId,url) {
     if(armId&&(queueArm?.id!==armId||queueArm.url!==url))
       throw Error('Queue is disabled');
   }
-  async function send(text, expectedUrl, allowNewChat=false, queueArmId=null,flightId=null) {
+  async function send(text, expectedUrl, allowNewChat=false, queueArmId=null,flightId=null,retryWakeId=null) {
     assertArmed(queueArmId,expectedUrl);
     if (location.href !== expectedUrl)
       throw Error('Conversation changed; wake cancelled');
@@ -269,7 +367,21 @@
     const input = editor();
     assertArmed(queueArmId,expectedUrl);
     assertNotExhausted();
+    // Any new submission invalidates the previous draft ownership.
+    abandonWake();
     setText(input, text);
+    if(retryWakeId && !queueArmId && !allowNewChat) {
+      // Chromium/contenteditable may render blank lines or whitespace
+      // differently after insertText. Validate the insertion once, then
+      // retain its actual rendered representation for strict retry checks.
+      const rendered=composerText(editor());
+      const words=value=>value.replace(/\s+/g,' ').trim();
+      if(!rendered || words(rendered)!==words(text))
+        throw Error('Wake prompt insertion could not be verified');
+      ownedWake={id:retryWakeId,url:expectedUrl,text:rendered,
+        createdAt:Date.now(),clicks:0};
+      return submitOwnedWake(ownedWake,6000);
+    }
     const deadline = Date.now() + 6000;
     while (Date.now() < deadline) {
       assertArmed(queueArmId,expectedUrl);
@@ -311,7 +423,7 @@
     // Ignore messages for other content scripts. In particular, the HUD owns
     // "network:hud-show" and must be the only responder for it.
     if (!['agent:probe','agent:send','agent:queue-arm','agent:queue-disarm',
-          'agent:queue-state','agent:chat-count-snapshot'].includes(message?.type))return false;
+          'agent:queue-state','agent:chat-count-snapshot','agent:retry-wake','agent:forget-wake'].includes(message?.type))return false;
     (async () => {
       if(message.type==='agent:chat-count-snapshot')
         return {ok:true,...chatCountSnapshot()};
@@ -330,6 +442,23 @@
         queueTimer=setInterval(()=>void queueTick(),1000);
         return {ok:true};
       }
+      if(message.type==='agent:forget-wake'){
+        if(ownedWake?.id===message.wakeId)abandonWake();
+        return {ok:true};
+      }
+      if(message.type==='agent:retry-wake'){
+        if(sending)return {ok:false,retryableWake:true,error:'Another submission in progress'};
+        const wake=ownedWake;
+        if(!wake || wake.id!==message.wakeId || wake.url!==message.url || !ownsWake(wake)){
+          abandonWake();
+          return {ok:false,error:'No matching owned wake draft'};
+        }
+        sending=true;
+        try{return await submitOwnedWake(wake,0);}
+        catch(error){abandonWake();return {ok:false,notSubmitted:!error.clickAttempted,
+          code:error.code,error:String(error.message||error)};}
+        finally{sending=false;}
+      }
       if (message?.type === 'agent:probe')
         return { ok: true, ...state() };
       if (message?.type === 'agent:send') {
@@ -339,10 +468,11 @@
         sending=true;
         try {
           const result = await send(message.text,message.url,message.allowNewChat===true,
-            message.queueArmId,message.flightId);
-          if (message.wakeId) seen.add(message.wakeId);
+            message.queueArmId,message.flightId,message.retryWake===true?message.wakeId:null);
+          if (message.wakeId && result.submitted) seen.add(message.wakeId);
           return { ok: true, ...result };
         } catch(error){
+          abandonWake();
           return {ok:false,notSubmitted:!error.clickAttempted,error:String(error.message||error),code:error.code};
         } finally {sending=false;}
       }

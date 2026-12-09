@@ -8,9 +8,10 @@ const code = fs.readFileSync(path.join(__dirname, '..', 'extension', 'content.js
 
 function chat({
   attached=false,fileSelected=false,attachAfterInsert=false,text='',
-  url='https://chatgpt.com/c/test',alertText='',alertVisible=true,alertAfterInsert='',chatEntries=[],virtualEntries=null,virtualTail=true,authorize=async()=>({ok:true,allowed:true})
+  url='https://chatgpt.com/c/test',alertText='',alertVisible=true,alertAfterInsert='',chatEntries=[],virtualEntries=null,virtualTail=true,fastClock=false,buttonDisabled=false,clickClears=false,clickThrows=false,insertTransform=value=>value,authorize=async()=>({ok:true,allowed:true})
 }={}) {
-  let listener, clicks=0,pagehide;
+  let listener, clicks=0,pagehide,clock=100000,busy=false;
+  const docEvents={};
   const observers=[];
   const countReports=[];
   const virtualList={getBoundingClientRect(){return {height:20000,bottom:20000};}};
@@ -50,18 +51,24 @@ function chat({
     closest() { return form; },
     focus() {},
   };
-  const send={disabled:false,getAttribute(){return null;},click(){clicks++;}};
+  const send={disabled:buttonDisabled,getAttribute(){return null;},click(){
+    clicks++;
+    if(clickThrows)throw Error('Ambiguous click');
+    if(clickClears)input.innerText='';
+  }};
   const selection={removeAllRanges(){},addRange(){}};
   const globals={
     location:{href:url,pathname:new URL(url).pathname},
     document:{
       readyState:'complete',
+      addEventListener(name,fn){docEvents[name]=fn;},
       querySelector(selector) {
         if (selector === '#prompt-textarea') return input;
         if (selector === '#composer-submit-button') return send;
         return null;
       },
       querySelectorAll(selector) {
+        if(selector==='[data-testid="stop-button"]'&&busy)return [{getClientRects:()=>[{}]}];
         if(selector==='[role="alert"]')return alert.textContent?[alert]:[];
         if(selector==='main [data-rail-chat-transcript] [data-virtualized-turn]')return virtualTurns();
 
@@ -74,7 +81,7 @@ function chat({
       },
       documentElement:{},
       createRange(){return {selectNodeContents(){}};},
-      execCommand(_command,_flag,value){if(attachAfterInsert) tray.childElementCount=1;if(alertAfterInsert)alert.textContent=alertAfterInsert;input.innerText=value;return true;},
+      execCommand(_command,_flag,value){if(attachAfterInsert) tray.childElementCount=1;if(alertAfterInsert)alert.textContent=alertAfterInsert;input.innerText=insertTransform(value);return true;},
     },
     chrome:{runtime:{onMessage:{addListener(fn){listener=fn;}},sendMessage:msg=>{if(msg.type==='network:conversation-exhausted'){reports.push(msg);return Promise.resolve({ok:true,stopped:true});}if(msg.type==='network:chat-count-changed'){countReports.push(msg);return Promise.resolve({ok:true,counted:true});}return authorize(msg);}}},
     MutationObserver:class {constructor(fn){observers.push(fn);}observe(){}},
@@ -83,7 +90,8 @@ function chat({
     HTMLInputElement:class {},
     Event:class {},
     InputEvent:class {},
-    setTimeout,
+    ...(fastClock?{Date:{now:()=>clock}}:{}),
+    setTimeout(fn,ms){if(fastClock){clock+=ms;queueMicrotask(fn);return 1;}return setTimeout(fn,ms);},
     setInterval(fn){timers.set(++timerId,fn);return timerId;},
     clearInterval(id){timers.delete(id);},
     addEventListener(name,fn){if(name==='pagehide')pagehide=fn;},
@@ -99,6 +107,14 @@ function chat({
     changeVirtual:(value,tail=true)=>{virtualEntries=value;virtualTail=tail;for(const fn of observers)fn();},
 
     changeText:value=>{input.innerText=value;},
+    editText(value){docEvents.beforeinput?.({target:input,isTrusted:true});input.innerText=value;},
+    getText:()=>input.innerText,
+    enableButton(){send.disabled=false;},
+    clearOnClick(){clickClears=true;},
+    setBusy(value){busy=value;},
+    advance(ms){clock+=ms;},
+    attach(){tray.childElementCount=1;},
+    navigate(value){globals.location.href=value;globals.location.pathname=new URL(value).pathname;},
     unrelated(messageType){
       let responded=false;
       const accepted=listener({type:messageType},null,()=>{responded=true;});
@@ -321,4 +337,109 @@ test('current virtualized ChatGPT layout extracts accepted user and assistant re
     [accepted('u2'),assistant('a3 a3')]],true);
   await new Promise(resolve=>setTimeout(resolve,400));
   assert.equal(page.countReports.length,2);
+});
+
+const pushMsg={type:'agent:send',url:'https://chatgpt.com/c/test',text:'[Agent Network wake]\nTest wake',
+  wakeId:'wake-1',retryWake:true};
+const retryMsg={type:'agent:retry-wake',url:pushMsg.url,wakeId:pushMsg.wakeId};
+test('disabled send leaves owned draft; retry sends exact original text when unlocked',async()=>{
+  const page=chat({fastClock:true,buttonDisabled:true,clickClears:true});
+  const first=await page.run(pushMsg);
+  assert.equal(first.retryableWake,true);
+  assert.equal(first.notSubmitted,true);
+  assert.equal(page.getText(),pushMsg.text);
+  assert.equal(page.clicks(),0);
+  assert.equal((await page.run(retryMsg)).retryableWake,true);
+  page.enableButton();
+  const next=await page.run(retryMsg);
+  assert.equal(next.submitted,true);
+  assert.equal(page.clicks(),1);
+  assert.equal(page.getText(),'');
+  assert.equal((await page.run(retryMsg)).ok,false);
+  assert.equal(page.clicks(),1);
+});
+test('ignored click is not treated as submitted and bounded recovery succeeds',async()=>{
+  const page=chat({fastClock:true});
+  const first=await page.run(pushMsg);
+  assert.equal(first.ok,false);
+  assert.equal(first.notSubmitted,false);
+  assert.equal(first.retryableWake,true);
+  assert.equal(page.clicks(),1);
+  page.clearOnClick();
+  assert.equal((await page.run(retryMsg)).submitted,true);
+  assert.equal(page.clicks(),2);
+});
+test('persistent ignored clicks stop after three attempts; expiry also stops retries',async()=>{
+  const page=chat({fastClock:true});
+  await page.run(pushMsg);
+  await page.run(retryMsg);
+  await page.run(retryMsg);
+  assert.equal((await page.run(retryMsg)).retryableWake,undefined);
+  assert.equal(page.clicks(),3);
+  const expired=chat({fastClock:true,buttonDisabled:true});
+  await expired.run(pushMsg);
+  expired.advance(300001);
+  expired.enableButton();
+  assert.equal((await expired.run(retryMsg)).ok,false);
+  assert.equal(expired.clicks(),0);
+});
+test('drafts without owned insertion, edits, attachments, navigation and Stop cannot be retried',async()=>{
+  const pasted=chat({fastClock:true,text:pushMsg.text});
+  assert.equal((await pasted.run(retryMsg)).ok,false);
+  assert.equal(pasted.clicks(),0);
+  for(const change of [
+    p=>{p.editText('user draft');p.editText(pushMsg.text);},
+    p=>p.changeText('user draft'),p=>p.attach(),p=>p.navigate('https://chatgpt.com/c/other'),
+    p=>p.hide(),p=>p.run({type:'agent:forget-wake',wakeId:pushMsg.wakeId}),
+    p=>p.changeAlert('Request rejected'),
+    p=>p.changeAlert(LIMIT_RU),
+  ]){
+    const page=chat({fastClock:true,buttonDisabled:true});
+    assert.equal((await page.run(pushMsg)).retryableWake,true);
+    await change(page);
+    page.enableButton();
+    assert.equal((await page.run(retryMsg)).ok,false);
+    assert.equal(page.clicks(),0);
+  }
+});
+test('wake retries recheck permission and draft after authorization',async()=>{
+  let page;
+  page=chat({fastClock:true,buttonDisabled:true,authorize:async()=>{
+    page.editText('my own text');return {ok:true,allowed:true};
+  }});
+  await page.run(pushMsg);
+  page.enableButton();
+  assert.equal((await page.run(retryMsg)).ok,false);
+  assert.equal(page.clicks(),0);
+  const denied=chat({fastClock:true,buttonDisabled:true,authorize:async()=>({ok:true,allowed:false})});
+  await denied.run(pushMsg);
+  denied.enableButton();
+  assert.equal((await denied.run(retryMsg)).ok,false);
+  assert.equal(denied.clicks(),0);
+});
+test('generation after click or ambiguous exception never triggers another click',async()=>{
+  const page=chat({fastClock:true});
+  await page.run(pushMsg);
+  page.setBusy(true);
+  assert.equal((await page.run(retryMsg)).submitted,true);
+  page.setBusy(false);
+  assert.equal((await page.run(retryMsg)).ok,false);
+  assert.equal(page.clicks(),1);
+  const thrown=chat({fastClock:true,clickThrows:true});
+  assert.equal((await thrown.run(pushMsg)).notSubmitted,false);
+  assert.equal((await thrown.run(retryMsg)).ok,false);
+  assert.equal(thrown.clicks(),1);
+});
+
+test('contenteditable whitespace normalization at insertion preserves exact rendered ownership',async()=>{
+  const page=chat({fastClock:true,buttonDisabled:true,insertTransform:s=>s.replaceAll('\n','\n\n')});
+  assert.equal((await page.run(pushMsg)).retryableWake,true);
+  assert.equal(page.getText(),'[Agent Network wake]\n\nTest wake');
+  page.enableButton();page.clearOnClick();
+  assert.equal((await page.run(retryMsg)).submitted,true);
+  const changed=chat({fastClock:true,buttonDisabled:true,insertTransform:s=>s.replace('Test','Other')});
+  assert.equal((await changed.run(pushMsg)).ok,false);
+  changed.enableButton();
+  assert.equal((await changed.run(retryMsg)).ok,false);
+  assert.equal(changed.clicks(),0);
 });

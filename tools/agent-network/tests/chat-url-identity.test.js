@@ -22,7 +22,7 @@ function networkHarness({
   bindForeignDuringLegacyHud=false,
   registrationDelay=0,transferCommitDelay=0,sendDelay=0,socketStartsOpen=true,noAdmin=false,
   rotatedToken=null,remoteAgentIds=null,remoteProfiles=[],registryFails=false,networkDown=false,
-  remoteBindConflict=false,queueSupport=false,realTraffic=false,countSupport=false,initialTranscripts={},
+  remoteBindConflict=false,queueSupport=false,realTraffic=false,countSupport=false,initialTranscripts={},wakeResponses=null,
 }={}) {
   const data = {
     agentsByChat:initial || {},
@@ -86,7 +86,22 @@ function networkHarness({
               return {state:'busy',reason:'stop-generation control'};
             }
             return {state:'idle',url:tabs.get(tabId)?.url};
+          case 'agent:forget-wake':return {ok:true};
+          case 'agent:retry-wake': {
+            const result=await new Promise(resolve=>listeners.message({
+              type:'network:authorize-wake-submit',wakeId:message.wakeId,url:message.url,
+            },{tab:tabs.get(tabId),url:tabs.get(tabId)?.url,frameId:0},resolve));
+            if(!result.allowed)return {ok:false,error:'Wake not authorized'};
+            return wakeResponses?.shift()||{ok:true,submitted:true};
+          }
           case 'agent:send': {
+            if(message.retryWake && wakeResponses){
+              const result=await new Promise(resolve=>listeners.message({
+                type:'network:authorize-wake-submit',wakeId:message.wakeId,url:message.url,
+              },{tab:tabs.get(tabId),url:tabs.get(tabId)?.url,frameId:0},resolve));
+              if(!result.allowed)return {ok:false,error:'Wake not authorized'};
+              return wakeResponses.shift()||{ok:true,submitted:true};
+            }
             if(queueSupport&&message.queueArmId){
               const allowed=await new Promise(resolve=>listeners.message({
                 type:'queue:authorize-submit',armId:message.queueArmId,flightId:message.flightId,
@@ -2893,4 +2908,62 @@ test('pre-upgrade agent or unavailable binding baseline starts explicitly late o
   h.tabs.get(10).transcript=[...newTranscript,msg('u2','user',14)];
   await h.countReport(10);
   assert.equal((await h.popupRequest(10,'network:status')).chatSession.total,1);
+});
+
+const retryable={ok:false,retryableWake:true,notSubmitted:true};
+async function pendingWakeHarness(response=retryable){
+  const h=networkHarness({urls:[PLAIN],realTraffic:true,wakeResponses:[response],socketStartsOpen:false});
+  await h.start(10);
+  h.sockets[0].open();await h.tick();
+  h.sockets[0].receive({type:'wake',wake_id:'retry-id',pending_count:2});await h.tick();
+  assert.ok(h.events.some(e=>e.payload?.type==='wake_result'&&e.payload.status==='waiting_send'));
+  assert.equal(h.data.agentsByChat[PLAIN].identityIntroduced,false);
+  return h;
+}
+test('PUSH ping recovers owned wake draft without reinserting or losing identity introduction',async()=>{
+  const h=await pendingWakeHarness();
+  h.sockets[0].receive({type:'wake',wake_id:'second-id',pending_count:3});await h.tick();
+  assert.equal(h.events.filter(e=>e.type==='agent:send').length,1);
+  await h.ping();
+  assert.equal(h.events.filter(e=>e.type==='agent:retry-wake').length,1);
+  assert.equal(h.events.filter(e=>e.type==='agent:send').length,1);
+  assert.ok(h.events.some(e=>e.payload?.wake_id==='retry-id'&&e.payload.status==='submitted'));
+  assert.equal(h.data.agentsByChat[PLAIN].identityIntroduced,true);
+  await h.ping();
+  assert.equal(h.events.filter(e=>e.type==='agent:retry-wake').length,1);
+  assert.equal(JSON.stringify(h.events.filter(e=>e.type==='agent:retry-wake')).includes('PRIVATE_AGENT_SECRET'),false);
+});
+test('any observed generation POST prevents replay, even if HTTP response is an error',async()=>{
+  for(const code of [200,429,500]){
+    const h=await pendingWakeHarness({...retryable,notSubmitted:false});
+    const req={tabId:10,requestId:'accepted-'+code,url:'https://chatgpt.com/backend-api/f/conversation',method:'POST'};
+    h.requestStart(req);h.requestEnd({...req,statusCode:code});await h.tick();
+    await h.ping();
+    assert.equal(h.events.filter(e=>e.type==='agent:retry-wake').length,0);
+    assert.ok(h.events.some(e=>e.payload?.wake_id==='retry-id'&&e.payload.status==='submitted'));
+  }
+});
+test('Stop, navigation, reload, disconnection and conversation exhaustion revoke pending wake retry',async()=>{
+  for(const stop of [
+    h=>h.popupRequest(10,'network:stop'),
+    h=>h.navigate(10,OTHER),
+    h=>h.reload(10),
+    async h=>{h.sockets[0].fail();await h.alarm();},
+    h=>h.limitReport(10)
+  ]){
+    const h=await pendingWakeHarness();
+    await stop(h);await h.tick();await h.ping();
+    assert.equal(h.events.filter(e=>e.type==='agent:retry-wake').length,0);
+    assert.ok(h.events.some(e=>e.type==='agent:forget-wake'));
+  }
+});
+
+test('unrelated network activity before the first click ends recovery without marking identity introduced',async()=>{
+  const h=await pendingWakeHarness();
+  const req={tabId:10,requestId:'unrelated',url:'https://chatgpt.com/backend-api/f/conversation',method:'POST'};
+  h.requestStart(req);h.requestEnd({...req,statusCode:200});await h.tick();
+  await h.ping();
+  assert.equal(h.events.filter(e=>e.type==='agent:retry-wake').length,0);
+  assert.ok(h.events.some(e=>e.payload?.wake_id==='retry-id'&&e.payload.status==='rejected'));
+  assert.equal(h.data.agentsByChat[PLAIN].identityIntroduced,false);
 });

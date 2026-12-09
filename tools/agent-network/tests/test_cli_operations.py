@@ -29,7 +29,7 @@ CORE = {
     "create_note", "add_to_note", "update_subnote", "remove_from_note",
     "finalize_note", "read_note",
 }
-JOBS = {"run_job", "get_job", "cancel_job"}
+JOBS = {"run_job", "run_job_chain", "get_job", "cancel_job"}
 
 
 class CliHttpTests(unittest.TestCase):
@@ -239,7 +239,7 @@ class CliProcessTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual({t["name"] for t in catalog["tools"]},CORE|JOBS)
                         self.assertEqual({t.name for t in (await session.list_tools()).tools},CORE|{"get_job","cancel_job"})
                         self.assertEqual((await cli("schema","send-message",agent=None))["name"],"send_message")
-                        self.assertEqual(await cli("doctor",agent=None),{"ok":True,"port":port,"tools":20,"jobs_enabled":True})
+                        self.assertEqual(await cli("doctor",agent=None),{"ok":True,"port":port,"tools":21,"jobs_enabled":True})
                         self.assertEqual({x["name"] for x in await cli("list-agents")},{"local-dev","native-review"})
                         self.assertEqual(await cli("heartbeat"),{"ok":True})
                         self.assertEqual((await cli("update-task","--task","CLI work","--status","working"))["task_status"],"working")
@@ -296,6 +296,29 @@ class CliProcessTests(unittest.IsolatedAsyncioTestCase):
                         completion=await cli("get-messages")
                         self.assertEqual(len(completion),1)
                         self.assertEqual(completion[0]["task_id"],job["job_id"])
+                        await cli("ack-message","--message-id",completion[0]["message_id"])
+                        # Exercise the actual CLI dynamic named flags against
+                        # a real stdio server and check native status interop.
+                        chain=await cli("run-job-chain","--cwd",tmp,"--name","ABBA chain",
+                                        "--timeout","10","--steps",json.dumps([
+                                            {"name":"A","command":"printf A"},
+                                            {"name":"B","command":"exit 7","fail_fast":False},
+                                            {"name":"B repeat","command":"printf B"},
+                                            {"name":"A repeat","command":"printf A"}
+                                        ]))
+                        deadline=time.monotonic()+10
+                        while time.monotonic()<deadline:
+                            result=await native("get_job",agent=a,job_id=chain["job_id"])
+                            if result["status"]!="running":break
+                            await asyncio.sleep(.05)
+                        self.assertEqual(result["status"],"failed")
+                        self.assertEqual([s["status"] for s in result["steps"]],
+                                         ["succeeded","failed","succeeded","succeeded"])
+                        self.assertEqual(result["exit_code"],7)
+                        self.assertEqual(Path(result["steps"][3]["log_path"]).read_text(),"A")
+                        completion=await cli("get-messages")
+                        self.assertEqual(len(completion),1)
+                        self.assertEqual(completion[0]["task_id"],chain["job_id"])
                         await cli("ack-message","--message-id",completion[0]["message_id"])
                         err=await cli("send-message","--to","missing","--text","no",success=False)
                         self.assertIn("Recipient agent not found",err)

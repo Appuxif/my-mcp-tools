@@ -25,6 +25,18 @@ CREATE TABLE IF NOT EXISTS command_jobs (
 );
 CREATE INDEX IF NOT EXISTS command_jobs_owner ON command_jobs(agent_id,created_at);
 CREATE INDEX IF NOT EXISTS command_jobs_status ON command_jobs(status,created_at);
+CREATE TABLE IF NOT EXISTS command_job_steps (
+    job_id TEXT NOT NULL REFERENCES command_jobs(job_id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    log_path TEXT NOT NULL,
+    fail_fast INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    started_at REAL,
+    finished_at REAL,
+    exit_code INTEGER,
+    PRIMARY KEY(job_id,position)
+);
 """
 
 
@@ -42,13 +54,13 @@ class JobsMixin:
             self.verify(agent_id, token)
             return self._register_job(agent_id, job_id, name, host, log_path, timeout, created_at=created_at)
 
-    def admin_register_job(self, agent_id, job_id, name, host, log_path, timeout, *, created_at=None):
+    def admin_register_job(self, agent_id, job_id, name, host, log_path, timeout, *, created_at=None, steps=()):
         """Internal entry point for authenticated local administrative HTTP calls."""
         with self.lock:
             self._agent(agent_id)
-            return self._register_job(agent_id, job_id, name, host, log_path, timeout, created_at=created_at)
+            return self._register_job(agent_id, job_id, name, host, log_path, timeout, created_at=created_at, steps=steps)
 
-    def _register_job(self, agent_id, job_id, name, host, log_path, timeout, *, created_at=None):
+    def _register_job(self, agent_id, job_id, name, host, log_path, timeout, *, created_at=None, steps=()):
         if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("Timeout must be positive and finite")
         with self.lock:
@@ -61,7 +73,52 @@ class JobsMixin:
                 self.db.execute(
                     "INSERT INTO command_jobs(job_id,agent_id,name,host,log_path,created_at,timeout_seconds,timeout_known) VALUES(?,?,?,?,?,?,?,1)",
                     (job_id, agent_id, name, host, log_path, time.time() if created_at is None else created_at, timeout))
-                return public_job(self._job(job_id))
+                self.db.executemany(
+                    "INSERT INTO command_job_steps(job_id,position,name,log_path,fail_fast) VALUES(?,?,?,?,?)",
+                    [(job_id, i, step["name"], step["log_path"], int(step["fail_fast"]))
+                     for i, step in enumerate(steps, 1)])
+                return self._public_job(self._job(job_id))
+
+    def _public_job(self, row):
+        job = public_job(row)
+        steps = [dict(step) for step in self.db.execute(
+            "SELECT position,name,log_path,fail_fast,status,started_at,finished_at,exit_code "
+            "FROM command_job_steps WHERE job_id=? ORDER BY position", (row["job_id"],))]
+        if steps:
+            for step in steps:
+                step["fail_fast"] = bool(step["fail_fast"])
+            job["steps"] = steps
+            job["step_counts"] = {
+                "total": len(steps),
+                **{status: sum(step["status"] == status for step in steps)
+                   for status in ("queued", "running", "succeeded", "failed", "cancelled",
+                                  "timed_out", "lost", "skipped")},
+            }
+        return job
+
+    def start_job_step(self, job_id, position):
+        with self.lock, self.db:
+            if self._job(job_id)["status"] != "running":
+                raise PermissionError("Job no longer running")
+            result = self.db.execute(
+                "UPDATE command_job_steps SET status='running',started_at=? "
+                "WHERE job_id=? AND position=? AND status='queued'",
+                (time.time(), job_id, position))
+            if result.rowcount != 1:
+                raise RuntimeError("Step not queued")
+
+    def finish_job_step(self, job_id, position, status, code):
+        if status not in TERMINAL:
+            raise ValueError("Invalid step status")
+        with self.lock, self.db:
+            if self._job(job_id)["status"] != "running":
+                raise PermissionError("Job no longer running")
+            result = self.db.execute(
+                "UPDATE command_job_steps SET status=?,finished_at=?,exit_code=? "
+                "WHERE job_id=? AND position=? AND status='running'",
+                (status, time.time(), code, job_id, position))
+            if result.rowcount != 1:
+                raise RuntimeError("Step not running")
 
     def _job(self, job_id):
         row = self.db.execute("SELECT * FROM command_jobs WHERE job_id=?", (job_id,)).fetchone()
@@ -71,23 +128,35 @@ class JobsMixin:
 
     def _finish_job(self, row, status, exit_code, stamp):
         if row["status"] != "running":
-            return public_job(row)
+            return self._public_job(row)
+        # Finalize queued/running children in the same transaction as the
+        # parent and completion notification (including restart recovery).
+        self.db.execute("UPDATE command_job_steps SET status='skipped',finished_at=? WHERE job_id=? AND status='queued'",
+                        (stamp, row["job_id"]))
+        self.db.execute("UPDATE command_job_steps SET status=?,finished_at=?,exit_code=? WHERE job_id=? AND status='running'",
+                        (status if status != "succeeded" else "lost", stamp, exit_code, row["job_id"]))
         mid = str(uuid.uuid4())
         self.db.execute("UPDATE command_jobs SET status=?,finished_at=?,exit_code=?,notification_id=? WHERE job_id=?",
                         (status, stamp, exit_code, mid, row["job_id"]))
-        body = "[Agent Network job completed]\n" + json.dumps({
+        result = self._public_job(self._job(row["job_id"]))
+        payload = {
             "job_id": row["job_id"], "name": row["name"], "status": status,
             "exit_code": exit_code, "duration_seconds": round(stamp-row["created_at"], 2),
             "host": row["host"], "log_path": row["log_path"],
             "created_at": row["created_at"], "finished_at": stamp,
             "timeout_seconds": row["timeout_seconds"], "timeout_known": bool(row["timeout_known"]),
             "deadline_at": public_job(row)["deadline_at"],
-        }, ensure_ascii=False) + "\nCheck the job result and local log. Do not automatically rerun."
+        }
+        if "steps" in result:
+            payload["step_counts"] = result["step_counts"]
+            payload["failed_steps"] = [step["position"] for step in result["steps"]
+                                       if step["status"] in ("failed", "timed_out", "lost")]
+        body = "[Agent Network job completed]\n" + json.dumps(payload, ensure_ascii=False) + "\nCheck the job result and local log. Do not automatically rerun."
         # Atomic terminal transition and one durable self-addressed notification.
         # Neither changes last_mcp_activity or task_status.
         self.db.execute("INSERT INTO messages(message_id,sender_id,recipient_id,body,task_id,created_at) VALUES(?,?,?,?,?,?)",
                         (mid, row["agent_id"], row["agent_id"], body, row["job_id"], time.time()))
-        return public_job(self._job(row["job_id"]))
+        return result
 
     def finish_job(self, job_id, status, exit_code=None, *, finished_at=None):
         """Internal supervisor operation, never a remotely callable tool."""
@@ -135,7 +204,7 @@ class JobsMixin:
             size = 10
             pages = max(1, (total + size - 1) // size)
             page = min(page, pages)
-            items = [public_job(row) for row in self.db.execute(
+            items = [self._public_job(row) for row in self.db.execute(
                 "SELECT j.*, a.name AS agent_name" + source +
                 " ORDER BY (j.status='running') DESC,j.created_at DESC,j.job_id DESC LIMIT ? OFFSET ?",
                 (*args, size, (page - 1) * size))]
@@ -144,7 +213,7 @@ class JobsMixin:
 
     def jobs_for_owner(self, agent_id):
         with self.lock:
-            return [public_job(row) for row in self.db.execute(
+            return [self._public_job(row) for row in self.db.execute(
                 "SELECT * FROM command_jobs WHERE agent_id=? ORDER BY (status='running') DESC,created_at DESC LIMIT 200",
                 (agent_id,))]
 
@@ -159,4 +228,4 @@ class JobsMixin:
             row = self._job(job_id)
             if row["agent_id"] != agent_id:
                 raise PermissionError("Unknown job")
-            return public_job(row)
+            return self._public_job(row)

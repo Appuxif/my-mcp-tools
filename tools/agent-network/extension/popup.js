@@ -115,7 +115,7 @@ async function refreshJobs() {
     const list=$('jobs-list');
     const count=AgentNetworkStatus.renderActiveJobs(list,r.jobs,
       r.serverNow??Date.now()/1000,document);
-    if(!count)list.textContent='Нет выполняющихся Jobs';
+    if(!count)list.textContent='Нет активных Jobs или недавних цепочек';
   }catch{if(generation===jobsRequest&&ownAgent?.agentId===aid)$('jobs-list').textContent='Статус Jobs недоступен';}
   finally{jobsRefreshing--;}
 }

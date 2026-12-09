@@ -124,3 +124,27 @@ test('activeJobs excludes every terminal state and malformed rows',()=>{
   assert.deepEqual(activeJobs([...jobs,null,{}]),[jobs[0]]);
   assert.deepEqual(activeJobs(undefined),[]);
 });
+
+test('chain projection preserves step states and last three terminal chains, not commands or logs',()=>{
+  const jobs=[
+    {name:'Legacy active',status:'running'},
+    {name:'Legacy finished',status:'succeeded'},
+    {name:'Active chain',status:'running',steps:[
+      {position:1,name:'Build',status:'succeeded',exit_code:0,fail_fast:true,command:'SECRET_COMMAND',log_path:'PRIVATE_PATH'},
+      {position:2,name:'Lint',status:'failed',exit_code:3,fail_fast:false},
+      {position:3,name:'Tests',status:'running'},
+      {position:4,name:'Next',status:'queued'},
+    ]},
+    ...[1,4,2,3].map(n=>({name:'Finished '+n,status:'failed',finished_at:n,
+      steps:[{position:1,name:'Check',status:'failed',exit_code:1}]})),
+  ];
+  const data=summarize({agents:[{agent_id:'a',jobs}]},'a');
+  assert.deepEqual(data.jobs.map(j=>j.name),['Legacy active','Active chain','Finished 4','Finished 3','Finished 2']);
+  const steps=data.jobs[1].steps;
+  assert.equal(steps[1].exitCode,3);
+  assert.equal(steps[1].failFast,false);
+  assert.equal(JSON.stringify(data).includes('SECRET_COMMAND'),false);
+  assert.equal(JSON.stringify(data).includes('PRIVATE_PATH'),false);
+  const {stepProgress}=require('../extension/agent-status.js');
+  assert.deepEqual(stepProgress(steps),{total:4,queued:1,running:1,succeeded:1,failed:1,skipped:0,cancelled:0});
+});

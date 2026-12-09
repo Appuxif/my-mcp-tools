@@ -363,6 +363,107 @@ async function reportExhausted(message,sender) {
 }
 const chatSendLocks=new Set();
 const recentChatSends=new Map();
+// Recovery is scoped to the original live PUSH connection and document.
+// Store metadata only; the content script owns the exact inserted text.
+const pendingWakes=new Map();
+function forgetPendingWake(tabId) {
+  const pending=pendingWakes.get(Number(tabId));
+  if(!pending)return;
+  pendingWakes.delete(Number(tabId));
+  void rawTabMessage(tabId,{type:'agent:forget-wake',wakeId:pending.id}).catch(()=>{});
+}
+function wakeRequestObserved(pending) {
+  return (traffic.lastStarted?.(pending.tabId)??-Infinity)>=pending.createdAt;
+}
+async function wakeStillAuthorized(pending) {
+  if(pendingWakes.get(pending.tabId)!==pending ||
+     Date.now()-pending.createdAt>=5*60_000 ||
+     connections.get(pending.tabId)?.socket!==pending.ws ||
+     pending.ws.readyState!==WebSocket.OPEN ||
+     migratingKeys.has(pending.key) || chatExhausted(pending.key))return false;
+  const tab=await chrome.tabs.get(pending.tabId).catch(()=>null);
+  const record=(await storage())[pending.key];
+  return pendingWakes.get(pending.tabId)===pending &&
+    connections.get(pending.tabId)?.socket===pending.ws &&
+    pending.ws.readyState===WebSocket.OPEN &&
+    tab?.url===pending.url && tab.status!=='loading' && record?.active &&
+    Number(record.ownerTabId)===pending.tabId &&
+    record.agentId===pending.agentId && record.token===pending.token &&
+    !migratingKeys.has(pending.key) && !chatExhausted(pending.key,record);
+}
+async function authorizeWakeSubmit(message,sender) {
+  const pending=pendingWakes.get(Number(sender?.tab?.id));
+  if(!pending || sender.frameId!==0 || sender.url!==pending.url ||
+     message.url!==pending.url || message.wakeId!==pending.id)
+    return {allowed:false};
+  if(await messageQueues?.blocksExternal(pending.key))return {allowed:false};
+  const allowed=await wakeStillAuthorized(pending) &&
+    chatSendLocks.has(pending.key) && !wakeRequestObserved(pending) &&
+    traffic.snapshot(pending.tabId).phase==='idle';
+  return {allowed};
+}
+async function finishPendingWake(pending,submitted) {
+  if(pendingWakes.get(pending.tabId)!==pending)return;
+  forgetPendingWake(pending.tabId);
+  if(submitted) {
+    recentChatSends.set(pending.key,Date.now());
+    if(pending.introduce)await updateRecords(entries=>{
+      const current=entries[pending.key];
+      if(current?.agentId===pending.agentId && current.token===pending.token)
+        current.identityIntroduced=true;
+    });
+  }
+  if(pending.ws.readyState===WebSocket.OPEN)
+    pending.ws.send(JSON.stringify({type:'wake_result',wake_id:pending.id,
+      status:submitted?'submitted':'rejected'}));
+}
+async function handleWakeAttempt(pending,result) {
+  if(pendingWakes.get(pending.tabId)!==pending)return;
+  if(result?.code===LIMIT_REASON) {
+    await stopExhaustedChat(pending.key);
+    return;
+  }
+  // Once a real request starts, never retry it, even if ChatGPT rejects it.
+  if(result?.notSubmitted===false || result?.submitted)pending.clickAttempted=true;
+  if(wakeRequestObserved(pending) || (result?.ok&&result.submitted)) {
+    await finishPendingWake(pending,!!(pending.clickAttempted || result?.submitted));
+  } else if(!result?.retryableWake) {
+    await finishPendingWake(pending,false);
+  }
+}
+async function retryPendingWake(tabId,ws) {
+  const pending=pendingWakes.get(Number(tabId));
+  if(!pending||pending.ws!==ws||wakeInFlight.has(pending.agentId))return;
+  await guardedWake(pending.agentId,async()=>{
+    if(!await wakeStillAuthorized(pending)){
+      await finishPendingWake(pending,false);
+      return;
+    }
+    if(wakeRequestObserved(pending)){
+      await finishPendingWake(pending,!!pending.clickAttempted);
+      return;
+    }
+    if(traffic.snapshot(pending.tabId).phase!=='idle' ||
+       await messageQueues?.blocksExternal(pending.key))return;
+    // Retry the click, never reinsert the prompt or guess draft ownership.
+    try {
+      await withChatSendLock(pending.key,async()=>{
+        if(!await wakeStillAuthorized(pending))return;
+        if(wakeRequestObserved(pending)){
+          await finishPendingWake(pending,!!pending.clickAttempted);
+          return;
+        }
+        const result=await rawTabMessage(pending.tabId,{
+          type:'agent:retry-wake',wakeId:pending.id,url:pending.url,
+        });
+        await handleWakeAttempt(pending,result);
+      });
+    } catch(error) {
+      if(error.code!=='CHAT_SEND_BUSY')await finishPendingWake(pending,false);
+    }
+  });
+}
+
 async function withChatSendLock(key,action) {
   if(!key || chatSendLocks.has(key)){
     const error=Error('Другая отправка уже выполняется в этом чате');
@@ -492,6 +593,7 @@ async function probe(tabId, record) {
            activeRequests: network.activeRequests };
 }
 function disconnect(tabId) {
+  forgetPendingWake(tabId);
   const connection = connections.get(Number(tabId));
   if (!connection) return;
   connections.delete(Number(tabId));
@@ -501,6 +603,7 @@ function disconnect(tabId) {
 }
 async function ping(tabId, record, ws) {
   if (ws.readyState !== WebSocket.OPEN) return;
+  await retryPendingWake(tabId,ws);
   const s = await probe(tabId, record);
   if(ws.readyState===WebSocket.OPEN && s.state!=='exhausted')
     ws.send(JSON.stringify({ type: 'ping', state: s.state || 'unknown' }));
@@ -514,9 +617,10 @@ async function guardedWake(agentId, action) {
   finally { wakeInFlight.delete(agentId); }
 }
 async function wake(tabId, record, ws, msg) {
-  let status = 'rejected';
+  let pending=null,handled=false;
   try {
     await guardedWake(record.agentId, async () => {
+      if(pendingWakes.has(Number(tabId)))throw Error('Previous wake awaiting submission');
       const s = await probe(tabId, record);
       if (s.state !== 'idle') throw Error('chat state: ' + s.state);
       const current=(await storage())[chatKey(record.chatUrl)];
@@ -539,24 +643,26 @@ async function wake(tabId, record, ws, msg) {
       const tab = await chrome.tabs.get(Number(tabId));
       if (chatKey(tab?.url) !== chatKey(record.chatUrl) ||
           current?.agentId !== record.agentId || current?.token !== record.token ||
-          !current?.active)
+          !current?.active || connections.get(Number(tabId))?.socket!==ws ||
+          ws.readyState!==WebSocket.OPEN)
         throw Error('conversation binding changed');
+      pending={tabId:Number(tabId),key:chatKey(record.chatUrl),url:tab.url,
+        agentId:record.agentId,token:record.token,id:msg.wake_id,ws,introduce,createdAt:Date.now()};
+      pendingWakes.set(pending.tabId,pending);
       const result = await askTab(tabId, {
-        type: 'agent:send', text, url: tab.url, wakeId: msg.wake_id,
+        type: 'agent:send', text, url: tab.url, wakeId: msg.wake_id,retryWake:true,
       });
-      if (!result?.ok) throw Error(result?.error || 'Could not submit wake prompt');
-      if(introduce) await updateRecords(entries=>{
-        if(entries[chatKey(record.chatUrl)]?.agentId===record.agentId &&
-           entries[chatKey(record.chatUrl)]?.token===record.token)
-          entries[chatKey(record.chatUrl)].identityIntroduced=true;
-      });
+      await handleWakeAttempt(pending,result);
+      handled=true;
+      if(pendingWakes.get(pending.tabId)===pending && ws.readyState===WebSocket.OPEN)
+        ws.send(JSON.stringify({type:'wake_result',wake_id:pending.id,status:'waiting_send'}));
     });
-    status = 'submitted';
   } catch (error) {
+    if(pending)await finishPendingWake(pending,false);
     console.warn('Agent Network wake unavailable:', String(error));
   }
-  if (ws.readyState === WebSocket.OPEN)
-    ws.send(JSON.stringify({ type: 'wake_result', wake_id: msg.wake_id, status }));
+  if (!handled&&!pending&&ws.readyState===WebSocket.OPEN)
+    ws.send(JSON.stringify({type:'wake_result',wake_id:msg.wake_id,status:'rejected'}));
 }
 async function connect(tabId, record) {
   const key=chatKey(record.chatUrl);
@@ -639,7 +745,10 @@ async function connectOwned(tabId, record) {
   };
   ws.onclose = () => {
     if (connection.interval) clearInterval(connection.interval);
-    if (connections.get(Number(tabId))===connection) connections.delete(Number(tabId));
+    if (connections.get(Number(tabId))===connection) {
+      forgetPendingWake(tabId);
+      connections.delete(Number(tabId));
+    }
   };
   ws.onerror = () => {};
 }
@@ -2110,6 +2219,7 @@ function queueDocument(sender) {
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   (async () => {
     switch (message?.type) {
+      case 'network:authorize-wake-submit': return authorizeWakeSubmit(message,sender);
       case 'network:conversation-exhausted': return reportExhausted(message,sender);
       case 'network:chat-count-changed': return countChanged(message,sender);
       case 'queue:authorize-submit':
@@ -2303,7 +2413,10 @@ chrome.tabs.onRemoved.addListener(tabId => {
   })().catch(error=>console.warn('Agent Network tab cleanup:',String(error)));
 });
 chrome.tabs.onUpdated.addListener((tabId,changes) => {
-  if(changes.status==='loading'||changes.url)forgetLimitRequests(tabId);
+  if(changes.status==='loading'||changes.url){
+    forgetLimitRequests(tabId);
+    forgetPendingWake(tabId);
+  }
   if(changes.status==='loading'||changes.url)
     void messageQueues?.disable(tabId,'Страница изменилась — включите очередь вручную').catch(()=>{});
   if (!changes.url) return;
