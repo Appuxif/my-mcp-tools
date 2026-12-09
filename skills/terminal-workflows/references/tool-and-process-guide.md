@@ -15,7 +15,7 @@ The server is currently reachable as `terminal` through My MCP Tools hub. Discov
 
 ## Shell execution pattern
 
-`run_command` accepts `command`, optional `cwd`, `wait` and `tail`. It can return a command identifier or complete output. If a process is still running, call `get_process_status` using its actual schema, then read the incremental output and terminal exit code. The absence of stdout is not proof a command has succeeded.
+`run_command` accepts `command`, optional `cwd`, `wait` and `tail`. It can return a command identifier or complete output. For ordinary Terminal MCP processes, use `get_process_status` when needed to read incremental output and exit code. For an Agent Network Job submission, obtain the CLI wrapper response, then follow the event-driven rule below. The absence of stdout is not proof a command has succeeded.
 
 Example request (adapt paths to the project):
 
@@ -28,7 +28,17 @@ Example request (adapt paths to the project):
 }
 ```
 
-For long builds, prefer an asynchronous process plus status polling, not an unbounded shell command. If the process is no longer needed, stop the **tracked process** rather than matching a broad process-name pattern.
+For ordinary Terminal MCP processes that are not Agent Network Jobs,
+use bounded asynchronous process handling and check the tracked process
+when needed rather than blocking in an unbounded shell command.
+**Exception: supervised Agent Network Jobs launched via agent-network-cli
+must not be polled while awaiting completion.** After confirming a running Job and its ID,
+end the turn if no independent work remains and resume from the terminal
+inbox/PUSH notification. Handle an already terminal submission response immediately. `get_process_status` may check the CLI submission
+wrapper only until its response is known, not the supervised Job.
+See [the required passive waiting rule](../../agent-network/SKILL.md#required-event-driven-job-completion--do-not-poll).
+If an ordinary process is no longer needed, stop the **tracked process**
+rather than matching a broad process-name pattern.
 
 ## Multi-MCP coordination
 

@@ -568,9 +568,15 @@ When the job reaches any terminal state (`succeeded`, `failed`, `cancelled`,
 are written in a single SQLite transaction. The existing PUSH adapter wakes
 the owner under its normal inactivity, cooldown and idle-state rules.
 No worker heartbeat changes the agent's MCP activity or main task status.
-After a wake, read and ACK the completion message, call `get_job` with its ID,
-and inspect the local log. A launch whose CLI reply was lost must not be
-blindly replayed: check the dashboard first. Cancellation is a request,
+After confirmed submission of a running Job, the agent should end its turn
+when no independent work remains and wait passively for the terminal
+notification. Handle an already terminal response immediately.
+Do not keep the turn alive by polling status, logs or the inbox.
+After the completion wake, read and ACK the message, call `get_job` with
+its ID, and inspect the local log. Without PUSH, the notification remains
+in the inbox for up to the normal 24-hour message TTL; inspect the known
+Job ID once if the notification is missing. A launch whose CLI reply was
+lost must not be blindly replayed: check the dashboard first. Cancellation is a request,
 not proof of completion; wait for the terminal result.
 
 The Basic-protected Dashboard shows compact active/total Jobs counts and
