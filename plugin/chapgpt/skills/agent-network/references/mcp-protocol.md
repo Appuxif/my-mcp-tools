@@ -58,8 +58,12 @@ Local command submission uses the operator-authorized `agent-network-cli`
 through Terminal MCP, not native MCP. See [the Jobs workflow](../SKILL.md#long-running-local-commands--jobs)
 for centralized operator configuration, agent ID, finite timeouts,
 argument templates, and ordered Job chains. The normal inbox/PUSH notification
-applies to all terminal outcomes. The two optional native status/cancel
-tools require trusted stdio and the local Jobs flag. The CLI uses the
+applies to all terminal outcomes. After a confirmed running Job submission,
+the agent must end its turn if no independent work remains, rather than
+poll status or logs. Handle an already terminal response immediately. Resume on the terminal inbox notification; one-off
+status checks are for explicit requests, cancellation, or diagnostics.
+See [the required passive waiting rule](../SKILL.md#required-event-driven-job-completion--do-not-poll).
+The two optional native status/cancel tools require trusted stdio and the local Jobs flag. The CLI uses the
 existing Basic-authenticated loopback HTTP admin API, not HTTP MCP.
 The trusted workstation MVP explicitly accepts the risk of local port
 impersonation during server downtime; no additional authentication protocol.
@@ -252,7 +256,7 @@ does **not** let agents read one another's summaries.
 - On timeout, retry with **exactly the same payload and `client_message_id`** to avoid duplicate delivery.
 - An empty `get_messages` result means there are no unread messages for your identity at that instant.
 - When a message appears again, check its `message_id` and `task_id`; do not repeat irreversible work.
-- Do not start an infinite polling loop after your model's active execution has already ended.
+- Do not keep the model's active turn open with a polling loop. For running Agent Network Jobs, apply the passive waiting rule.
 
 ## Presence and retention
 

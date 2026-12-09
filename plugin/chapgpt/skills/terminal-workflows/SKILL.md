@@ -3,7 +3,7 @@ name: terminal-workflows
 description: Safely inspect and modify local files, run commands and tests, manage bounded processes, and automate project workflows through Terminal MCP on Ubuntu/macOS. Use for repository work, shell scripts, Python builds/tests, process inspection, Blender headless tasks, and diagnostics, while preserving existing user files and sessions.
 compatibility: My MCP Tools hub connected to a Terminal MCP server; Linux/macOS command details depend on host.
 metadata:
-  version: "1.0.12"
+  version: "1.0.13"
 ---
 
 # Terminal workflows
@@ -21,7 +21,7 @@ Act as a cautious senior engineer operating in the user's existing environment. 
 
 - For exact file changes, prefer `write_file` (new files), `replace_file_content` (small edits) or deliberate shell scripts with explicit paths, quoting and limited scope.
 - Set `cwd` on `run_command` whenever possible. Avoid relying on ambient shell state, unexplained relative paths or a different session's environment.
-- Use bounded wait times; retrieve long-running status with `get_process_status`. `run_command` can return a process ID before completion: **starting is not finishing**.
+- Use bounded wait times for ordinary Terminal MCP processes and check their status with `get_process_status` when needed. **Starting is not finishing.** For supervised Agent Network Jobs, confirm the CLI submission, then follow the passive waiting rule below instead of polling.
 - Prefer targeted validation: `python -m py_compile`, unit tests, lint, `git diff --check`, configuration parser, build artifact inspection, etc. Report actual exit code and meaningful failures.
 - Don't run `sudo`, external install scripts, network listeners, destructive file deletions or permission changes without clearly established need and user authorization.
 - Protect existing user terminal state. `read_user_terminal` and `send_user_terminal_input` interact with a **live user shell/program**; use only when the task explicitly requires it, after inspecting its foreground state.
@@ -104,11 +104,28 @@ returns JSON promptly, and the usual inbox/PUSH mechanism delivers the
 terminal outcome. Never include raw tokens or admin credentials in
 commands or logs. See [Agent Network Jobs](../agent-network/SKILL.md#long-running-local-commands--jobs)
 for exact invocation, authorization, status and cancellation. Do not
-use this workflow to bypass a denied operation. Do not poll for Job
-completion if a working PUSH adapter is available. On timeout, inspect
-status and logs on wake before retrying. For independently authorized
-ordinary commands without Jobs, use bounded `run_command` and
-`get_process_status`; do not promise unattended continuation.
+use this workflow to bypass a denied operation.
+
+**Required after confirmed Job submission:** once the CLI returns a
+`job_id`, the server owns the execution. Record the ID and status. Handle
+an already terminal response immediately. For a running Job, leave the
+task unfinished, do only independent useful work, and end the turn when
+waiting for the result. Wait passively for the terminal inbox/PUSH notification. Never hold
+the turn open with repeated `get-job`, native `get_job`,
+`get_process_status`, sleeps, log tails or inbox polling. A bounded check
+of the short submission wrapper is allowed only until its response is
+known. Status checks after submission are for explicit user requests,
+cancellation or concrete troubleshooting. On terminal wake, read/ACK
+the notification and inspect final status and logs before continuing.
+If PUSH is unavailable, report that automatic model resumption is not
+guaranteed. Retrieve the notification at the next interaction within its
+24-hour TTL (or inspect the known Job once if missing) rather than
+starting a polling loop. See the
+[required passive waiting rule](../agent-network/SKILL.md#required-event-driven-job-completion--do-not-poll).
+
+For independently authorized ordinary commands without Agent Network
+Jobs, use bounded `run_command` and `get_process_status`; do not promise
+unattended continuation.
 
 **Chain long commands into one Job:** submit ordered named steps with
 `run-job-chain --steps` (JSON array), even for a single command. Use one
