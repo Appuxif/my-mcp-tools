@@ -2812,6 +2812,12 @@ test('visible exhaustion reported from another tab stops the owner; fresh migrat
   assert.equal((await h.limitReport(11)).stopped,true);
   assert.equal(h.data.agentsByChat[PLAIN].active,false);
   assert.equal(h.sockets[0].closed,true);
+  const catalog=await h.popupRequest(12,'network:available-agents');
+  assert.equal(catalog.ok,true,catalog.error);
+  const stopped=catalog.items.find(agent=>agent.agentId===id);
+  assert.ok(stopped,'stopped agent remains selectable in a new chat');
+  assert.equal(stopped.active,false);
+  assert.equal(stopped.chatUrl,PLAIN);
   const preview=await h.popupRequest(12,'network:migration-preview',{name:'Same-Agent'});
   const moved=await h.popupRequest(12,'network:migrate',{
     agentId:preview.agentId,fromChatUrl:preview.fromChatUrl,expectedDestination:preview.toChatUrl

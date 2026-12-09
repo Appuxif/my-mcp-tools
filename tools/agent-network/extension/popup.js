@@ -10,7 +10,7 @@ let selectedTeams=[];
 let availableTeams=[];
 const show = text => { $('status').textContent = text; };
 const nameKey = name => name.trim().toLocaleLowerCase();
-// Datalist values must be unique even if stale local records share a name.
+// Selection values must be unique even if stale local records share a name.
 const agentOption = agent => knownAgents.filter(a=>a.name===agent.name).length>1
   ? agent.name+' ['+agent.agentId+']' : agent.name;
 const chosenAgent = () => knownAgents.find(a=>agentOption(a)===$('name').value.trim());
@@ -71,6 +71,9 @@ function fillExisting() {
   if (ownAgent) return;
   cancelPreview();
   const candidate=chosenAgent();
+  for (const button of $('known-agents').children) {
+    if (button.value) button.ariaPressed=String(!!candidate && button.value===agentOption(candidate));
+  }
   if (candidate) {
     for(const field of ['role','purpose','description']) $(field).value=candidate[field]||'';
     for(const field of ['role','purpose','description']) $(field).disabled=true;
@@ -88,11 +91,33 @@ function updateOptions(items) {
   knownAgents=Array.isArray(items)?items:[];
   const data=$('known-agents');
   data.replaceChildren();
+  data.hidden=!!ownAgent;
   for(const agent of knownAgents) {
-    const option=document.createElement('option');
+    const option=document.createElement('button');
+    option.type='button';
+    option.className='agent-choice';
     option.value=agentOption(agent);
-    option.label=agent.role||agent.name;
+    option.ariaPressed=String(option.value===$('name').value.trim());
+    const title=document.createElement('span');
+    title.className='agent-choice-name';
+    title.textContent=option.value;
+    const detail=document.createElement('small');
+    detail.textContent=[agent.role,
+      agent.chatUrl?(agent.active?'Привязан · включён':'Привязан · остановлен'):
+        (agent.kind==='chatgpt'?'Агент сервера':agent.kind||'Агент сервера')].filter(Boolean).join(' · ');
+    option.append(title,detail);
+    option.addEventListener('click',()=>{
+      if(ownAgent || !knownAgents.includes(agent))return;
+      $('name').value=agentOption(agent);
+      fillExisting();
+    });
     data.append(option);
+  }
+  if(!knownAgents.length) {
+    const empty=document.createElement('div');
+    empty.className='agent-picker-empty';
+    empty.textContent='Нет доступных агентов. Обнови список или проверь подключение к серверу.';
+    data.append(empty);
   }
 }
 
@@ -163,10 +188,10 @@ async function refresh() {
     if(list.removedCurrent) return refresh(); // DB deletion invalidated this chat's old binding.
     updateOptions(list.items);
     $('catalog-info').textContent=list.synced
-      ? '✓ Список синхронизирован с сервером.'
+      ? '✓ Список синхронизирован с сервером · '+knownAgents.length+' агентов.'
       : list.syncError
         ? 'Не удалось синхронизировать каталог: '+list.syncError
-        : 'Каталог сервера доступен после подключения admin-token.';
+        : 'Локально доступно: '+knownAgents.length+'. Каталог сервера доступен после подключения admin-token.';
     if (s.entry) {
       for (const field of fields) $(field).value = s.entry[field] || '';
       for(const field of ['role','purpose','description']) $(field).disabled=false;

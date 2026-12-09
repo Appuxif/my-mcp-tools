@@ -279,7 +279,7 @@ test('Confirm transfers selected existing agent without creating a new one',asyn
   assert.match(ui.el('status').textContent,/перенесён/);
 });
 
-test('duplicate local names have distinct datalist values and migrate by agent ID',async()=>{
+test('duplicate local names have distinct selection values and migrate by agent ID',async()=>{
   const stale={...EXISTING,agentId:'deleted-uuid',role:'Obsolete',
                chatUrl:'https://chatgpt.com/c/deleted'};
   const ui=createPopup({agents:[stale,EXISTING]});
@@ -581,4 +581,33 @@ test('popup shows separate running job cards and removes completed jobs on refre
   await p.click('jobs-refresh');
   assert.equal(list.children.length,0);
   assert.equal(list.textContent,'Нет активных Jobs или недавних цепочек');
+});
+
+test('explicit picker selects a stopped agent without native datalist or typing',async()=>{
+  const agent={...EXISTING,active:false,stopReason:'conversation_too_large'};
+  const ui=createPopup({agents:[agent]});
+  await ui.ready();
+  const list=ui.el('known-agents');
+  assert.equal(list.hidden,false);
+  assert.equal(list.children.length,1);
+  assert.match(list.children[0].textContent,/остановлен/);
+  assert.equal(list.children[0].ariaPressed,'false');
+  list.children[0].listeners.click();
+  assert.equal(ui.el('name').value,agent.name);
+  assert.equal(ui.el('role').value,agent.role);
+  assert.equal(list.children[0].ariaPressed,'true');
+  await ui.click('start');
+  assert.equal(ui.el('migration-confirm').hidden,false);
+  assert.equal(ui.messages.find(m=>m.type==='network:migration-preview').agentId,agent.agentId);
+  assert.equal(ui.messages.some(m=>m.type==='network:migrate'),false);
+});
+
+test('explicit picker distinguishes empty catalog and hides choices in bound chat',async()=>{
+  const empty=createPopup({agents:[]});
+  await empty.ready();
+  assert.match(empty.el('known-agents').textContent,/Нет доступных агентов/);
+  assert.match(empty.el('catalog-info').textContent,/0/);
+  const bound=createPopup({registered:true});
+  await bound.ready();
+  assert.equal(bound.el('known-agents').hidden,true);
 });
