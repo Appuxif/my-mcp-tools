@@ -82,11 +82,11 @@
       button.setAttribute('aria-current', String(peer.peer_id === state.peerId));
       button.title = peer.peer_name;
       const top = append(button, 'div', 'chat-peer-top');
-      append(top, 'span', 'chat-peer-name', peer.peer_name);
+      append(top, 'span', 'chat-peer-name', (peer.peer_kind==='group'?'💬 ':'')+peer.peer_name);
       append(top, 'span', 'chat-peer-time', ago(peer.last_message_at));
       const bottom = append(button, 'div', 'chat-peer-bottom');
       append(bottom,'span','',
-        peer.message_count + ' сообщ.' + (peer.peer_kind ? ' · ' + peer.peer_kind : ''));
+        peer.message_count + ' сообщ.' + (peer.peer_kind==='group'?' · '+peer.member_count+' участн.':peer.peer_kind ? ' · ' + peer.peer_kind : ''));
       if (peer.pending_for_agent) {
         append(bottom, 'span', 'chat-peer-queue',
           '↙ ' + peer.pending_for_agent + ' в очереди');
@@ -112,8 +112,12 @@
     const footer = append(article, 'div', 'chat-message-footer');
     const status = append(
       footer, 'span', 'chat-delivery ' + (message.status || 'unknown'),
+      outgoing && message.delivery_counts ? (message.delivery_counts.total ?
+        message.delivery_counts.acknowledged+'/'+message.delivery_counts.total+' получили'+
+        (message.delivery_counts.withdrawn?' · '+message.delivery_counts.withdrawn+' снято с доставки':'') :
+        'Нет получателей') :
       message.status === 'acknowledged' ? '✓ Получено' :
-      message.status === 'pending' ? '◷ В очереди' : 'Статус неизвестен'
+      message.status === 'pending' ? '◷ В очереди' : message.status==='history'?'История':'Статус неизвестен'
     );
     if (message.acknowledged_at && message.status === 'acknowledged') {
       status.title = 'Подтверждено: ' + fmtTime(message.acknowledged_at);

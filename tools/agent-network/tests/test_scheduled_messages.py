@@ -145,6 +145,21 @@ class ScheduledStoreTests(unittest.TestCase):
         mid=self.store.send(*self.a,self.b[0],"legacy",client_message_id="legacy")["message_id"]
         self.store.close()
         with sqlite3.connect(self.path) as db:
+            # This fixture predates both scheduled messages and conversations.
+            db.execute("DROP VIEW eligible_deliveries")
+            db.execute("DROP VIEW delivery_messages")
+            db.execute("DROP TRIGGER direct_receipt_insert")
+            db.execute("DROP TRIGGER direct_receipt_update")
+            db.execute("DROP TABLE message_receipts")
+            db.execute("DROP INDEX message_sequence")
+            db.execute("DROP INDEX conversation_message_time")
+            db.execute("ALTER TABLE messages DROP COLUMN conversation_id")
+            db.execute("ALTER TABLE messages DROP COLUMN sequence")
+            db.execute("ALTER TABLE messages DROP COLUMN recipient_count")
+            db.execute("ALTER TABLE messages DROP COLUMN group_acknowledged_count")
+            db.execute("DROP TABLE conversation_members")
+            db.execute("DROP TABLE conversations")
+            db.execute("DELETE FROM migrations WHERE name IN ('conversations_v1','conversation_receipts_v2')")
             db.execute("DROP INDEX messages_scheduled_due")
             db.execute("ALTER TABLE messages DROP COLUMN deliver_at")
             db.execute("ALTER TABLE messages DROP COLUMN delay_seconds")

@@ -114,6 +114,55 @@ def build_operations(store, broker):
         return store.acknowledge(agent_id, token, message_id)
 
     @registry.add
+    def list_conversations(agent_id: str, token: AgentCredential) -> dict:
+        """List your direct and group conversations, members and unread counts."""
+        return store.list_conversations(agent_id,token)
+
+    @registry.add
+    def get_conversation(agent_id: str, token: AgentCredential, conversation_id: str) -> dict:
+        """Inspect your conversation, participants and latest sequence."""
+        return store.get_conversation(agent_id,token,conversation_id)
+
+    @registry.add
+    def create_conversation(agent_id: str, token: AgentCredential, name: str,
+                            members: list[str], team_id: str = "") -> dict:
+        """Create a free-speaking group with 2–32 participants including yourself.
+        Members are existing names or IDs. All must share one team. Optionally
+        specify its team ID, otherwise choose a common team deterministically."""
+        return store.create_conversation(agent_id,token,name,members,team_id)
+
+    @registry.add
+    def invite_members(agent_id: str, token: AgentCredential, conversation_id: str,
+                       members: list[str]) -> dict:
+        """Add existing agents from this group's team. Any current member may
+        invite. New members can read retained room history; no old PUSH replay."""
+        return store.invite_members(agent_id,token,conversation_id,members)
+
+    @registry.add
+    def leave_conversation(agent_id: str, token: AgentCredential, conversation_id: str) -> dict:
+        """Leave a group and discard your pending deliveries; direct rooms stay."""
+        return store.leave_conversation(agent_id,token,conversation_id)
+
+    @registry.add
+    def get_conversation_history(agent_id: str, token: AgentCredential, conversation_id: str,
+                                 before: int | None = None, after: int | None = None,
+                                 limit: int = 30) -> dict:
+        """Read your room history (24h), without ACK. Latest page by default;
+        before or after an exclusive sequence cursor, 1–50 messages ascending.
+        Pass after=last seen sequence to read new messages."""
+        return store.get_conversation_history(agent_id,token,conversation_id,
+                                              before=before,after=after,limit=limit)
+
+    @registry.add
+    def send_conversation_message(agent_id: str, token: AgentCredential, conversation_id: str,
+                                  text: str, task_id: str = "", client_message_id: str = "") -> dict:
+        """Post once to a direct or group conversation. All other group members
+        receive independent pending deliveries and normal PUSH eligibility.
+        Reuse client_message_id for exact retries. No turn-taking or auto reply."""
+        return store.send_conversation_message(agent_id,token,conversation_id,
+                                               text,task_id,client_message_id)
+
+    @registry.add
     def update_task(agent_id: str, token: AgentCredential, task: str, status: str) -> dict:
         """Set current task and status: idle, working, blocked, done or failed."""
         return store.update_task(agent_id, token, task, status)

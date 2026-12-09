@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .mcp_debug import is_secret_field, redact
 from .jobs import JobsMixin, SCHEMA as JOB_SCHEMA
+from .conversations import ConversationsMixin
 
 
 
@@ -69,7 +70,13 @@ def public_agent(row: sqlite3.Row, *, present: bool = False, active_window: floa
     return data
 
 
-class Store(JobsMixin):
+class Store(JobsMixin, ConversationsMixin):
+    message_ttl_seconds = MESSAGE_TTL_SECONDS
+
+    @staticmethod
+    def _conversation_now():
+        return now()
+
     def __init__(self, path: str | Path):
         path = str(path)
         if path != ":memory:":
@@ -293,6 +300,7 @@ class Store(JobsMixin):
                 self.db.execute(
                     "ALTER TABLE tool_calls ADD COLUMN arguments_truncated INTEGER NOT NULL DEFAULT 0"
                 )
+        self._init_conversations()
         # Enable incremental compaction on new and existing file-backed DBs.
         # Existing databases need a one-time VACUUM to change auto_vacuum mode.
         if path != ":memory:":
@@ -345,6 +353,7 @@ class Store(JobsMixin):
         with self.lock, self.db:
             self._agent(agent_id)
             self._set_teams(agent_id, names)
+            self._reconcile_group_memberships(agent_id)
             self.db.execute(
                 "UPDATE agents SET updated_at=? WHERE agent_id=?", (now(), agent_id)
             )
@@ -447,6 +456,7 @@ class Store(JobsMixin):
                 "DELETE FROM messages WHERE sender_id=? OR recipient_id=?",
                 (agent_id, agent_id)
             ).rowcount
+            self._remove_agent_rooms(agent_id)
             channels = self.db.execute(
                 "DELETE FROM channels WHERE agent_id=?", (agent_id,)
             ).rowcount
@@ -501,7 +511,7 @@ class Store(JobsMixin):
             pending = {
                 row["recipient_id"]: row["total"]
                 for row in self.db.execute(
-                    "SELECT recipient_id, count(*) AS total FROM messages "
+                    "SELECT recipient_id, count(*) AS total FROM delivery_messages "
                     "WHERE status='pending' AND created_at>? GROUP BY recipient_id",
                     (cutoff,)
                 )
@@ -522,19 +532,17 @@ class Store(JobsMixin):
                 " count(*) AS recent_count,"
                 " sum(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending_count,"
                 " max(created_at) AS last_message_at "
-                "FROM messages WHERE status IN ('pending','acknowledged') AND created_at>? "
+                "FROM delivery_messages WHERE status IN ('pending','acknowledged') AND created_at>? "
                 "GROUP BY sender_id,recipient_id "
                 "ORDER BY last_message_at DESC LIMIT 100",
                 (cutoff,)
             )]
             recent = self.message_history(page=1)["items"]
             totals = self.db.execute(
-                "SELECT count(*) AS all_messages,"
-                " sum(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending_messages,"
-                " count(*) AS messages_24h "
-                "FROM messages WHERE status IN ('pending','acknowledged') AND created_at>?",
-                (cutoff,)
+                "SELECT count(*) AS all_messages FROM messages WHERE "
+                "status IN ('pending','acknowledged','group') AND created_at>?", (cutoff,)
             ).fetchone()
+            pending_total = sum(pending.values())
             return {
                 "agents": agents, "teams": self.team_list(),
                 "channels": channels,
@@ -544,8 +552,8 @@ class Store(JobsMixin):
                     "agents_total": len(agents),
                     "agents_online": sum(a["online"] for a in agents),
                     "agents_working": sum(a["task_status"] == "working" for a in agents),
-                    "pending_messages": totals["pending_messages"] or 0,
-                    "messages_24h": totals["messages_24h"] or 0,
+                    "pending_messages": pending_total,
+                    "messages_24h": totals["all_messages"] or 0,
                     "messages_total": totals["all_messages"] or 0,
                     "channels_connected": len(channels),
                 },
@@ -564,11 +572,8 @@ class Store(JobsMixin):
             result = self._public(own, present=agent_id in (present_ids or set()))
             result["jobs"] = self.jobs_for_owner(agent_id)
             result["pending_messages"] = self.db.execute(
-                "SELECT count(*) FROM messages WHERE recipient_id=? "
-                "AND status='pending' AND created_at>? "
-                "AND EXISTS (SELECT 1 FROM agent_teams src "
-                "JOIN agent_teams dst ON src.team_id=dst.team_id "
-                "WHERE src.agent_id=messages.sender_id AND dst.agent_id=messages.recipient_id)",
+                 "SELECT count(*) FROM eligible_deliveries WHERE recipient_id=? "
+                "AND status='pending' AND created_at>?",
                 (agent_id, cutoff),
             ).fetchone()[0]
             edge_rows = self.db.execute(
@@ -628,6 +633,7 @@ class Store(JobsMixin):
                 "agents": [result, *names],
                 "channels": channels, "edges": edges, "edgesTruncated": truncated,
                 "recent": recent, "server": {"now": now()},
+                "group_activity": self._group_hud_activity(agent_id,cutoff),
             }
 
     @staticmethod
@@ -771,17 +777,17 @@ class Store(JobsMixin):
         with self.lock:
             cutoff = now() - MESSAGE_TTL_SECONDS
             total = self.db.execute(
-                "SELECT count(*) FROM messages WHERE status IN ('pending','acknowledged') AND created_at>?",
+                "SELECT count(*) FROM delivery_messages WHERE status IN ('pending','acknowledged') AND created_at>?",
                 (cutoff,)
             ).fetchone()[0]
             rows = self.db.execute(
                 "SELECT m.message_id, m.sender_id, s.name AS sender_name,"
                 " m.recipient_id, r.name AS recipient_name, m.created_at,"
-                " m.acknowledged_at,m.status "
-                "FROM messages m JOIN agents s ON s.agent_id=m.sender_id "
+                " m.acknowledged_at,m.status,m.conversation_id,m.conversation_kind,m.conversation_name "
+                "FROM delivery_messages m JOIN agents s ON s.agent_id=m.sender_id "
                 "JOIN agents r ON r.agent_id=m.recipient_id "
                 "WHERE m.status IN ('pending','acknowledged') AND m.created_at>? "
-                "ORDER BY m.created_at DESC,m.rowid DESC LIMIT ? OFFSET ?",
+                "ORDER BY m.created_at DESC,m.rowid DESC,m.recipient_id LIMIT ? OFFSET ?",
                 (cutoff, page_size, (page-1)*page_size)
             ).fetchall()
             return {
@@ -823,8 +829,9 @@ class Store(JobsMixin):
                 """,
                 (agent_id, agent_id, agent_id, cutoff, agent_id),
             ).fetchall()
-            return {"agent_id": agent_id, "agent_name": owner["name"],
-                    "items": [dict(row) for row in peers]}
+            items=[dict(row) for row in peers]+self._group_peer_rows(agent_id,admin=True)
+            items.sort(key=lambda r:(-r["last_message_at"],r["peer_name"]))
+            return {"agent_id": agent_id, "agent_name": owner["name"], "items":items}
 
     def conversation_messages(
         self, agent_id: str, peer_id: str, *,
@@ -841,6 +848,9 @@ class Store(JobsMixin):
         cutoff = now() - MESSAGE_TTL_SECONDS
         with self.lock:
             owner = self._agent(agent_id)
+            if self.db.execute("SELECT 1 FROM conversations WHERE conversation_id=? AND kind='group'",
+                               (peer_id,)).fetchone():
+                return self._group_peer_history(agent_id,peer_id,before=before,limit=limit,admin=True)
             peer = self._agent(peer_id)
             pair_args = (agent_id, peer_id, peer_id, agent_id)
             pair_filter = ("((m.sender_id=? AND m.recipient_id=?) OR "
@@ -891,8 +901,10 @@ class Store(JobsMixin):
         with self.lock:
             self.verify(agent_id, token)
             data = self.conversations(agent_id)
-            data["items"] = [p for p in data["items"]
-                             if self._shared(agent_id, p["peer_id"])]
+            direct = [p for p in data["items"]
+                      if p["peer_kind"]!="group" and self._shared(agent_id,p["peer_id"])]
+            data["items"] = sorted(direct+self._group_peer_rows(agent_id),
+                                   key=lambda p:(-p["last_message_at"],p["peer_name"]))
             return data
 
     def agent_conversation_messages(
@@ -906,6 +918,9 @@ class Store(JobsMixin):
         """
         with self.lock:
             self.verify(agent_id, token)
+            if self.db.execute("SELECT 1 FROM conversations WHERE conversation_id=? AND kind='group'",
+                               (peer_id,)).fetchone():
+                return self._group_peer_history(agent_id,peer_id,before=before,limit=limit)
             if not self._shared(agent_id,peer_id):
                 raise ValueError("Conversation not found")
             if not self.db.execute(
@@ -1434,10 +1449,14 @@ class Store(JobsMixin):
         """Atomically activate due rows. No message copies, no agent activity."""
         stamp = now() if at is None else at
         with self.lock, self.db:
-            return self.db.execute(
-                "UPDATE messages SET status='pending', created_at=deliver_at "
-                "WHERE status='scheduled' AND deliver_at<=? AND deliver_at>?",
-                (stamp, stamp-MESSAGE_TTL_SECONDS)).rowcount
+            rows=self.db.execute(
+                "UPDATE messages SET status='pending',created_at=deliver_at "
+                "WHERE status='scheduled' AND deliver_at<=? AND deliver_at>? "
+                "RETURNING message_id,deliver_at,rowid",
+                (stamp,stamp-MESSAGE_TTL_SECONDS)).fetchall()
+            for row in sorted(rows,key=lambda r:(r["deliver_at"],r["rowid"])):
+                self._attach_direct_message(row["message_id"])
+            return len(rows)
 
     @staticmethod
     def _send_result(row, duplicate):
@@ -1449,51 +1468,54 @@ class Store(JobsMixin):
     def send(self, sender_id: str, token: AgentCredential, to: str, body: str,
              task_id: str = "", client_message_id: str = "",
              source: str = "mcp", *, delay_seconds=None, deliver_at=None) -> dict:
-        self._activity(sender_id, token, polled=False, source=source)
-        body = body.strip()
-        if not body or len(body) > 16000 or len(task_id) > 128 or len(client_message_id) > 128:
-            raise ValueError("Invalid message length or identifier")
-        delay, absolute = self._schedule_spec(delay_seconds, deliver_at)
-        self.promote_scheduled()
-        with self.lock, self.db:
-            stamp = now()
-            self.db.execute(
-                "DELETE FROM messages WHERE (status='scheduled' AND deliver_at<=?1) OR (status!='scheduled' AND created_at<=?1)",
-                (stamp - MESSAGE_TTL_SECONDS,))
-            recipient = self.resolve(to)
-            if client_message_id:
-                existing = self.db.execute(
-                    "SELECT * FROM messages WHERE sender_id=? AND client_message_id=?",
-                    (sender_id, client_message_id)).fetchone()
-                if existing:
-                    # Relative-delay retries keep the original absolute deadline.
-                    same_schedule = (existing["delay_seconds"] == delay and
-                        (delay is not None or existing["deliver_at"] == absolute))
-                    if (existing["recipient_id"] != recipient["agent_id"] or
-                        existing["body"] != body or existing["task_id"] != task_id or
-                        not same_schedule):
-                        raise ValueError("Idempotency key reused with different message")
-                    self._check_shared(sender_id, recipient["agent_id"], source=source)
-                    return self._send_result(existing, True)
-            self._check_shared(sender_id, recipient["agent_id"], source=source)
-            due = stamp + delay if delay is not None else absolute
-            if due is not None:
-                if not stamp < due <= stamp + MAX_SCHEDULE_DELAY:
-                    raise ValueError("Delivery must be in the future, at most 30 days away")
-                count = self.db.execute(
-                    "SELECT count(*) FROM messages WHERE sender_id=? AND status='scheduled'",
-                    (sender_id,)).fetchone()[0]
-                if count >= MAX_SCHEDULED_PER_SENDER:
-                    raise ValueError("At most 100 scheduled messages per sender")
-            message_id = opaque_id()
-            self.db.execute(
-                "INSERT INTO messages(message_id,sender_id,recipient_id,body,task_id,client_message_id,"
-                "created_at,status,deliver_at,delay_seconds) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (message_id, sender_id, recipient["agent_id"], body, task_id,
-                 client_message_id or None, stamp, "scheduled" if due is not None else "pending",
-                 due, delay))
-            return self._send_result(self.db.execute(
-                "SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone(), False)
+        with self.lock:
+            self._activity(sender_id, token, polled=False, source=source)
+            body = body.strip()
+            if not body or len(body) > 16000 or len(task_id) > 128 or len(client_message_id) > 128:
+                raise ValueError("Invalid message length or identifier")
+            delay, absolute = self._schedule_spec(delay_seconds, deliver_at)
+            self.promote_scheduled()
+            with self.db:
+                stamp = now()
+                self.db.execute(
+                    "DELETE FROM messages WHERE (status='scheduled' AND deliver_at<=?1) OR (status!='scheduled' AND created_at<=?1)",
+                    (stamp - MESSAGE_TTL_SECONDS,))
+                recipient = self.resolve(to)
+                if client_message_id:
+                    existing = self.db.execute(
+                        "SELECT * FROM messages WHERE sender_id=? AND client_message_id=?",
+                        (sender_id, client_message_id)).fetchone()
+                    if existing:
+                        # Relative-delay retries keep the original absolute deadline.
+                        same_schedule = (existing["delay_seconds"] == delay and
+                            (delay is not None or existing["deliver_at"] == absolute))
+                        if (existing["status"] == "group" or
+                            existing["recipient_id"] != recipient["agent_id"] or
+                            existing["body"] != body or existing["task_id"] != task_id or
+                            not same_schedule):
+                            raise ValueError("Idempotency key reused with different message")
+                        self._check_shared(sender_id, recipient["agent_id"], source=source)
+                        return self._send_result(existing, True)
+                self._check_shared(sender_id, recipient["agent_id"], source=source)
+                due = stamp + delay if delay is not None else absolute
+                if due is not None:
+                    if not stamp < due <= stamp + MAX_SCHEDULE_DELAY:
+                        raise ValueError("Delivery must be in the future, at most 30 days away")
+                    count = self.db.execute(
+                        "SELECT count(*) FROM messages WHERE sender_id=? AND status='scheduled'",
+                        (sender_id,)).fetchone()[0]
+                    if count >= MAX_SCHEDULED_PER_SENDER:
+                        raise ValueError("At most 100 scheduled messages per sender")
+                message_id = opaque_id()
+                self.db.execute(
+                    "INSERT INTO messages(message_id,sender_id,recipient_id,body,task_id,client_message_id,"
+                    "created_at,status,deliver_at,delay_seconds) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (message_id, sender_id, recipient["agent_id"], body, task_id,
+                     client_message_id or None, stamp, "scheduled" if due is not None else "pending",
+                     due, delay))
+                self._attach_direct_message(message_id)
+                return self._send_result(self.db.execute(
+                    "SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone(), False)
 
     def list_scheduled_messages(self, agent_id, token):
         self._activity(agent_id, token, polled=False, source="mcp")
@@ -1539,37 +1561,51 @@ class Store(JobsMixin):
               source: str = "mcp") -> list[dict]:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be 1..100")
-        self._activity(agent_id, token, polled=True, source=source)
-        self.promote_scheduled()
         with self.lock:
+            self._activity(agent_id, token, polled=True, source=source)
+            self.promote_scheduled()
             rows = self.db.execute(
-                "SELECT m.*, a.name AS sender_name FROM messages m "
+                "SELECT m.*, a.name AS sender_name FROM eligible_deliveries m "
                 "JOIN agents a ON a.agent_id=m.sender_id "
                 "WHERE m.recipient_id=? AND m.status='pending' AND m.created_at > ? "
-                "AND EXISTS (SELECT 1 FROM agent_teams src "
-                "JOIN agent_teams dst ON src.team_id=dst.team_id "
-                "WHERE src.agent_id=m.sender_id AND dst.agent_id=m.recipient_id) "
-                "ORDER BY m.created_at,m.message_id LIMIT ?",
+                "ORDER BY m.created_at,CASE WHEN m.conversation_kind='group' THEN m.sequence ELSE 0 END,m.message_id LIMIT ?",
                 (agent_id, now() - MESSAGE_TTL_SECONDS, limit)).fetchall()
-            return [dict(x) for x in rows]
+            items=[]
+            for row in rows:
+                item=dict(row)
+                item.pop("rowid",None)
+                if item["conversation_kind"]=="direct":
+                    for field in ("conversation_id","conversation_kind","conversation_name","sequence"):
+                        item.pop(field,None)
+                items.append(item)
+            return items
 
     def acknowledge(self, agent_id: str, token: AgentCredential, message_id: str,
                     source: str = "mcp") -> dict:
-        self._activity(agent_id, token, polled=False, source=source)
-        with self.lock, self.db:
-            self.db.execute(
-                "DELETE FROM messages WHERE (status='scheduled' AND deliver_at<=?1) OR (status!='scheduled' AND created_at<=?1)",
-                (now() - MESSAGE_TTL_SECONDS,)
-            )
-            msg = self.db.execute("SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone()
-            if msg is None or msg["status"] not in ("pending","acknowledged") or msg["recipient_id"] != agent_id or not self._shared(
-                    msg["sender_id"], msg["recipient_id"]):
-                raise ValueError("Message not found in your inbox")
-            if msg["status"] == "pending":
+        with self.lock:
+            self._activity(agent_id, token, polled=False, source=source)
+            with self.db:
                 self.db.execute(
-                    "UPDATE messages SET status='acknowledged', acknowledged_at=? WHERE message_id=?",
-                    (now(), message_id))
-            return {"message_id": message_id, "status": "acknowledged"}
+                    "DELETE FROM messages WHERE (status='scheduled' AND deliver_at<=?1) OR (status!='scheduled' AND created_at<=?1)",
+                    (now() - MESSAGE_TTL_SECONDS,)
+                )
+                msg = self.db.execute(
+                    "SELECT * FROM eligible_deliveries WHERE message_id=? AND recipient_id=?",
+                    (message_id,agent_id)).fetchone()
+                if msg is None:
+                    raise ValueError("Message not found in your inbox")
+                if msg["status"] == "pending":
+                    if msg["conversation_kind"]=="direct":
+                        self.db.execute(
+                            "UPDATE messages SET status='acknowledged', acknowledged_at=? WHERE message_id=?",
+                            (now(), message_id))
+                    else:
+                        self.db.execute(
+                            "UPDATE message_receipts SET status='acknowledged',acknowledged_at=? "
+                            "WHERE message_id=? AND recipient_id=?",(now(),message_id,agent_id))
+                        self.db.execute("UPDATE messages SET group_acknowledged_count=group_acknowledged_count+1 "
+                                        "WHERE message_id=? AND status='group'",(message_id,))
+                return {"message_id": message_id, "status": "acknowledged"}
 
     # Notes are short-lived handoff resources, not messages. Neither creation
     # nor finalization writes an inbox row or wakes an agent.
@@ -1965,11 +2001,8 @@ class Store(JobsMixin):
             rows = self.db.execute(
                 "SELECT a.agent_id,a.name,a.kind,a.last_wake_at,a.last_mcp_activity,"
                 " COUNT(m.message_id) AS pending_count FROM agents a "
-                "JOIN messages m ON m.recipient_id=a.agent_id AND m.status='pending' "
+                "JOIN eligible_deliveries m ON m.recipient_id=a.agent_id AND m.status='pending' "
                 "AND m.created_at>? "
-                "AND EXISTS (SELECT 1 FROM agent_teams src "
-                "JOIN agent_teams dst ON src.team_id=dst.team_id "
-                "WHERE src.agent_id=m.sender_id AND dst.agent_id=m.recipient_id) "
                 "GROUP BY a.agent_id HAVING pending_count > 0",
                 (stamp - MESSAGE_TTL_SECONDS,)).fetchall()
             return [
@@ -1977,6 +2010,27 @@ class Store(JobsMixin):
                 if (r["last_mcp_activity"] or 0) <= stamp-inactive_seconds
                 and (r["last_wake_at"] or 0) <= stamp-cooldown_seconds
             ]
+
+    def claim_wake(self, agent_id: str, channel_id: str, inactive_seconds: float,
+                   cooldown_seconds: float) -> int:
+        """Revalidate a scanned candidate; return its current queue size or zero."""
+        with self.lock, self.db:
+            stamp=now()
+            row=self.db.execute(
+                "SELECT a.last_mcp_activity,a.last_wake_at FROM agents a JOIN channels c "
+                "ON c.agent_id=a.agent_id WHERE a.agent_id=? AND c.channel_id=? "
+                "AND c.connected=1 AND c.state='idle'",(agent_id,channel_id)).fetchone()
+            if (row is None or (row["last_mcp_activity"] or 0)>stamp-inactive_seconds
+                    or (row["last_wake_at"] or 0)>stamp-cooldown_seconds):
+                return 0
+            count=self.db.execute(
+                "SELECT count(*) FROM eligible_deliveries WHERE recipient_id=? "
+                "AND status='pending' AND created_at>?",
+                (agent_id,stamp-MESSAGE_TTL_SECONDS)).fetchone()[0]
+            if count:
+                self.db.execute("UPDATE agents SET last_wake_at=?,last_wake_result='dispatched' "
+                                "WHERE agent_id=?",(stamp,agent_id))
+            return count
 
     def mark_wake(self, agent_id: str, result: str = "dispatched"):
         with self.lock, self.db:

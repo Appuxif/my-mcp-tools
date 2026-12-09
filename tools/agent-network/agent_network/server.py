@@ -118,7 +118,8 @@ class DashboardEnable(BaseModel):
 
 
 class DashboardSend(BaseModel):
-    to: str
+    to: str = ""
+    conversation_id: str = ""
     text: str
     client_message_id: str = ""
 
@@ -213,37 +214,40 @@ class Broker:
                 logging.getLogger(__name__).exception("Wake dispatcher failed")
 
     async def dispatch_pending(self):
-        for agent in self.store.candidates(
+        candidates = self.store.candidates(
             self.config.inactive_seconds, self.config.wake_cooldown_seconds
-        ):
-            agent_id = agent["agent_id"]
-            # Channels are ephemeral: they cannot be inferred from a stored identifier.
-            channels = [
-                (channel_id, kind, ws)
-                for channel_id, (owner, kind, ws) in self.connections.items()
-                if owner == agent_id
-            ]
-            for channel_id, kind, ws in channels:
-                row = self.store.db.execute(
-                    "SELECT state FROM channels WHERE channel_id=?", (channel_id,)
-                ).fetchone()
-                if row is None or row["state"] != "idle":
+        )
+
+        async def wake_one(agent_id):
+            # One wake per recipient, never hold a database lock across I/O.
+            for channel_id, (owner, _, ws) in list(self.connections.items()):
+                if owner != agent_id:
                     continue
-                # Commit intent *before* emitting a signal, so a lost WS ACK will
-                # not trigger immediate duplicate user-visible chat messages.
-                self.store.mark_wake(agent_id)
+                pending = self.store.claim_wake(
+                    agent_id, channel_id, self.config.inactive_seconds,
+                    self.config.wake_cooldown_seconds,
+                )
+                if not pending:
+                    continue
                 try:
-                    await ws.send_json({
+                    await asyncio.wait_for(ws.send_json({
                         "type": "wake",
                         "wake_id": opaque_id(),
                         "agent_id": agent_id,
-                        "pending_count": agent["pending_count"],
-                    })
+                        "pending_count": pending,
+                    }), timeout=5)
                 except Exception:
                     self.store.wake_result(agent_id, "socket_failed")
                     self.store.disconnect_channel(channel_id)
                     self.connections.pop(channel_id, None)
-                break
+                    # A timed-out socket must actually disconnect so its
+                    # adapter can reconnect instead of receiving pongs forever.
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(ws.close(code=1011), timeout=2)
+                return
+
+        # A blocked adapter must not prevent other group recipients waking.
+        await asyncio.gather(*(wake_one(a["agent_id"]) for a in candidates))
 
     async def socket(self, ws: WebSocket):
         origin = ws.headers.get("origin")
@@ -270,9 +274,12 @@ class Broker:
             await ws.send_json({"type": "registered", "channel_id": channel_id})
             while True:
                 msg = await ws.receive_json()
+                if channel_id not in self.connections:
+                    await ws.close(code=1008, reason="Channel disconnected")
+                    return
+                self.store.verify(agent_id, token)
                 event = msg.get("type")
                 if event == "ping":
-                    self.store.verify(agent_id, token)
                     self.store.update_channel(channel_id, msg.get("state", "unknown"))
                     await ws.send_json({"type": "pong"})
                 elif event == "wake_result":
@@ -556,10 +563,11 @@ def create_app(config: Config | None = None) -> FastAPI:
     def agent_conversations(req: Request) -> JSONResponse:
         """Read-only peer list, scoped to this token's registered agent."""
         agent_id, token = agent_view_credentials(req)
-        return JSONResponse(
-            store.agent_conversations(agent_id, token),
-            headers={"Cache-Control":"no-store"},
-        )
+        try:
+            data = store.agent_conversations(agent_id, token)
+        except (ValueError, PermissionError) as exc:
+            raise HTTPException(403, "Invalid agent credentials") from exc
+        return JSONResponse(data, headers={"Cache-Control":"no-store"})
 
     @app.get("/api/v1/agents/conversations/{peer_id}/messages")
     def agent_conversation_messages(
@@ -567,13 +575,17 @@ def create_app(config: Config | None = None) -> FastAPI:
         before: str = Query(default="", max_length=64),
         limit: int = Query(default=30, ge=1, le=50),
     ) -> JSONResponse:
-        """Only messages between token owner and peer; never arbitrary agent pairs."""
+        """Read a direct pair or group room authorized for the token owner."""
         agent_id, token = agent_view_credentials(req)
         try:
             data = store.agent_conversation_messages(
                 agent_id, token, peer_id, before=before, limit=limit
             )
+        except PermissionError as exc:
+            raise HTTPException(403, "Invalid agent credentials") from exc
         except ValueError as exc:
+            if str(exc) == "Unknown agent_id":
+                raise HTTPException(403, "Invalid agent credentials") from exc
             if str(exc) == "Conversation not found":
                 raise HTTPException(404, "Conversation not found") from exc
             raise HTTPException(400, str(exc)) from exc
@@ -1199,19 +1211,32 @@ def create_app(config: Config | None = None) -> FastAPI:
     @app.get("/api/v1/dashboard-agent/inbox")
     def dashboard_inbox(req: Request) -> JSONResponse:
         agent_id, token = dashboard_credentials(req)
-        return JSONResponse(
-            {"items": store.inbox(agent_id, token, limit=100, source="dashboard")},
-            headers={"Cache-Control": "no-store"},
-        )
+        try:
+            with store.lock:
+                items = store.inbox(agent_id, token, limit=100, source="dashboard")
+                rooms = store.dashboard_group_rooms(agent_id,token)
+        except (ValueError, PermissionError) as exc:
+            raise HTTPException(403, "Invalid agent credentials") from exc
+        return JSONResponse({"items": items, "rooms": rooms},
+                            headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/dashboard-agent/send")
     def dashboard_send(body: DashboardSend, req: Request) -> dict:
         agent_id, token = dashboard_credentials(req)
         try:
+            if bool(body.to)==bool(body.conversation_id):
+                raise ValueError("Specify exactly one of to or conversation_id")
+            if body.conversation_id:
+                return store.send_conversation_message(
+                    agent_id, token, body.conversation_id, body.text,
+                    client_message_id=body.client_message_id, source="dashboard"
+                )
             return store.send(
                 agent_id, token, body.to, body.text,
                 client_message_id=body.client_message_id, source="dashboard"
             )
+        except PermissionError as exc:
+            raise HTTPException(403, "Invalid agent credentials") from exc
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 

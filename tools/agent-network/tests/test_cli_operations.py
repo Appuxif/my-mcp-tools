@@ -28,6 +28,8 @@ CORE = {
     "heartbeat", "save_context", "read_context", "read_instructions",
     "create_note", "add_to_note", "update_subnote", "remove_from_note",
     "finalize_note", "read_note",
+    "list_conversations", "get_conversation", "create_conversation", "invite_members",
+    "leave_conversation", "get_conversation_history", "send_conversation_message",
 }
 JOBS = {"run_job", "run_job_chain", "get_job", "cancel_job"}
 
@@ -239,7 +241,7 @@ class CliProcessTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual({t["name"] for t in catalog["tools"]},CORE|JOBS)
                         self.assertEqual({t.name for t in (await session.list_tools()).tools},CORE|{"get_job","cancel_job"})
                         self.assertEqual((await cli("schema","send-message",agent=None))["name"],"send_message")
-                        self.assertEqual(await cli("doctor",agent=None),{"ok":True,"port":port,"tools":21,"jobs_enabled":True})
+                        self.assertEqual(await cli("doctor",agent=None),{"ok":True,"port":port,"tools":28,"jobs_enabled":True})
                         self.assertEqual({x["name"] for x in await cli("list-agents")},{"local-dev","native-review"})
                         self.assertEqual(await cli("heartbeat"),{"ok":True})
                         self.assertEqual((await cli("update-task","--task","CLI work","--status","working"))["task_status"],"working")
@@ -320,6 +322,29 @@ class CliProcessTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(len(completion),1)
                         self.assertEqual(completion[0]["task_id"],chain["job_id"])
                         await cli("ack-message","--message-id",completion[0]["message_id"])
+                        c=await register("native-research")
+                        group=await cli("create-conversation","--name","Architecture discussion",
+                                        "--members",json.dumps([b["agent_id"],c["agent_id"]]))
+                        cid=group["conversation_id"]
+                        self.assertEqual(group["member_count"],3)
+                        shared=await native("send_conversation_message",agent=b,
+                                            conversation_id=cid,text="Group review result",
+                                            client_message_id="group-post")
+                        first=await cli("get-messages")
+                        self.assertEqual(first[0]["conversation_id"],cid)
+                        self.assertEqual(first[0]["message_id"],shared["message_id"])
+                        await cli("ack-message","--message-id",shared["message_id"])
+                        self.assertEqual(await cli("get-messages"),[])
+                        self.assertEqual((await native("get_messages",agent=c))[0]["message_id"],
+                                         shared["message_id"])
+                        await native("ack_message",agent=c,message_id=shared["message_id"])
+                        history=await cli("get-conversation-history","--conversation-id",cid,"--after","0")
+                        self.assertEqual(history["items"][0]["body"],"Group review result")
+                        self.assertEqual(history["items"][0]["status"],"acknowledged")
+                        self.assertEqual((await native("get_conversation",agent=c,
+                                                       conversation_id=cid))["member_count"],3)
+                        await native("leave_conversation",agent=c,conversation_id=cid)
+                        self.assertEqual((await native("list_conversations",agent=c))["items"],[])
                         err=await cli("send-message","--to","missing","--text","no",success=False)
                         self.assertIn("Recipient agent not found",err)
                         self.assertEqual(await native("get_messages",agent=a),[])

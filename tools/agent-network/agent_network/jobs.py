@@ -156,6 +156,7 @@ class JobsMixin:
         # Neither changes last_mcp_activity or task_status.
         self.db.execute("INSERT INTO messages(message_id,sender_id,recipient_id,body,task_id,created_at) VALUES(?,?,?,?,?,?)",
                         (mid, row["agent_id"], row["agent_id"], body, row["job_id"], time.time()))
+        self._attach_direct_message(mid)
         return result
 
     def finish_job(self, job_id, status, exit_code=None, *, finished_at=None):

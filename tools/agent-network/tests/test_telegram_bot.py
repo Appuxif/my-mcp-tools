@@ -203,6 +203,30 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         await self.adapter.handle(callback("agent:"+self.aid))
         self.assertIsNone(self.adapter.selected)
 
+    async def test_group_room_inbox_reply_and_revoked_membership(self):
+        self.store.assign_teams(self.aid,["project","default"])
+        cid=self.store.create_conversation(self.bid,self.b["token"],"Design room",
+                                           [self.aid,self.tid])["conversation_id"]
+        mid=self.store.send_conversation_message(self.bid,self.b["token"],cid,"Question")["message_id"]
+        await self.adapter.deliver_inbox()
+        self.assertIn("Design room · Reviewer",self.sent()[-1].args[1])
+        self.assertIn("room:"+cid,self.buttons())
+        self.assertEqual(self.store.inbox(self.tid,self.access),[])
+        self.assertEqual(self.store.inbox(self.aid,self.a["token"])[0]["message_id"],mid)
+        await self.adapter.handle(callback("rooms:0"))
+        self.assertIn("room:"+cid,self.buttons())
+        await self.adapter.handle(callback("room:"+cid))
+        self.assertEqual(self.adapter.selected_room,cid)
+        await self.adapter.handle(message("Answer",mid=55))
+        await self.adapter.handle(message("Answer",mid=55))
+        history=self.store.get_conversation_history(self.bid,self.b["token"],cid)["items"]
+        self.assertEqual([m["body"] for m in history],["Question","Answer"])
+        self.store.leave_conversation(self.tid,self.access,cid)
+        await self.adapter.handle(message("Not allowed",mid=56))
+        self.assertIsNone(self.adapter.selected_room)
+        self.assertEqual(len(self.store.get_conversation_history(
+            self.bid,self.b["token"],cid)["items"]),2)
+
     async def test_revalidate_selection_and_pagination(self):
         for i in range(12):
             self.store.register(f"Agent{i:02}","dev","other",teams=["default"])

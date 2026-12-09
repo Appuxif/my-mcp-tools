@@ -9,7 +9,8 @@
   const labels = {
     idle:'Ожидает', busy:'Генерация', draft:'Черновик', unknown:'Неизвестно',
     working:'В работе', blocked:'Заблокирован', done:'Завершено',
-    failed:'Ошибка', pending:'В очереди', acknowledged:'Получено'
+    failed:'Ошибка', pending:'В очереди', acknowledged:'Получено',
+    withdrawn:'Доставка отозвана', no_recipients:'Нет получателей'
   };
 
   let host = null;
@@ -269,8 +270,8 @@
       const button = appendChat(container, 'button', 'hud-chat-peer');
       button.type = 'button';
       button.setAttribute('aria-current', String(viewerPeer?.peer_id === peer.peer_id));
-      appendChat(button, 'strong', '', peer.peer_name || 'Агент');
-      const note = (peer.message_count || 0) + ' сообщ.' +
+      appendChat(button, 'strong', '', (peer.peer_kind==='group'?'💬 ':'')+(peer.peer_name || 'Агент'));
+      const note = (peer.peer_kind==='group' ? (peer.member_count||0)+' участн. · ' : '')+(peer.message_count || 0) + ' сообщ.' +
         (peer.pending_for_agent ? ' · ' + peer.pending_for_agent + ' в очереди' : '');
       appendChat(button, 'small', '', note);
       button.addEventListener('click', () => void selectViewerPeer(peer));
@@ -288,8 +289,12 @@
     // Message bodies are untrusted: never parse as HTML or Markdown.
     appendChat(bubble, 'div', 'hud-chat-msg-body', message.body || '');
     appendChat(bubble, 'div', 'hud-chat-msg-status',
+      outgoing && message.delivery_counts ? (message.delivery_counts.total ?
+        message.delivery_counts.acknowledged+'/'+message.delivery_counts.total+' получили'+
+        (message.delivery_counts.withdrawn?' · '+message.delivery_counts.withdrawn+' снято с доставки':'') :
+        'Нет получателей') :
       message.status === 'acknowledged' ? '✓ Получено' :
-      message.status === 'pending' ? '◷ Ожидает получения' : '—');
+      message.status === 'pending' ? '◷ Ожидает получения' : message.status==='history'?'История':'—');
     return bubble;
   }
 

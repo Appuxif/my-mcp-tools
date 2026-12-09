@@ -148,3 +148,16 @@ test('chain projection preserves step states and last three terminal chains, not
   const {stepProgress}=require('../extension/agent-status.js');
   assert.deepEqual(stepProgress(steps),{total:4,queued:1,running:1,succeeded:1,failed:1,skipped:0,cancelled:0});
 });
+
+test('group HUD activity counts each outgoing post once and merges latest directions',()=>{
+  const data=summarize({agents:[{agent_id:'a',pending_messages:2}],
+    edges:[{source:'a',target:'b',recent_count:3,last_message_at:10}],
+    group_activity:{sent_count:1,last_outbound:{conversation_name:'Review',created_at:20,status:'pending'},
+      last_inbound:{conversation_name:'Review',created_at:30,status:'acknowledged'},
+      recent:[{sender_id:'b',conversation_name:'Review',created_at:30,status:'acknowledged'},
+        {sender_id:'a',conversation_name:'Review',created_at:20,status:'pending'}]}},'a');
+  assert.equal(data.sent24h,4);
+  assert.equal(data.lastOutbound.peer,'💬 Review');
+  assert.equal(data.lastInbound.peer,'💬 Review');
+  assert.deepEqual(data.recent.map(x=>x.direction),['in','out']);
+});

@@ -129,7 +129,7 @@ class AgentProvisioningTests(unittest.TestCase):
         }).status_code,403)
         self.assertEqual(len(self.app.state.store.agents()),1)
 
-    def test_normal_mcp_exposes_fifteen_tools_and_rejects_registration(self):
+    def test_normal_mcp_exposes_agent_tools_and_rejects_registration(self):
         headers={"Accept":"application/json, text/event-stream",
                  "Content-Type":"application/json"}
         tools=self.client.post("/mcp",json={
@@ -143,6 +143,8 @@ class AgentProvisioningTests(unittest.TestCase):
             "update_task","heartbeat","save_context","read_context","read_instructions",
             "create_note","add_to_note","update_subnote",
             "remove_from_note","finalize_note","read_note",
+            "list_conversations","get_conversation","create_conversation","invite_members",
+            "leave_conversation","get_conversation_history","send_conversation_message",
         })
         denied=self.client.post("/mcp",json={
             "jsonrpc":"2.0","id":2,"method":"tools/call",

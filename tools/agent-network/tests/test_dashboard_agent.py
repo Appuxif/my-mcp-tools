@@ -202,6 +202,39 @@ class DashboardAgentHttpTests(unittest.TestCase):
         self.assertEqual(resumed.json()["agent"]["agent_id"],dash_id)
         self.assertTrue(resumed.json()["agent"]["online"])
 
+    def test_dashboard_group_reply_scoped_and_idempotent(self):
+        c=self.client
+        identity=c.post("/api/v1/dashboard-agent/enable",json={"name":"dashboard-room"}).json()
+        aid=identity["agent"]["agent_id"]
+        auth={"X-Agent-Id":aid,"X-Agent-Token":identity["token"]}
+        store=self.app.state.store
+        a,b,d=[store.register(name,"test","other") for name in ("author","peer","outsider")]
+        author,peer,outsider=[x["agent"]["agent_id"] for x in (a,b,d)]
+        cid=store.create_conversation(author,a["token"],"Room",[aid,peer])["conversation_id"]
+        hidden=store.create_conversation(author,a["token"],"Unrelated",[outsider])["conversation_id"]
+        incoming=store.send_conversation_message(author,a["token"],cid,"Question")
+        view=c.get("/api/v1/dashboard-agent/inbox",headers=auth).json()
+        self.assertEqual([r["peer_id"] for r in view["rooms"]],[cid])
+        self.assertEqual(view["items"][0]["message_id"],incoming["message_id"])
+        endpoint="/api/v1/dashboard-agent/send"
+        payload={"conversation_id":cid,"text":"Reply to all","client_message_id":"room-retry"}
+        response=c.post(endpoint,headers=auth,json=payload)
+        self.assertEqual(response.status_code,200,response.text)
+        mid=response.json()["message_id"]
+        self.assertTrue(c.post(endpoint,headers=auth,json=payload).json()["duplicate"])
+        self.assertEqual([m["message_id"] for m in store.inbox(author,a["token"])],[mid])
+        self.assertIn(mid,[m["message_id"] for m in store.inbox(peer,b["token"])])
+        self.assertEqual(store.inbox(outsider,d["token"]),[])
+        self.assertEqual(c.post(endpoint,headers=auth,json={**payload,"conversation_id":hidden}).status_code,400)
+        self.assertEqual(c.post(endpoint,headers=auth,json={**payload,"to":author}).status_code,400)
+        self.assertEqual(c.post(endpoint,headers=auth,json={"text":"No target"}).status_code,400)
+        self.assertEqual(c.post(endpoint,headers={**auth,"Origin":"https://foreign.example"},json=payload).status_code,403)
+        store.leave_conversation(aid,identity["token"],cid)
+        self.assertEqual(c.get("/api/v1/dashboard-agent/inbox",headers=auth).json()["rooms"],[])
+        self.assertEqual(c.post(endpoint,headers=auth,json=payload).status_code,400)
+        c.post("/api/v1/dashboard-agent/disable",headers=auth,json={})
+        self.assertEqual(c.post(endpoint,headers=auth,json=payload).status_code,403)
+
     def test_auth_origin_and_history(self):
         c=self.client
         self.assertEqual(c.get("/api/v1/dashboard-agent/inbox").status_code,401)

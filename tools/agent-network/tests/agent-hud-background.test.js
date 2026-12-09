@@ -7,7 +7,7 @@ const AgentNetworkStatus = require('../extension/agent-status.js');
 
 const chatA = 'https://chatgpt.com/c/aaa';
 const chatB = 'https://chatgpt.com/c/bbb';
-function createWorker() {
+function createWorker({onHistoryResponse}={}) {
   let onMessage, requests=0;
   const data={agentsByChat:{
     [chatA]:{name:'alpha',agentId:'agent-A',role:'coder',active:true,
@@ -85,7 +85,9 @@ function createWorker() {
         const peer=parsed.pathname.split('/')[5];
         if(peer !== (id==='agent-A'?'agent-B':'agent-A'))
           return {ok:false,status:404,async json(){return {detail:'Conversation not found'}}};
-        return {ok:true,async json(){return {
+        return {ok:true,async json(){
+          if(onHistoryResponse)await onHistoryResponse(data);
+          return {
           agent_id:id,peer_id:peer,items:[{
             message_id:'m1',sender_id:id,recipient_id:peer,
             sender_name:id==='agent-A'?'alpha':'beta',
@@ -208,4 +210,15 @@ test('HUD chat requests reject unbound frames, unrelated peers and invalid curso
   const stale=await bg.request({type:'network:hud-messages',peerId:'agent-B'},sender);
   assert.equal(stale.ok,false);
   assert.match(stale.error,/tab has changed/);
+});
+
+test('history fetched under a replaced credential is not returned to the HUD',async()=>{
+  const bg=createWorker({onHistoryResponse(data){
+    data.agentsByChat[chatA].token='ROTATED_SECRET';
+  }});
+  const result=await bg.request({type:'network:hud-messages',peerId:'agent-B'},
+    {tab:{id:10,url:chatA},frameId:0});
+  assert.equal(result.ok,false);
+  assert.match(result.error,/credentials were replaced/);
+  assert.equal(JSON.stringify(result).includes('SCOPED_PRIVATE_CHAT'),false);
 });

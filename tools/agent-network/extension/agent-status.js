@@ -34,13 +34,23 @@
       c.agent_id === agentId && Boolean(c.connected)), 'last_seen');
     const outgoing = (snapshot.edges || []).filter(e => e.source === agentId);
     const sent = outgoing.reduce((sum, e) => sum + Number(e.recent_count || 0), 0);
-    const recent = (snapshot.recent || []).filter(message =>
-      message.sender_id === agentId || message.recipient_id === agentId).slice(0, 4).map(message => ({
+    const group=snapshot.group_activity||{};
+    const recent = [...(snapshot.recent || []).filter(message =>
+      message.sender_id === agentId || message.recipient_id === agentId).map(message => ({
         direction: message.sender_id === agentId ? 'out' : 'in',
         peer: message.sender_id === agentId ? message.recipient_name : message.sender_name,
-        time: Number(message.created_at),
-        status: message.status,
-      }));
+        time: Number(message.created_at),status:message.status,
+      })),...(group.recent||[]).map(message=>({
+        direction:message.sender_id===agentId?'out':'in',
+        peer:'💬 '+message.conversation_name,
+        time:Number(message.created_at),status:message.status,
+      }))].sort((a,b)=>b.time-a.time).slice(0,4);
+    function latest(direction) {
+      const direct=latestInteraction(snapshot,agentId,direction);
+      const room=direction==='out'?group.last_outbound:group.last_inbound;
+      if(!room || (direct&&direct.time>=Number(room.created_at)))return direct;
+      return {peer:'💬 '+room.conversation_name,time:Number(room.created_at),status:room.status,pending:0};
+    }
     return {
       name: agent.name,
       role: agent.role || '',
@@ -60,10 +70,10 @@
       lastMcp: Number(agent.last_mcp_activity) || null,
       lastPoll: Number(agent.last_poll_at) || null,
       pending: Number(agent.pending_messages || 0),
-      sent24h: sent,
+      sent24h: sent+Number(group.sent_count||0),
       sentCountIsLowerBound: !!snapshot.edgesTruncated || (snapshot.edges || []).length >= 100,
-      lastOutbound: latestInteraction(snapshot, agentId, 'out'),
-      lastInbound: latestInteraction(snapshot, agentId, 'in'),
+      lastOutbound: latest('out'),
+      lastInbound: latest('in'),
       recent,
       adapter: channel ? {
         state: channel.state || 'unknown',

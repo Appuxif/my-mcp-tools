@@ -27,6 +27,7 @@
   let lastInboxKey = null;
   let sendAttemptKey = null;
   let recipients = [];
+  let rooms = [];
 
   async function api(url, options = {}, authenticated = false) {
     const headers = {'Accept':'application/json'};
@@ -70,6 +71,8 @@
     $('dashboard-message').disabled = !enabled;
     if (!enabled) {
       lastInboxKey = null;
+      rooms = [];
+      renderRecipients();
       $('dashboard-inbox-count').textContent = '0';
       $('dashboard-inbox').replaceChildren();
       add($('dashboard-inbox'), 'div', 'list-empty',
@@ -136,6 +139,9 @@
 
   function updateRecipients(data) {
     recipients = data.agents || [];
+    renderRecipients();
+  }
+  function renderRecipients() {
     const field = $('dashboard-recipient');
     const prev = field.value;
     field.replaceChildren();
@@ -146,16 +152,26 @@
         (agent.online ? ' · онлайн' : ' · офлайн'));
       option.value = agent.agent_id;
     });
-    if (recipients.some(a => a.agent_id === prev)) field.value = prev;
+    rooms.forEach(room => {
+      const option = add(field,'option','','💬 '+room.peer_name+' · '+room.member_count+' участн.');
+      option.value = 'room:'+room.peer_id;
+    });
+    if (recipients.some(a => a.agent_id === prev) ||
+        rooms.some(room => 'room:'+room.peer_id === prev)) field.value = prev;
+    else if (prev) sendAttemptKey=null;
   }
 
   async function refreshInbox() {
     if (!active()) return;
+    const owner={...identity};
     try {
       const result = await api('/api/v1/dashboard-agent/inbox', {}, true);
+      if (!active() || identity.agent_id!==owner.agent_id || identity.token!==owner.token) return;
+      rooms = Array.isArray(result.rooms) ? result.rooms : [];
+      renderRecipients();
       const items = result.items || [];
       $('dashboard-inbox-count').textContent = String(items.length);
-      const fingerprint = items.map(x => x.message_id).join('|');
+      const fingerprint = JSON.stringify(items.map(x => [x.message_id,x.conversation_name,x.sender_name]));
       if (lastInboxKey === fingerprint) return;
       lastInboxKey = fingerprint;
       const list = $('dashboard-inbox');
@@ -166,11 +182,25 @@
       for (const message of items) {
         const row = add(list,'article','inbox-entry');
         const head = add(row,'div','inbox-entry-top');
-        add(head,'strong','inbox-sender',message.sender_name || message.sender_id);
+        add(head,'strong','inbox-sender',(message.conversation_kind==='group'?'💬 '+message.conversation_name+' · ':'')+(message.sender_name || message.sender_id));
         add(head,'span','tiny-muted',ago(message.created_at));
         add(row,'div','inbox-body',message.body);
         const foot = add(row,'div','inbox-entry-bottom');
         add(foot,'span','inbox-id','#' + message.message_id.slice(0,8));
+        if(message.conversation_kind==='group') {
+          const reply=add(foot,'button','ack-button','Ответить в чат');
+          reply.type='button';
+          reply.addEventListener('click',()=>{
+            const value='room:'+message.conversation_id;
+            if(!rooms.some(room=>'room:'+room.peer_id===value)) {
+              status('Чат больше недоступен.',true);
+              return;
+            }
+            $('dashboard-recipient').value=value;
+            sendAttemptKey=null;
+            $('dashboard-message').focus();
+          });
+        }
         const button = add(foot,'button','ack-button','Подтвердить ✓');
         button.type = 'button';
         button.addEventListener('click',async () => {
@@ -189,6 +219,7 @@
         });
       }
     } catch(e) {
+      if (!active() || identity.agent_id!==owner.agent_id || identity.token!==owner.token) return;
       if (e.status === 403) {
         // Stale tab identity was manually deleted on the server.
         const previousName = identity?.name;
@@ -214,11 +245,16 @@
     const clientMessageId = sendAttemptKey || crypto.randomUUID();
     sendAttemptKey = clientMessageId; // keep ID on failed/retried HTTP requests
     try {
+      const target=to.startsWith('room:') ? {conversation_id:to.slice(5)} : {to};
       const result = await api('/api/v1/dashboard-agent/send', {
-        method:'POST', body:{to,text,client_message_id:clientMessageId},
+        method:'POST', body:{...target,text,client_message_id:clientMessageId},
       },true);
-      $('dashboard-message').value = '';
-      sendAttemptKey = null;
+      // Do not erase a draft edited while the request was in flight.
+      if ($('dashboard-message').value.trim()===text &&
+          $('dashboard-recipient').value===to && sendAttemptKey===clientMessageId) {
+        $('dashboard-message').value = '';
+        sendAttemptKey = null;
+      }
       $('dashboard-send-status').textContent =
         (result.duplicate ? 'Уже было отправлено · ' : 'Отправлено · ') +
         result.message_id.slice(0,8);
@@ -279,7 +315,7 @@
       const row=add(el,'div','event');
       add(row,'span','event-indicator','↗');
       const detail=add(row,'div','event-detail');
-      add(detail,'strong','',msg.sender_name+' → '+msg.recipient_name);
+      add(detail,'strong','',msg.sender_name+' → '+(msg.conversation_kind==='group'?'💬 '+msg.conversation_name+' · ':'')+msg.recipient_name);
       add(detail,'small','', 'Сообщение #'+msg.message_id.slice(0,8));
       add(row,'span',msg.status==='acknowledged'?'event-status done':'event-status',
           msg.status==='acknowledged'?'Получено':'В очереди');
@@ -290,7 +326,9 @@
       open.setAttribute('aria-label','Открыть чат ' + msg.sender_name + ' и ' + msg.recipient_name);
       open.addEventListener('click',() => document.dispatchEvent(
         new CustomEvent('agent-network:open-chat',{
-          detail:{agentId:msg.sender_id,peerId:msg.recipient_id}
+          detail:msg.conversation_kind==='group'?
+            {agentId:msg.recipient_id,peerId:msg.conversation_id}:
+            {agentId:msg.sender_id,peerId:msg.recipient_id}
         })
       ));
     });
@@ -379,7 +417,10 @@
   document.addEventListener('agent-network:snapshot', event => updateRecipients(event.detail));
   document.addEventListener('agent-network:selected', event => {
     const id = event.detail?.agent_id;
-    if (id && recipients.some(a => a.agent_id===id)) $('dashboard-recipient').value=id;
+    if (id && recipients.some(a => a.agent_id===id)) {
+      if ($('dashboard-recipient').value!==id) sendAttemptKey=null;
+      $('dashboard-recipient').value=id;
+    }
   });
   pageButtons();
   if (!identity) $('dashboard-name').value='dashboard-'+crypto.randomUUID().slice(0,8);

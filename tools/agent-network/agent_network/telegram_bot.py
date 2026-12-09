@@ -101,6 +101,7 @@ class TelegramAdapter:
         self.bot = bot
         self.agent_id: str | None = None
         self.selected: str | None = None
+        self.selected_room: str | None = None
         self.offset: int | None = None
         self.connected = asyncio.Event()
         # Progress for multipart deliveries during this process. On restart
@@ -130,11 +131,12 @@ class TelegramAdapter:
 
     async def menu(self):
         self.selected = None
+        self.selected_room = None
         own = self.own()
         await self.send(
             f"Agent Network\nАгент: {own['name']}\nДоступно агентов: {len(self.peers())}",
-            [[("👥 Агенты", "agents:0"), ("📂 Группы", "teams:0")],
-             [("🔄 Обновить", "menu")]],
+            [[("👥 Агенты", "agents:0"), ("💬 Чаты", "rooms:0")],
+             [("📂 Группы", "teams:0"), ("🔄 Обновить", "menu")]],
         )
 
     @staticmethod
@@ -152,14 +154,37 @@ class TelegramAdapter:
 
     async def agents(self, index):
         self.selected = None
+        self.selected_room = None
         peers, nav, index, last = self.page(self.peers(), index, "agents")
         rows = [[(f"{'🟢' if a['online'] else '⚪'} {a['name']} · {a['task_status']}", "agent:"+a["agent_id"])]
                 for a in peers]
         await self.send(f"Выберите получателя · {index+1}/{last+1}" if peers else
                         "Нет доступных агентов. Выберите общую группу.", rows+nav)
 
+    async def rooms(self, index):
+        self.selected = None
+        self.selected_room = None
+        rooms = [r for r in self.call("list_conversations")["items"] if r["kind"]=="group"]
+        items, nav, index, last = self.page(rooms,index,"rooms")
+        rows = [[(f"💬 {r['name'][:48]} · {r['member_count']}", "room:"+r["conversation_id"])]
+                for r in items]
+        await self.send(f"Групповые чаты · {index+1}/{last+1}" if items else
+                        "Нет групповых чатов. Вас может пригласить другой участник.", rows+nav)
+
+    async def select_room(self, cid):
+        self.selected = None
+        self.selected_room = None
+        room = self.call("get_conversation",conversation_id=cid)
+        if room["kind"]!="group":
+            raise ValueError("Групповой чат не найден")
+        self.selected_room=cid
+        await self.send(f"Чат: {room['name']} · {room['member_count']} участников\n"
+                        "Следующие сообщения будут отправляться всей комнате.",
+                        [[("💬 Другой чат","rooms:0"),("🏠 Меню","menu")]])
+
     async def teams(self, index):
         self.selected = None
+        self.selected_room = None
         own = {t["team_id"] for t in self.own()["teams"]}
         groups, nav, index, last = self.page(self.store.team_list(), index, "teams")
         rows = [[(f"{'✅' if t['team_id'] in own else '⬜'} {t['name']}",
@@ -185,6 +210,7 @@ class TelegramAdapter:
 
     async def select(self, agent_id):
         self.selected = None
+        self.selected_room = None
         peer = self.peer(agent_id)
         if peer is None:
             await self.send("Агент больше недоступен.", [[("👥 Агенты", "agents:0")]])
@@ -215,6 +241,10 @@ class TelegramAdapter:
                 await self.agents(int(data.split(":", 1)[1]))
             elif data.startswith("teams:"):
                 await self.teams(int(data.split(":", 1)[1]))
+            elif data.startswith("rooms:"):
+                await self.rooms(int(data.split(":",1)[1]))
+            elif data.startswith("room:"):
+                await self.select_room(data.split(":",1)[1])
             elif data.startswith("agent:"):
                 await self.select(data.split(":", 1)[1])
             elif data.startswith(("join:", "leave:")):
@@ -239,6 +269,21 @@ class TelegramAdapter:
         if not text:
             await self.send("Пока поддерживаются только текстовые сообщения.", [[("🏠 Меню", "menu")]])
             return
+        if self.selected_room:
+            try:
+                room=self.call("get_conversation",conversation_id=self.selected_room)
+                if room["kind"]!="group":
+                    raise ValueError("Conversation not found")
+                self.call("send_conversation_message",conversation_id=self.selected_room,text=text,
+                          client_message_id=f"telegram:{self.bot.id}:{message.chat.id}:{message.message_id}")
+            except ValueError:
+                self.selected_room=None
+                await self.send("Сообщение не отправлено: чат недоступен.",
+                                [[("💬 Чаты","rooms:0"),("🏠 Меню","menu")]])
+                return
+            await self.send(f"✅ Отправлено в чат: {room['name']}",
+                            [[("💬 Другой чат","rooms:0"),("🏠 Меню","menu")]])
+            return
         if not self.selected:
             await self.send("Сообщение не отправлено: сначала выберите получателя, затем повторите текст.",
                             [[("👥 Агенты", "agents:0")]])
@@ -246,6 +291,7 @@ class TelegramAdapter:
         peer = self.peer(self.selected)
         if peer is None:
             self.selected = None
+            self.selected_room = None
             await self.send("Получатель больше недоступен. Выберите агента заново.",
                             [[("👥 Агенты", "agents:0")]])
             return
@@ -265,12 +311,20 @@ class TelegramAdapter:
         self.delivery_progress = {k:v for k,v in self.delivery_progress.items() if k in pending}
         for message in items:
             mid = message["message_id"]
-            chunks = list(split_text(f"📨 {message['sender_name']}\n\n{message['body']}"))
+            group=message.get("conversation_kind")=="group"
+            header=(f"💬 {message['conversation_name']} · {message['sender_name']}" if group
+                    else f"📨 {message['sender_name']}")
+            chunks = list(split_text(f"{header}\n\n{message['body']}"))
+            reply=[("↩ Ответить в чат","room:"+message["conversation_id"]),("💬 Чаты","rooms:0")] if group else [
+                ("↩ Ответить","agent:"+message["sender_id"]),("👥 Агенты","agents:0")]
             for i in range(self.delivery_progress.get(mid, 0), len(chunks)):
-                rows = [[("↩ Ответить", "agent:"+message["sender_id"]), ("👥 Агенты", "agents:0")]] if i == len(chunks)-1 else None
+                if not self.store.delivery_visible(self.agent_id,mid):
+                    break
+                rows = [reply] if i == len(chunks)-1 else None
                 await self.send(chunks[i], rows)
                 self.delivery_progress[mid] = i+1
-            self.call("ack_message", message_id=mid)
+            if self.store.delivery_visible(self.agent_id,mid):
+                self.call("ack_message", message_id=mid)
             self.delivery_progress.pop(mid, None)
 
     async def inbox_loop(self):

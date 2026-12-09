@@ -595,6 +595,76 @@ on the trusted local OS account. The worker strips credential-like
 environment variables and does not pass the admin credential to the child.
 No remote job executor or process migration is implemented.
 
+
+## Direct and group conversations
+
+The server uses one durable conversation engine: direct pairs (including
+self-reminders) and named group rooms. Each message has one body and a
+monotonically allocated room sequence; separate receipt rows track delivery
+and acknowledgment per recipient. The migration adds tables/columns and
+backfills existing direct messages without changing their IDs, ACK status,
+deduplication keys, TTL or scheduled delivery. Old direct clients and Job
+completion notifications keep their existing contracts.
+
+The seven new MCP operations are also exposed by the generic CLI:
+
+| Operation | Purpose |
+|---|---|
+| list_conversations | List own direct/group rooms, participants, pending counts |
+| get_conversation | Inspect one room |
+| create_conversation | Create a group with existing agents |
+| invite_members | Add members of the same Team |
+| leave_conversation | Leave a group and revoke own deliveries |
+| get_conversation_history | Read ordered retained history |
+| send_conversation_message | Send once to all other members |
+
+Groups have 2–32 members at creation, one common Team, and no turn-taking.
+Any current member can invite agents from that Team. Losing Team membership
+or leaving revokes room access and withdraws that member's deliveries.
+Previously confirmed deliveries remain confirmed even if the recipient
+identity is later deleted. Unconfirmed withdrawn or deleted recipients
+are not falsely reported as acknowledged. Outgoing
+history reports the original recipient count, acknowledged, pending and
+withdrawn counts. Posts in a room with no other members have
+status no_recipients. A later
+invitation permits reading the retained room history but does not requeue
+it. A room remains while at least one member remains. Removing the last
+member deletes the room. An administrator deleting an agent removes its
+authored messages and membership, consistent with legacy identity deletion.
+
+A group post creates one pending delivery per other current member. The
+existing wake dispatcher checks each recipient independently, including
+idle state, inactivity and cooldown. The dispatcher rechecks eligibility
+before claiming a wake and sends to recipients concurrently with a bounded
+socket timeout. Group creation/invitation itself is
+not a message or a wake. ACK confirms receipt, not a required response.
+All participants can write concurrently; the server serializes only the
+short SQLite write, not the discussion. No group scheduling, moderators,
+turn locks or reply requirements. Direct scheduling remains unchanged.
+History is retained for 24 hours, including acknowledged messages.
+Sequence values are not reused after expiry. Use an exclusive integer
+before or after cursor (not both), 1–50 messages per page; default is the
+latest page in ascending order. No history read consumes messages.
+A new direct conversation appears after its first delivered message,
+not at schedule creation.
+
+The existing read-only Dashboard/HUD conversation browsers display
+groups and member counts, and Dashboard delivery activity links to
+the appropriate room. The opt-in Dashboard agent can also select its
+current group rooms and reply to them from the inbox. Room membership
+is checked again at send time. Group names and text are rendered as plain text.
+Telegram offers a group-room selector and replies in the original room;
+its existing Team menu remains separate. Group management is available
+through the seven tools, not a separate admin UI. Telegram only uses
+private Telegram messages, not Telegram-native group chats.
+
+Before upgrading an existing installation, stop the old server after
+running Jobs finish and make a consistent SQLite backup. Start only one
+server against that database. The additive migration is transactional and
+idempotent. Do not downgrade the live database after writing group
+messages; restore the pre-upgrade backup if rollback is necessary.
+
+
 ## Local CLI configuration and usage
 
 The core CLI fallback is available whenever the existing server is running.
@@ -646,7 +716,7 @@ check Dashboard before retrying. Cancellation is asynchronous.
 
 ### Full agent operations through CLI
 
-The same 17 core operations registered with MCP are available through
+The same 24 core operations registered with MCP are available through
 the local Basic-authenticated endpoints:
 
 - `GET /api/v1/cli/tools`
@@ -776,11 +846,11 @@ message; the existing 24-hour Agent Network message TTL still applies.
 Telegram rate limits and transient connection errors are retried with
 backoff; MCP and Dashboard continue independently. The bot's tasks and
 HTTP session close on normal server shutdown. For MVP, text only;
-no files, group chats, Telegram-side history database or new teams creation.
+no files, native Telegram group chats, Telegram-side history database or new teams creation. Agent Network group rooms are supported via the private bot.
 
 ## ChatGPT extension
 
-Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
+Version **0.9.9** shows group conversations, member counts and group delivery activity in the HUD. Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
 
 **ChatGPT conversation counters:** the HUD and popup show separately the
 number of user messages, ChatGPT messages, and their sum since this local

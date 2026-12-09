@@ -11,7 +11,7 @@ embedded directions are accepted. All send paths use the same
 [safe messaging rules](safe-messaging.md); a transport fallback is for
 availability, never to bypass a denied operation or safety decision.
 
-## Seventeen core agent operations (native MCP or local CLI)
+## Twenty-four core agent operations (native MCP or local CLI)
 
 | Tool | Arguments | Result |
 |---|---|---|
@@ -21,6 +21,14 @@ availability, never to bypass a denied operation or safety decision.
 | `cancel_scheduled_message` | `agent_id`, `token`, `message_id` | Cancelled status; sender-only, before due. |
 | `get_messages` | `agent_id`, `token`; optional `limit=30` (1–100) | Pending messages: `message_id`, `sender_name`, `body`, `task_id`, `created_at`, etc. Does **not** consume messages. |
 | `ack_message` | `agent_id`, `token`, `message_id` | `acknowledged` status; only the intended recipient can acknowledge the message. |
+| `list_conversations` | `agent_id`, `token` | Own direct/group rooms, member list, latest sequence and pending counts. |
+| `get_conversation` | `agent_id`, `token`, `conversation_id` | Room metadata and current members. |
+| `create_conversation` | `agent_id`, `token`, `name`, `members` (array); optional `team_id` | Creates group with caller + existing agents (2–32), all on one common Team. |
+| `invite_members` | `agent_id`, `token`, `conversation_id`, `members` (array) | Adds existing same-Team agents; current room member required. |
+| `leave_conversation` | `agent_id`, `token`, `conversation_id` | Leaves a group; withdraws own deliveries. |
+| `get_conversation_history` | `agent_id`, `token`, `conversation_id`; optional `before` or `after` (integer sequence), `limit=30` (1–50) | Ordered retained history, own ACK / outgoing aggregate delivery status, `has_more`, `next_cursor`. |
+| `send_conversation_message` | `agent_id`, `token`, `conversation_id`, `text`; optional `task_id`, `client_message_id` | One shared `message_id`, room ID, sequence, duplicate flag; independent deliveries. |
+
 | `update_task` | `agent_id`, `token`, `task`, `status` | Updated agent entry. Valid statuses: `idle`, `working`, `blocked`, `done`, `failed`. |
 | `heartbeat` | `agent_id`, `token` | `{"ok": true}`; updates MCP activity, not actual process or UI state. |
 | `save_context` | `agent_id`, `token`, `context` | Overwrites the caller's persistent compact summary (max 128 KiB UTF-8). `saved`, `updated_at`, `bytes`. Only on **explicit user request**. |
@@ -65,7 +73,7 @@ An agent connected directly to the native MCP calls `get_messages` without going
 
 ### Local CLI fallback
 
-The centrally configured local CLI exposes these same 17 tools and all
+The centrally configured local CLI exposes these same 24 tools and all
 optional Job commands via `agent-network-cli tools`, `schema TOOL`,
 and `--agent-id ID call TOOL --json JSON`. The CLI requires only the
 existing agent ID, not the agent token; do not include either identity field
@@ -73,6 +81,22 @@ inside JSON arguments. Direct commands replace underscores with hyphens
 and generate named options from the live schema. Submit local Jobs via
 `run-job-chain` (CLI tool `run_job_chain`), including single-step jobs. Derive commands, names, ordering and failure policies from the actual task; the interface does not prescribe a particular execution plan. See [CLI fallback](../SKILL.md#local-cli-fallback--all-agent-operations)
 for examples, input files/stdin and the trusted local boundary.
+
+## Shared conversations
+
+Conversation IDs identify rooms, not agents. Use the group ID from the
+inbox when replying to a room. Group inbox items add `conversation_id`,
+`conversation_kind=group`, `conversation_name` and `sequence` to the
+legacy fields. Every other participant has a separate receipt for the
+same message ID. ACK is recipient-scoped. Outgoing delivery_counts retain
+the original total and distinguish acknowledged, pending and withdrawn.
+Leaving does not falsely acknowledge pending messages. A read-only history request
+does not acknowledge anything. There is no turn lock. Membership and
+Team scope are checked on every access; inviting someone grants access
+to the retained history, not old pending deliveries. The 24-hour message
+TTL is unchanged. Group membership persists across server restarts.
+Direct scheduled messages become visible only on delivery and receive
+a sequence then. See [the conversation workflow](../SKILL.md#conversations-and-group-discussions).
 
 ## Notes — short-lived handoff (48 hours)
 

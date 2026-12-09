@@ -875,8 +875,9 @@ async function hudConversationRequest(sender, peerId = null, before = '', limit 
   // Do not return a previous conversation's data if this tab changed mid-request.
   const latest = await chrome.tabs.get(tabId);
   const current = (await storage())[key];
-  if (chatKey(latest?.url)!==key || current?.agentId!==record.agentId)
-    throw Error('The conversation tab has changed');
+  if (chatKey(latest?.url)!==key || current?.agentId!==record.agentId ||
+      current?.token!==record.token || current?.server!==record.server)
+    throw Error('The conversation tab has changed or credentials were replaced');
   if (data.agent_id !== record.agentId ||
       (peerId !== null && data.peer_id !== peerId))
     throw Error('Unexpected conversation owner');

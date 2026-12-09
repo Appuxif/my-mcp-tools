@@ -265,7 +265,7 @@ class StdioJobTests(unittest.IsolatedAsyncioTestCase):
                     names={t.name for t in (await session.list_tools()).tools}
                     self.assertTrue({"get_job","cancel_job"}<=names)
                     self.assertNotIn("run_job",names)
-                    self.assertEqual(len(names),19)
+                    self.assertEqual(len(names),26)
                     import base64
                     auth="Basic "+base64.b64encode(("admin:"+(Path(tmp)/"admin-token").read_text().strip()).encode()).decode()
                     async with httpx.AsyncClient(base_url=url,timeout=5) as http:
