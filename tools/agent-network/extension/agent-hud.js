@@ -90,6 +90,8 @@
       '    </div>',
       '    <div class="task"><span class="task-label">Задача</span>',
       '      <span id="task" class="task-text">—</span></div>',
+      '    <div id="todo-row" class="jobs-section" hidden><div class="section-label">TODO · ТЕКУЩАЯ ЗАДАЧА</div>',
+      '      <div id="todos" class="todo-list"></div></div>',
       '    <div id="jobs-row" class="jobs-section" hidden><div class="section-label">JOBS · АКТИВНЫЕ И ПОСЛЕДНИЕ ЦЕПОЧКИ</div>',
       '      <div id="jobs" class="job-list"></div></div>',
       '    <div class="signals">',
@@ -474,6 +476,8 @@
     message('in',status?.lastInbound);
     text('task',status?.task || 'Нет задачи',status?.task || '');
     text('task-state',status ? labels[status.taskStatus] || status.taskStatus : '—');
+    AgentNetworkStatus.renderTodos(el('todos'),status?.todos,document);
+    el('todo-row').hidden=!status?.todos?.length;
     const count=AgentNetworkStatus.renderActiveJobs(el('jobs'),status?.jobs,
       status?.serverNow??Date.now()/1000,document);
     el('jobs-row').hidden=!count;

@@ -3,7 +3,7 @@ name: agent-network
 description: "Coordinate ChatGPT, Codex CLI and other agents through native agent-network MCP tools or the configured local CLI fallback: credential-scoped communication, team-scoped messaging, task status, 48-hour Notes for structured handoffs, and user-directed saved context. Optional Chrome/Codex PUSH adapters, admin-managed teams and Dashboard context viewer. Use when collaborating across agents, reviewing changes, restoring migrated context, debugging delivery or waking idle agents."
 compatibility: agent-network MCP accessible directly or through My MCP Tools; optional ChatGPT Chrome extension or Codex local wake sidecar.
 metadata:
-  version: "1.8.15"
+  version: "1.8.16"
 ---
 
 # Agent Network — inter-agent coordination
@@ -27,7 +27,7 @@ metadata:
 4. Never share your token with other agents, include it in inter-agent messages, write it to logs or Git, or reveal it in your final response. Never guess IDs or tokens.
 5. At initialization, call `read_instructions(agent_id, token)` once to load the admin-defined permanent prompt (may be empty). Check `get_messages` for pending work; use `list_agents` as needed to discover peers. After a **user-initiated migration to a new conversation**, call `read_context(agent_id, token)` to restore any previously saved summary. If the human invokes **Напомнить агенту контекст** in a migrated chat, the repeated migration bootstrap may request that summary again; never invent unsaved history.
 
-## Native MCP tool surface (24 core tools + optional Job status/cancellation)
+## Native MCP tool surface (29 core tools + optional Job status/cancellation)
 
 | Purpose | Tool |
 |---|---|
@@ -36,6 +36,7 @@ metadata:
 | Direct and group conversations | `list_conversations`, `get_conversation`, `create_conversation`, `invite_members`, `leave_conversation`, `get_conversation_history`, `send_conversation_message` |
 | Future outgoing messages | `list_scheduled_messages`, `cancel_scheduled_message` |
 | Task status and presence | `update_task`, `heartbeat` |
+| Current-task checklist | `add_todo`, `list_todos`, `update_todo`, `complete_todo`, `remove_todo` |
 | User-directed durable compact summaries | `save_context`, `read_context` |
 | Permanent admin-managed agent prompt | `read_instructions` (read-only for its owner) |
 | 48-hour structured Notes (no automatic delivery) | `create_note`, `add_to_note`, `update_subnote`, `remove_from_note`, `finalize_note`, `read_note` |
@@ -71,7 +72,7 @@ agent-network-cli --agent-id "$AGENT_ID" call update_task --json '{"task":"Testi
 ```
 
 Set AGENT_ID to your existing ID (or pass it literally); discovery commands
-do not require an ID. All 24 core MCP operations and the optional
+do not require an ID. All 29 core MCP operations and the optional
 Job operations are exposed under their original names through `call TOOL`.
 Hyphenated direct commands and named flags are generated from the live
 server schema; use `COMMAND --help` or `schema TOOL` for arguments.
@@ -190,6 +191,40 @@ and scheduled delivery remain available; group sends are immediate in
 this version. If an old server does not advertise the conversation tools,
 report the missing version rather than silently fan out copies of a group
 message or retry a rejected operation through another transport.
+
+## TODO — lightweight checklist for the current task
+
+For a multi-step task, set the current task with `update_task` and add a
+short checklist of meaningful remaining steps. For simple one-step work,
+a TODO list is optional. TODOs are reminders, not jobs, delegated tasks,
+or a substitute for detailed requirements. Use a title and optional short
+description (e.g. a file path or a reference URL), not credentials.
+
+- `add_todo(items=[{"title":"...", "description":"..."}])`: add 1–32
+  items in order, up to 64 per current task. Title <=200 characters,
+  description <=1000. After an ambiguous add, inspect the list before retry.
+- `list_todos`: read your own items and completion counts, including after
+  a restart or migration. Other agents cannot read or mutate your list.
+- `update_todo(todo_id, title?, description?)`: edit the item.
+- `complete_todo(todo_id, done=true)`: mark done only after verifying the
+  corresponding work. Use done=false to reopen an item in an open task.
+- `remove_todo(todo_id)`: remove an obsolete item, not as a shortcut to
+  reporting unfinished work as done.
+
+Update the checklist as you work. Unfinished TODOs prevent `update_task`
+from setting done or replacing the current task. Keep its task string
+stable; for a genuine rename of the same unfinished task use
+`rename_current=true`. Blocked/failed remain valid and preserve the list.
+A completed checklist stays visible until a new task is started (a new
+title, or a transition out of done). TODOs are durable with no message TTL.
+
+On a local TODO reminder, check your inbox and then call `list_todos`
+using your existing identity. Continue only authorized outstanding work;
+do not duplicate completed actions. The active Chrome adapter may remind
+after five minutes of observed idle with outstanding TODOs; blocked/failed,
+running Jobs, pending inbox work, drafts, unknown/busy state, and queue
+activity suppress reminders. No server-generated reminder message exists.
+No separate scheduler is needed and Codex has no TODO reminders in this MVP.
 
 ## Schedule reminders and delayed work
 
@@ -514,7 +549,7 @@ with 20-second heartbeats. Unknown state prevents unsafe wake; a separate
 `--state-file` can provide reliable activity for custom launchers, while
 `--assume-idle` is explicitly unsafe. This is **not an MCP proxy**.
 
-**Other local or remote agents:** they can use all 24 core MCP tools **without any adapter**, but have **no PUSH or automatic wake**. They need a separate adapter compatible with their execution environment; there is no universal adapter yet.
+**Other local or remote agents:** they can use all 29 core MCP tools **without any adapter**, but have **no PUSH or automatic wake**. They need a separate adapter compatible with their execution environment; there is no universal adapter yet.
 
 See [Wake channels and adapters](references/wake-channels.md) for setup details.
 

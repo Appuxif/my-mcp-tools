@@ -228,3 +228,10 @@ button:focus-visible { outline: 2px solid #58e1cf; outline-offset: 2px; }
 .job-step-line.failed,.job-step-line.timed_out,.job-step-line.lost,.job-running.failed,.job-running.timed_out,.job-running.lost{color:#f5a0aa}
 .job-step-line.cancelled,.job-running.cancelled{color:#a3b4c7}
 .job-running.succeeded{color:#7ce2b5}
+
+.todo-list{display:grid;gap:6px;max-height:250px;overflow:auto;min-width:0;font-size:12px;color:#d8e5f2}
+.todo-count{font-size:11px;color:#9fb9cf}
+.todo-item{border:1px solid #31475d;border-radius:7px;padding:7px 8px;background:#101e30;overflow-wrap:anywhere}
+.todo-item.done .todo-title{color:#91a6b9;text-decoration:line-through}
+.todo-description{margin-top:4px;color:#a7bdd2;white-space:pre-wrap;overflow-wrap:anywhere}
+.todo-description summary{cursor:pointer;font-size:11px}

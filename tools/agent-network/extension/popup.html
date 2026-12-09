@@ -74,6 +74,13 @@ small.hint{display:block;color:#8096af;font-size:10px;margin:9px 0 0;line-height
 .job-step-line.failed,.job-step-line.timed_out,.job-step-line.lost,.job-running.failed,.job-running.timed_out,.job-running.lost{color:#f5a0aa}
 .job-step-line.cancelled,.job-running.cancelled{color:#a3b4c7}
 .job-running.succeeded{color:#7ce2b5}
+
+.todo-list{display:grid;gap:6px;max-height:250px;overflow:auto;min-width:0;font-size:12px;color:#d8e5f2}
+.todo-count{font-size:11px;color:#9fb9cf}
+.todo-item{border:1px solid #31475d;border-radius:7px;padding:7px 8px;background:#101e30;overflow-wrap:anywhere}
+.todo-item.done .todo-title{color:#91a6b9;text-decoration:line-through}
+.todo-description{margin-top:4px;color:#a7bdd2;white-space:pre-wrap;overflow-wrap:anywhere}
+.todo-description summary{cursor:pointer;font-size:11px}
 </style>
 </head>
 <body>
@@ -138,6 +145,11 @@ small.hint{display:block;color:#8096af;font-size:10px;margin:9px 0 0;line-height
 <small class="hint">Привязка и перенос не прерывают генерацию ответа и не отправляют сообщений. Если у пустой страницы ещё нет ID беседы, расширение дождётся первого сообщения пользователя, затем покажет точный URL для подтверждения привязки — без служебной переписки. Инструкции можно отправить или скопировать кнопкой; первый PUSH тоже представит агента. Скопированный текст содержит приватный токен. Плавающее окно открывается только этой кнопкой.</small>
 </section>
 
+<section class="section" id="todo-section" hidden>
+  <div class="section-title">TODO · ТЕКУЩАЯ ЗАДАЧА</div>
+  <div id="todo-list" class="todo-list" role="status">Загрузка…</div>
+  <small class="hint">Напоминания после 5 минут простоя активного агента.</small>
+</section>
 <section class="section" id="jobs-section" hidden>
   <div class="section-title">JOBS · АКТИВНЫЕ И ПОСЛЕДНИЕ ЦЕПОЧКИ</div>
   <div id="jobs-list" class="job-list" role="status">Загрузка…</div>

@@ -496,3 +496,10 @@ body.jobs-open{overflow:hidden}
 .jobs-chain-details summary{cursor:pointer}
 .jobs-chain-step{border-top:1px solid #2d4054;margin-top:5px;padding-top:5px;overflow-wrap:anywhere}
 .jobs-chain-step .jobs-log-path{margin-top:3px}
+
+.todo-list{display:grid;gap:6px;max-height:250px;overflow:auto;min-width:0;font-size:12px;color:#d8e5f2}
+.todo-count{font-size:11px;color:#9fb9cf}
+.todo-item{border:1px solid #31475d;border-radius:7px;padding:7px 8px;background:#101e30;overflow-wrap:anywhere}
+.todo-item.done .todo-title{color:#91a6b9;text-decoration:line-through}
+.todo-description{margin-top:4px;color:#a7bdd2;white-space:pre-wrap;overflow-wrap:anywhere}
+.todo-description summary{cursor:pointer;font-size:11px}

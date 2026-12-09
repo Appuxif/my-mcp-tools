@@ -443,3 +443,64 @@ test('contenteditable whitespace normalization at insertion preserves exact rend
   assert.equal((await changed.run(retryMsg)).ok,false);
   assert.equal(changed.clicks(),0);
 });
+
+const todoMsg={...pushMsg,wakeId:'todo-1',text:'[Agent Network TODO reminder]\nCheck TODOs',todoReminder:true,expectedComposerActivityAt:0};
+const forgetTodo={type:'agent:forget-wake',wakeId:todoMsg.wakeId};
+test('definitively cancelled never-clicked TODO draft is cleared, normal inbox PUSH can send',async()=>{
+  let pendingInbox=false;
+  const page=chat({fastClock:true,clickClears:true,authorize:async()=>{
+    if(!pendingInbox){pendingInbox=true;return {ok:true,allowed:false};}
+    return {ok:true,allowed:true};
+  }});
+  const result=await page.run(todoMsg);
+  assert.equal(result.ok,false);
+  assert.equal(page.clicks(),0);
+  assert.equal(page.getText(),'');
+  assert.equal((await page.run({type:'agent:probe'})).state,'idle');
+  assert.equal((await page.run(pushMsg)).submitted,true);
+  assert.equal(page.clicks(),1);
+});
+test('forget of a pending unchanged TODO cleans it before a regular PUSH',async()=>{
+  const page=chat({fastClock:true,buttonDisabled:true,clickClears:true});
+  assert.equal((await page.run(todoMsg)).retryableWake,true);
+  assert.equal(page.getText(),todoMsg.text);
+  await page.run(forgetTodo);
+  assert.equal(page.getText(),'');
+  page.enableButton();
+  assert.equal((await page.run(pushMsg)).submitted,true);
+});
+test('TODO cancellation preserves user edits, restored text, attachments, navigation and attempted clicks',async()=>{
+  for(const mutate of [
+    p=>p.editText('my draft'),
+    p=>{p.editText('changed');p.editText(todoMsg.text);},
+    p=>p.changeText('different draft'),
+    p=>p.attach(),
+    p=>p.navigate('https://chatgpt.com/c/other'),
+    p=>p.setBusy(true),
+  ]){
+    const page=chat({fastClock:true,buttonDisabled:true});
+    await page.run(todoMsg);
+    mutate(page);
+    const before=page.getText();
+    await page.run(forgetTodo);
+    assert.equal(page.getText(),before);
+    assert.equal(page.clicks(),0);
+  }
+  const page=chat({fastClock:true});
+  assert.equal((await page.run(todoMsg)).notSubmitted,false);
+  await page.run(forgetTodo);
+  assert.equal(page.clicks(),1);
+  assert.equal(page.getText(),todoMsg.text);
+});
+test('final denial preserves edited TODO text and ordinary PUSH drafts',async()=>{
+  let page;
+  page=chat({fastClock:true,authorize:async()=>{page.editText('user draft');return {ok:true,allowed:false};}});
+  assert.equal((await page.run(todoMsg)).ok,false);
+  assert.equal(page.getText(),'user draft');
+  const normal=chat({fastClock:true,authorize:async()=>({ok:true,allowed:false})});
+  assert.equal((await normal.run(pushMsg)).ok,false);
+  assert.equal(normal.getText(),pushMsg.text);
+  const ambiguous=chat({fastClock:true,authorize:async()=>({ok:true,allowed:false,discardTodo:false})});
+  assert.equal((await ambiguous.run(todoMsg)).ok,false);
+  assert.equal(ambiguous.getText(),todoMsg.text);
+});

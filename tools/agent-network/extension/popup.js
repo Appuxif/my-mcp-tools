@@ -131,17 +131,19 @@ let jobsRefreshing=0;
 async function refreshJobs() {
   const generation=++jobsRequest;
   $('jobs-section').hidden=!ownAgent?.agentId;
-  if(!ownAgent?.agentId){$('jobs-list').textContent='';return;}
+  $('todo-section').hidden=!ownAgent?.agentId;
+  if(!ownAgent?.agentId){$('jobs-list').textContent='';AgentNetworkStatus.renderTodos($('todo-list'),null,document);return;}
   const aid=ownAgent.agentId;
   jobsRefreshing++;
   try {
     const r=await request('network:jobs');
     if(generation!==jobsRequest||ownAgent?.agentId!==aid)return;
+    AgentNetworkStatus.renderTodos($('todo-list'),r.todos,document);
     const list=$('jobs-list');
     const count=AgentNetworkStatus.renderActiveJobs(list,r.jobs,
       r.serverNow??Date.now()/1000,document);
     if(!count)list.textContent='Нет активных Jobs или недавних цепочек';
-  }catch{if(generation===jobsRequest&&ownAgent?.agentId===aid)$('jobs-list').textContent='Статус Jobs недоступен';}
+  }catch{if(generation===jobsRequest&&ownAgent?.agentId===aid){$('jobs-list').textContent='Статус Jobs недоступен';AgentNetworkStatus.renderTodos($('todo-list'),null,document);}}
   finally{jobsRefreshing--;}
 }
 async function refreshSchedule() {

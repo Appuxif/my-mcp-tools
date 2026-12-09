@@ -163,9 +163,39 @@ def build_operations(store, broker):
                                                text,task_id,client_message_id)
 
     @registry.add
-    def update_task(agent_id: str, token: AgentCredential, task: str, status: str) -> dict:
-        """Set current task and status: idle, working, blocked, done or failed."""
-        return store.update_task(agent_id, token, task, status)
+    def update_task(agent_id: str, token: AgentCredential, task: str, status: str,
+                    rename_current: bool = False) -> dict:
+        """Set task/status. Unfinished TODOs block done and task replacement.
+        Use rename_current=True to rename the same unfinished task."""
+        return store.update_task(agent_id, token, task, status, rename_current)
+
+    @registry.add
+    def add_todo(agent_id: str, token: AgentCredential, items: list[dict[str,str]]) -> dict:
+        """Add 1–32 checklist items to your current task: title, optional description.
+        Maximum 64 items. Inspect list_todos before retrying an ambiguous add."""
+        return store.add_todo(agent_id,token,items)
+
+    @registry.add
+    def list_todos(agent_id: str, token: AgentCredential) -> dict:
+        """Read your current task's ordered TODOs and progress; no peer access."""
+        return store.list_todos(agent_id,token)
+
+    @registry.add
+    def update_todo(agent_id: str, token: AgentCredential, todo_id: str,
+                    title: str | None = None, description: str | None = None) -> dict:
+        """Edit one checklist item. Omitted fields remain unchanged."""
+        return store.update_todo(agent_id,token,todo_id,title,description)
+
+    @registry.add
+    def complete_todo(agent_id: str, token: AgentCredential, todo_id: str,
+                      done: bool = True) -> dict:
+        """Set TODO completion idempotently; done=false reopens an item in an open task."""
+        return store.complete_todo(agent_id,token,todo_id,done)
+
+    @registry.add
+    def remove_todo(agent_id: str, token: AgentCredential, todo_id: str) -> dict:
+        """Remove one obsolete item from your current checklist."""
+        return store.remove_todo(agent_id,token,todo_id)
 
     @registry.add
     def save_context(agent_id: str, token: AgentCredential, context: str) -> dict:

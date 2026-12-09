@@ -29,7 +29,12 @@ availability, never to bypass a denied operation or safety decision.
 | `get_conversation_history` | `agent_id`, `token`, `conversation_id`; optional `before` or `after` (integer sequence), `limit=30` (1–50) | Ordered retained history, own ACK / outgoing aggregate delivery status, `has_more`, `next_cursor`. |
 | `send_conversation_message` | `agent_id`, `token`, `conversation_id`, `text`; optional `task_id`, `client_message_id` | One shared `message_id`, room ID, sequence, duplicate flag; independent deliveries. |
 
-| `update_task` | `agent_id`, `token`, `task`, `status` | Updated agent entry. Valid statuses: `idle`, `working`, `blocked`, `done`, `failed`. |
+| `update_task` | `agent_id`, `token`, `task`, `status`; optional `rename_current=false` | Updated agent entry. Unfinished TODOs block done and task replacement. Explicit rename preserves the checklist. |
+| `add_todo` | `agent_id`, `token`, `items` (array of title and optional description objects) | Adds 1–32 items, max 64 in current task. Returns items with todo_id, title, description, created_at, completed_at, done. |
+| `list_todos` | `agent_id`, `token` | Owner-only task, task_status, ordered items, total, done. |
+| `update_todo` | `agent_id`, `token`, `todo_id`; optional title, description | Edited item. |
+| `complete_todo` | `agent_id`, `token`, `todo_id`; optional done=true | Updated item; idempotent completion/reopen. Reopening requires an open task. |
+| `remove_todo` | `agent_id`, `token`, `todo_id` | Removes obsolete item, returns todo_id and removed=true. |
 | `heartbeat` | `agent_id`, `token` | `{"ok": true}`; updates MCP activity, not actual process or UI state. |
 | `save_context` | `agent_id`, `token`, `context` | Overwrites the caller's persistent compact summary (max 128 KiB UTF-8). `saved`, `updated_at`, `bytes`. Only on **explicit user request**. |
 | `read_context` | `agent_id`, `token` | Returns `exists`, `context`, `updated_at` for that agent only. On **user request or user-initiated migration**; not routine polling. |
@@ -73,7 +78,7 @@ An agent connected directly to the native MCP calls `get_messages` without going
 
 ### Local CLI fallback
 
-The centrally configured local CLI exposes these same 24 tools and all
+The centrally configured local CLI exposes these same 29 tools and all
 optional Job commands via `agent-network-cli tools`, `schema TOOL`,
 and `--agent-id ID call TOOL --json JSON`. The CLI requires only the
 existing agent ID, not the agent token; do not include either identity field

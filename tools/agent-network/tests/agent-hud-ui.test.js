@@ -146,6 +146,7 @@ function createPage(registered=true, {delayInitialStatus=false}={}) {
     flush,els,preferences,requests,location,intervalCallbacks,
     setRegistered(value){isRegistered=value;},
     setJobs(jobs){response.status.jobs=jobs;},
+    setTodos(todos){response.status.todos=todos;},
     releaseInitialStatus(value={ok:true,visible:false}){
       assert.ok(resolveInitialStatus,'No pending status request');
       resolveInitialStatus(value);
@@ -401,4 +402,25 @@ test('HUD renders numbered colored step dots and failure names after chain compl
   assert.equal(page.els.get('jobs-row').hidden,false);
   assert.match(page.els.get('jobs').textContent,/3\/4 завершено/);
   assert.match(page.els.get('jobs').textContent,/1 пропущено/);
+});
+
+test('HUD renders current TODO status and literal expandable descriptions',async()=>{
+  const page=createPage();
+  const items=[{id:'one',title:'Code',done:true},{id:'two',title:'Tests',description:'<img onerror=alert(1)>',done:false}];
+  page.setTodos(items);
+  await showHud(page);
+  const list=page.els.get('todos');
+  assert.equal(page.els.get('todo-row').hidden,false);
+  assert.match(list.textContent,/1 \/ 2 выполнено/);
+  assert.equal(list.children[1].className,'todo-item done');
+  assert.match(list.children[2].textContent,/<img onerror=alert\(1\)>/);
+  const detail=list.children[2].children[1];
+  assert.equal(detail.tagName,'DETAILS');
+  for(const callback of page.intervalCallbacks)callback();
+  await page.flush();
+  assert.equal(list.children[2].children[1],detail);
+  page.setTodos(items.map(t=>({...t,done:true})));
+  for(const callback of page.intervalCallbacks)callback();
+  await page.flush();
+  assert.match(list.textContent,/2 \/ 2 выполнено/);
 });

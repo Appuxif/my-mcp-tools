@@ -23,6 +23,7 @@ function networkHarness({
   registrationDelay=0,transferCommitDelay=0,sendDelay=0,socketStartsOpen=true,noAdmin=false,
   rotatedToken=null,remoteAgentIds=null,remoteProfiles=[],registryFails=false,networkDown=false,
   remoteBindConflict=false,queueSupport=false,realTraffic=false,countSupport=false,initialTranscripts={},wakeResponses=null,
+  todoMeta=null, fakeTime=false, beforeTodoAuthorize=null,
 }={}) {
   const data = {
     agentsByChat:initial || {},
@@ -47,6 +48,8 @@ function networkHarness({
   let foreignLease=remoteForeignLease;
   let foreignLeaseAfterAbort=null;
   let hudRequests=0;
+  let clock=1_000_000;
+  let uuidCounter=0;
   const hook=name=>({addListener(fn){listeners[name]=fn;}});
   const chrome={
     webRequest:{onBeforeRequest:hook('before'),onCompleted:hook('done'),onErrorOccurred:hook('failed')},
@@ -78,6 +81,7 @@ function networkHarness({
           }
           case 'agent:probe':
             if(tabs.get(tabId)?.limitAlert)return {ok:true,state:'exhausted',url:tabs.get(tabId).url};
+            if(todoMeta)return {ok:true,state:tabs.get(tabId)?.todoState||'idle',url:tabs.get(tabId)?.url,composerActivityAt:tabs.get(tabId)?.composerActivityAt||0};
             if(queueSupport)return {ok:true,state:tabs.get(tabId)?.queueState||'idle',url:tabs.get(tabId)?.url};
             if(probeDraftAfterPrimer && primerSubmitted)
               return {state:'draft',reason:'composer contains user text'};
@@ -96,9 +100,11 @@ function networkHarness({
           }
           case 'agent:send': {
             if(message.retryWake && wakeResponses){
+              if(message.todoReminder)await beforeTodoAuthorize?.(todoMeta);
               const result=await new Promise(resolve=>listeners.message({
                 type:'network:authorize-wake-submit',wakeId:message.wakeId,url:message.url,
               },{tab:tabs.get(tabId),url:tabs.get(tabId)?.url,frameId:0},resolve));
+              events.push({kind:'wakeAuthorization',wakeId:message.wakeId,allowed:result.allowed,discardTodo:result.discardTodo});
               if(!result.allowed)return {ok:false,error:'Wake not authorized'};
               return wakeResponses.shift()||{ok:true,submitted:true};
             }
@@ -365,7 +371,7 @@ function networkHarness({
                  (a?.token===options.headers['X-Agent-Token'] ||
                   (rotatedToken && rotatedToken===options.headers['X-Agent-Token'])));
       return {ok:!!agent,status:agent?200:403,async json(){
-        return agent?{agents:[{agent_id:agent.agentId,name:agent.name}]}:{detail:'Invalid token'};
+        return agent?{agents:[{agent_id:agent.agentId,name:agent.name,...(todoMeta||{})}]}:{detail:'Invalid token'};
       }};
     }
     if(url.endsWith('/api/v1/agents/profile')){
@@ -375,6 +381,7 @@ function networkHarness({
   };
   const context=vm.createContext({
     chrome,URL,console,fetch,WebSocket:Socket,AbortSignal,
+    ...(fakeTime?{Date:class extends Date{static now(){return clock;}},crypto:{randomUUID(){return 'local-todo-'+(++uuidCounter);}}}:{}),
     ...(queueSupport?{AgentNetworkMessageQueue:require('../extension/message-queue.js')}:{}),
     ...(countSupport?{AgentNetworkChatCounts:require('../extension/chat-counts.js')}:{}),
     Promise,setTimeout,importScripts(){},
@@ -421,6 +428,7 @@ function networkHarness({
     },
     alarm:async()=>{listeners.alarm({name:'agent-network-resume'});await tick();},
     ping:async()=>{for(const fn of intervals.values())fn();await tick();},
+    advance:ms=>{clock+=ms;},
     open:(tabId,url)=>{tabs.set(tabId,{id:tabId,url});},
     allowBindingLookups:()=>{bindingLookupDown=false;},
     setBindingLookupDown:value=>{bindingLookupDown=!!value;},
@@ -2972,4 +2980,77 @@ test('unrelated network activity before the first click ends recovery without ma
   assert.equal(h.events.filter(e=>e.type==='agent:retry-wake').length,0);
   assert.ok(h.events.some(e=>e.payload?.wake_id==='retry-id'&&e.payload.status==='rejected'));
   assert.equal(h.data.agentsByChat[PLAIN].identityIntroduced,false);
+});
+
+async function todoHarness(overrides={}, options={}) {
+  const todoMeta={current_task:'Feature',task_status:'working',last_mcp_activity:10,
+    pending_messages:0,jobs:[],todos:[{todo_id:'check',title:'Tests',done:false}],...overrides};
+  const h=networkHarness({urls:[PLAIN],todoMeta,fakeTime:true,realTraffic:true,
+    wakeResponses:[],socketStartsOpen:false,...options});
+  await h.start(10);h.sockets[0].open();await h.tick();
+  const advance=async(n=1)=>{for(let i=0;i<n;i++){h.advance(20000);await h.ping();}};
+  const sends=()=>h.events.filter(e=>e.type==='agent:send'&&e.body.text.includes('[Agent Network TODO reminder]'));
+  return {h,todoMeta,advance,sends};
+}
+test('local TODO wake requires five minutes of observed idle and never sends server wake_result',async()=>{
+  const {h,advance,sends}=await todoHarness();
+  await advance(15);assert.equal(sends().length,0);
+  await advance(1);assert.equal(sends().length,1);
+  assert.match(sends()[0].body.text,/list_todos/);
+  assert.equal(h.events.some(e=>e.payload?.type==='wake_result'),false);
+  await advance(15);assert.equal(sends().length,1);
+  await advance(1);assert.equal(sends().length,2);
+});
+test('TODO timer resets for busy, user edits, new MCP activity, reload and observation gaps',async()=>{
+  for(const reset of [
+    async(h,m,advance)=>{h.tabs.get(10).todoState='busy';await advance();h.tabs.get(10).todoState='idle';},
+    async(h)=>{h.tabs.get(10).composerActivityAt=123;},
+    async(h,m)=>{m.last_mcp_activity=11;},
+    async(h)=>{await h.reload(10);},
+    async(h)=>{h.advance(60000);},
+  ]){
+    const {h,todoMeta,advance,sends}=await todoHarness();
+    await advance(14);await reset(h,todoMeta,advance);await advance(2);
+    assert.equal(sends().length,0);
+    await advance(14);assert.equal(sends().length,1);
+  }
+});
+test('TODO wake suppressed with completed/paused lists, running jobs, inbox work and drafts',async()=>{
+  for(const overrides of [
+    {todos:[{todo_id:'check',done:true}]},{task_status:'blocked'},{task_status:'failed'},
+    {jobs:[{status:'running'}]},{pending_messages:1},{todos:undefined}
+  ]){
+    const {advance,sends}=await todoHarness(overrides);
+    await advance(20);assert.equal(sends().length,0);
+  }
+  const {h,advance,sends}=await todoHarness();
+  h.tabs.get(10).todoState='draft';await advance(20);assert.equal(sends().length,0);
+  h.tabs.get(10).todoState='idle';await advance(16);assert.equal(sends().length,1);
+});
+
+test('inbox arriving after TODO insertion denies local submit and requests safe draft cleanup',async()=>{
+  const {h,advance,sends}=await todoHarness({},{
+    beforeTodoAuthorize:meta=>{meta.pending_messages=1;}
+  });
+  await advance(16);
+  assert.equal(sends().length,1);
+  const id=sends()[0].body.wakeId;
+  assert.ok(h.events.some(e=>e.kind==='wakeAuthorization'&&e.wakeId===id&&e.allowed===false&&e.discardTodo===true));
+  assert.ok(h.events.some(e=>e.type==='agent:forget-wake'&&e.body.wakeId===id&&e.body.discardTodo===true));
+  h.sockets[0].receive({type:'wake',wake_id:'inbox-after-todo',pending_count:1});await h.tick();
+  assert.ok(h.events.some(e=>e.payload?.wake_id==='inbox-after-todo'&&e.payload.status==='submitted'));
+});
+test('pending local reminder cancelled when inbox arrives; ambiguous submission cannot be discarded',async()=>{
+  for(const notSubmitted of [true,false]){
+    const {h,todoMeta,advance,sends}=await todoHarness({},{
+      wakeResponses:[{ok:false,retryableWake:true,notSubmitted}]
+    });
+    await advance(16);
+    assert.equal(sends().length,1);
+    const id=sends()[0].body.wakeId;
+    todoMeta.pending_messages=1;
+    await advance();
+    assert.ok(h.events.some(e=>e.type==='agent:forget-wake'&&e.body.wakeId===id&&e.body.discardTodo===notSubmitted));
+    assert.equal(h.events.filter(e=>e.type==='agent:retry-wake').length,0);
+  }
 });

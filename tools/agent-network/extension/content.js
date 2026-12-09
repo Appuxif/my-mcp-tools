@@ -214,7 +214,7 @@
     sel.removeAllRanges();
     sel.addRange(range);
     let ok = false;
-    try { ok = document.execCommand('insertText', false, text); } catch {}
+    try { ok = document.execCommand(text ? 'insertText' : 'delete', false, text); } catch {}
     if (!ok) {
       input.textContent = text;
       input.dispatchEvent(new InputEvent('input', {
@@ -227,6 +227,7 @@
   // Never adopt arbitrary drafts (including pasted wake-looking text).
   const WAKE_RETRY_MS=5*60_000, WAKE_MAX_CLICKS=3;
   let ownedWake=null;
+  let composerActivityAt=0;
   const composerText=input=>(input?.value??input?.innerText??input?.textContent??'')
     .replace(/\r\n/g,'\n').trim();
   function ownsWake(wake) {
@@ -245,14 +246,31 @@
   // Any real user edit revokes ownership permanently, even if the old
   // text is later restored. Programmatic insertion occurs before arming.
   document.addEventListener?.('beforeinput',event=>{
-    if(ownedWake && event.isTrusted && (event.target===editor()||editor()?.contains?.(event.target)))
-      abandonWake();
+    if(event.isTrusted && (event.target===editor()||editor()?.contains?.(event.target))) {
+      composerActivityAt=Date.now();
+      if(ownedWake)abandonWake();
+    }
   },true);
   document.addEventListener?.('input',event=>{
-    if(ownedWake && event.isTrusted && (event.target===editor()||editor()?.contains?.(event.target)))
-      abandonWake();
+    if(event.isTrusted && (event.target===editor()||editor()?.contains?.(event.target))) {
+      composerActivityAt=Date.now();
+      if(ownedWake)abandonWake();
+    }
   },true);
   function abandonWake() {ownedWake=null;}
+  // Only discard an untouched local reminder that has never attempted a
+  // click. Do not adopt matching text, touch another editor, or clear a
+  // user edit, attachment, or possibly submitted wake.
+  function cancelOwnedWake(wake, discardTodo=true) {
+    if(ownedWake!==wake)return;
+    const input=editor();
+    const discard=discardTodo && wake.todoReminder && wake.clicks===0 &&
+      input===wake.input && ownsWake(wake) && !isGenerating();
+    abandonWake();
+    if(discard) {
+      try {setText(input,'');} catch {/* fail closed; do not retry a destructive edit */}
+    }
+  }
   function acceptedWake(wake) {
     if(ownedWake===wake)ownedWake=null;
     seen.add(wake.id);
@@ -275,7 +293,7 @@
       if(isGenerating() && wake.clicks>0)return acceptedWake(wake);
       if(visibleAlert() || Date.now()-wake.createdAt>=WAKE_RETRY_MS ||
          wake.clicks>=WAKE_MAX_CLICKS) {
-        abandonWake();
+        cancelOwnedWake(wake);
         return {ok:false,notSubmitted:wake.clicks===0,error:'Wake retry stopped'};
       }
       const button=one(sendSelectors);
@@ -291,7 +309,7 @@
           return {ok:false,notSubmitted:wake.clicks===0,error:'Wake draft changed'};
         }
         if(!permission?.ok||!permission.allowed) {
-          abandonWake();
+          cancelOwnedWake(wake,permission?.ok===true && permission.allowed===false && permission.discardTodo!==false);
           return {ok:false,notSubmitted:wake.clicks===0,error:'Wake submission no longer authorized'};
         }
         if(!isGenerating() && !visibleAlert() && button===one(sendSelectors) &&
@@ -344,7 +362,7 @@
     if(armId&&(queueArm?.id!==armId||queueArm.url!==url))
       throw Error('Queue is disabled');
   }
-  async function send(text, expectedUrl, allowNewChat=false, queueArmId=null,flightId=null,retryWakeId=null) {
+  async function send(text, expectedUrl, allowNewChat=false, queueArmId=null,flightId=null,retryWakeId=null,expectedComposerActivityAt=null,todoReminder=false) {
     assertArmed(queueArmId,expectedUrl);
     if (location.href !== expectedUrl)
       throw Error('Conversation changed; wake cancelled');
@@ -367,6 +385,8 @@
     const input = editor();
     assertArmed(queueArmId,expectedUrl);
     assertNotExhausted();
+    if(expectedComposerActivityAt!==null && expectedComposerActivityAt!==composerActivityAt)
+      throw Error('Composer activity changed before TODO reminder');
     // Any new submission invalidates the previous draft ownership.
     abandonWake();
     setText(input, text);
@@ -378,8 +398,8 @@
       const words=value=>value.replace(/\s+/g,' ').trim();
       if(!rendered || words(rendered)!==words(text))
         throw Error('Wake prompt insertion could not be verified');
-      ownedWake={id:retryWakeId,url:expectedUrl,text:rendered,
-        createdAt:Date.now(),clicks:0};
+      ownedWake={id:retryWakeId,url:expectedUrl,text:rendered,input,
+        todoReminder:todoReminder===true,createdAt:Date.now(),clicks:0};
       return submitOwnedWake(ownedWake,6000);
     }
     const deadline = Date.now() + 6000;
@@ -443,7 +463,7 @@
         return {ok:true};
       }
       if(message.type==='agent:forget-wake'){
-        if(ownedWake?.id===message.wakeId)abandonWake();
+        if(ownedWake?.id===message.wakeId)cancelOwnedWake(ownedWake,message.discardTodo!==false);
         return {ok:true};
       }
       if(message.type==='agent:retry-wake'){
@@ -460,7 +480,7 @@
         finally{sending=false;}
       }
       if (message?.type === 'agent:probe')
-        return { ok: true, ...state() };
+        return { ok: true, ...state(), composerActivityAt };
       if (message?.type === 'agent:send') {
         if (message.wakeId && seen.has(message.wakeId))
           return { ok: true, duplicate: true };
@@ -468,7 +488,8 @@
         sending=true;
         try {
           const result = await send(message.text,message.url,message.allowNewChat===true,
-            message.queueArmId,message.flightId,message.retryWake===true?message.wakeId:null);
+            message.queueArmId,message.flightId,message.retryWake===true?message.wakeId:null,
+            message.expectedComposerActivityAt??null,message.todoReminder===true);
           if (message.wakeId && result.submitted) seen.add(message.wakeId);
           return { ok: true, ...result };
         } catch(error){

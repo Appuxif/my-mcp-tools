@@ -665,6 +665,43 @@ idempotent. Do not downgrade the live database after writing group
 messages; restore the pre-upgrade backup if rollback is necessary.
 
 
+## Current-task TODO checklist
+
+Five owner-only tools (native MCP and generic CLI): add_todo (batch
+of 1–32 title/description objects), list_todos, update_todo,
+complete_todo (done=true or false), remove_todo. Maximum 64 per task,
+200-character title and 1000-character description. Entries persist in
+SQLite under the existing agent identity. No separate task entity,
+deadline, priority, or scheduling mechanism. Unfinished items prevent
+done and replacing the task. To rename an unfinished task, use
+update_task with rename_current=true. Blocked and failed preserve TODOs;
+completed items remain visible until the next task begins.
+A later reopen of a completed task starts a fresh checklist.
+Task operations and checklist mutations share the Store lock.
+
+The Basic-authenticated Dashboard inspector and agent table show TODO
+details/progress; the token-scoped HUD and popup show only the bound
+agent's list. Text and reference URLs are displayed as plain text.
+
+Automatic reminders are **Chrome adapter responsibility**. On the
+existing ~20-second idle heartbeat the active owner fetches its own HUD
+metadata. An unfinished checklist with five minutes of observed idle
+can trigger a local guarded wake, with at least five minutes between
+attempts. No server-side reminder rows, messages or wake hints.
+Pending inbox work, running Jobs, blocked/failed tasks, busy/draft/unknown
+UI, deferred queues, changed task/MCP activity and stale observations
+suppress/reset the timer. Navigation/reload/reconnect discard observations.
+The adapter rechecks its binding, task and UI before submission.
+The content script protects drafts using existing safe wake ownership.
+No TODO wake for Codex or MCP-only agents in this MVP.
+Existing message PUSH and Jobs are unchanged.
+
+The additive TODO table is created at server startup; follow the normal
+stop/backup/restart procedure and reload extension/chat tabs to update
+the adapter. Older clients without TODO support retain the old API.
+Do not downgrade a database with open checklists without restoring a
+pre-upgrade backup, since old servers would not enforce the task guard.
+
 ## Local CLI configuration and usage
 
 The core CLI fallback is available whenever the existing server is running.
@@ -716,7 +753,7 @@ check Dashboard before retrying. Cancellation is asynchronous.
 
 ### Full agent operations through CLI
 
-The same 24 core operations registered with MCP are available through
+The same 29 core operations registered with MCP are available through
 the local Basic-authenticated endpoints:
 
 - `GET /api/v1/cli/tools`
@@ -850,7 +887,7 @@ no files, native Telegram group chats, Telegram-side history database or new tea
 
 ## ChatGPT extension
 
-Version **0.9.9** shows group conversations, member counts and group delivery activity in the HUD. Version **0.9.8.1** replaces the native agent-name datalist with a visible scrollable picker, shows the catalog count and preserves selection of stopped agents for migration. Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
+Version **0.9.10** adds current-task TODO lists and local idle reminders. Version **0.9.9** shows group conversations, member counts and group delivery activity in the HUD. Version **0.9.8.1** replaces the native agent-name datalist with a visible scrollable picker, shows the catalog count and preserves selection of stopped agents for migration. Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
 
 **ChatGPT conversation counters:** the HUD and popup show separately the
 number of user messages, ChatGPT messages, and their sum since this local

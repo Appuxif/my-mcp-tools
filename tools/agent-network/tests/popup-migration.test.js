@@ -15,7 +15,7 @@ const EXISTING={
 };
 function createPopup({migrateFails=false,registered=false,agents=[EXISTING],
   deletedBound=false,bindConflictOnce=false,legacyPrimary=false,
-  takeover=false,allowTakeover=true,deferred=null,deferredCancelBlocked=false,clipboardFails=false,pendingTransfer=null,jobs=[]}={}) {
+  takeover=false,allowTakeover=true,deferred=null,deferredCancelBlocked=false,clipboardFails=false,pendingTransfer=null,jobs=[],todos=null}={}) {
   const elements=new Map();
   const el=id=>{
     if(!elements.has(id)){
@@ -57,7 +57,7 @@ function createPopup({migrateFails=false,registered=false,agents=[EXISTING],
         case 'network:available-agents':
           if(deletedBound && current) {current=null;return {ok:true,items:[],removedCurrent:true};}
           return {ok:true,items:current?[]:agents};
-        case 'network:jobs':return {ok:true,jobs,serverNow:175};
+        case 'network:jobs':return {ok:true,jobs,todos,serverNow:175};
         case 'network:schedule-get':
           return {ok:true,schedule};
         case 'network:schedule-set':
@@ -610,4 +610,17 @@ test('explicit picker distinguishes empty catalog and hides choices in bound cha
   const bound=createPopup({registered:true});
   await bound.ready();
   assert.equal(bound.el('known-agents').hidden,true);
+});
+
+test('popup displays and refreshes TODOs of the bound agent',async()=>{
+  const todos=[{id:'t1',title:'Code',done:true},{id:'t2',title:'Tests',description:'/path/to/test.py',done:false}];
+  const p=createPopup({registered:true,todos});
+  await p.ready();
+  const list=p.el('todo-list');
+  assert.equal(p.el('todo-section').hidden,false);
+  assert.match(list.textContent,/1 \/ 2 выполнено/);
+  assert.match(list.textContent,/\/path\/to\/test\.py/);
+  todos[1].done=true;
+  await p.click('jobs-refresh');
+  assert.match(list.textContent,/2 \/ 2 выполнено/);
 });

@@ -16,6 +16,7 @@ from pathlib import Path
 from .mcp_debug import is_secret_field, redact
 from .jobs import JobsMixin, SCHEMA as JOB_SCHEMA
 from .conversations import ConversationsMixin
+from .todos import TodosMixin
 
 
 
@@ -70,7 +71,7 @@ def public_agent(row: sqlite3.Row, *, present: bool = False, active_window: floa
     return data
 
 
-class Store(JobsMixin, ConversationsMixin):
+class Store(JobsMixin, ConversationsMixin, TodosMixin):
     message_ttl_seconds = MESSAGE_TTL_SECONDS
 
     @staticmethod
@@ -301,6 +302,7 @@ class Store(JobsMixin, ConversationsMixin):
                     "ALTER TABLE tool_calls ADD COLUMN arguments_truncated INTEGER NOT NULL DEFAULT 0"
                 )
         self._init_conversations()
+        self._init_todos()
         # Enable incremental compaction on new and existing file-backed DBs.
         # Existing databases need a one-time VACUUM to change auto_vacuum mode.
         if path != ":memory:":
@@ -517,9 +519,13 @@ class Store(JobsMixin, ConversationsMixin):
                 )
             }
             job_counts = self.dashboard_job_counts()
+            todo_lists = {}
+            for row in self.db.execute("SELECT * FROM agent_todos ORDER BY agent_id,created_at,rowid"):
+                todo_lists.setdefault(row["agent_id"], []).append(self._todo_item(row))
             for agent in agents:
                 agent["pending_messages"] = pending.get(agent["agent_id"], 0)
                 agent["job_counts"] = job_counts.get(agent["agent_id"], {"total": 0, "running": 0})
+                agent["todos"] = todo_lists.get(agent["agent_id"], [])
 
             channels = [dict(r) for r in self.db.execute(
                 "SELECT c.channel_id, c.agent_id, a.name AS agent_name, c.kind,"
@@ -571,6 +577,7 @@ class Store(JobsMixin, ConversationsMixin):
             own = self.verify(agent_id, token)
             result = self._public(own, present=agent_id in (present_ids or set()))
             result["jobs"] = self.jobs_for_owner(agent_id)
+            result["todos"] = self._todo_items(agent_id)
             result["pending_messages"] = self.db.execute(
                  "SELECT count(*) FROM eligible_deliveries WHERE recipient_id=? "
                 "AND status='pending' AND created_at>?",
@@ -1942,15 +1949,20 @@ class Store(JobsMixin, ConversationsMixin):
             return {"exists": True, "context": row["context"],
                     "updated_at": row["updated_at"]}
 
-    def update_task(self, agent_id: str, token: AgentCredential, task: str, status: str) -> dict:
-        self.touch_mcp(agent_id, token)
-        if len(task) > 1000 or status not in ("idle", "working", "blocked", "done", "failed"):
-            raise ValueError("Invalid task or status")
-        with self.lock, self.db:
-            self.db.execute(
-                "UPDATE agents SET current_task=?,task_status=?,updated_at=? WHERE agent_id=?",
-                (task, status, now(), agent_id))
-            return self._public(self._agent(agent_id))
+    def update_task(self, agent_id: str, token: AgentCredential, task: str, status: str,
+                    rename_current: bool = False) -> dict:
+        with self.lock:
+            self.touch_mcp(agent_id, token)
+            if (not isinstance(task,str) or len(task)>1000
+                    or status not in ("idle","working","blocked","done","failed")
+                    or not isinstance(rename_current,bool)):
+                raise ValueError("Invalid task or status")
+            with self.db:
+                self._transition_todos(agent_id,task,status,rename_current)
+                self.db.execute(
+                    "UPDATE agents SET current_task=?,task_status=?,updated_at=? WHERE agent_id=?",
+                    (task,status,now(),agent_id))
+                return self._public(self._agent(agent_id))
 
     def connect_channel(self, agent_id: str, token: str, kind: str, channel_id: str,
                         state: str) -> None:

@@ -12,6 +12,7 @@ function forgetLimitRequests(tabId) {
 }
 chrome.webRequest.onBeforeRequest.addListener(details=>{
   if(!traffic.started(details))return;
+  resetTodoIdle(details.tabId);
   const now=Date.now();
   for(const [id,request] of limitRequests)
     if(now-request.at>10*60_000)limitRequests.delete(id);
@@ -224,10 +225,10 @@ const connections = new Map(); // tabId -> { socket, interval, key }
 const connectionLocks = new Map(); // conversation -> in-flight connect attempt
 // Only agent-scoped metadata; never fetch the administrator dashboard.
 const agentStatusCache = new Map();
-async function cachedAgentStatus(server, record) {
+async function cachedAgentStatus(server, record, fresh=false) {
   const key = server + '|' + record.agentId;
   const current = agentStatusCache.get(key);
-  if (current && Date.now() - current.at < 4000) return current.promise;
+  if (!fresh && current?.token===record.token && Date.now() - current.at < 4000) return current.promise;
   const promise = (async () => {
     const response = await fetch(server + '/api/v1/agents/hud', {
       method: 'GET',
@@ -243,7 +244,7 @@ async function cachedAgentStatus(server, record) {
     if (!response.ok) throw Error(data.detail || 'Agent status HTTP ' + response.status);
     return data;
   })();
-  agentStatusCache.set(key, {at:Date.now(),promise});
+  agentStatusCache.set(key, {at:Date.now(),promise,token:record.token});
   if (agentStatusCache.size > 30) agentStatusCache.delete(agentStatusCache.keys().next().value);
   try { return await promise; }
   catch (error) {
@@ -370,7 +371,8 @@ function forgetPendingWake(tabId) {
   const pending=pendingWakes.get(Number(tabId));
   if(!pending)return;
   pendingWakes.delete(Number(tabId));
-  void rawTabMessage(tabId,{type:'agent:forget-wake',wakeId:pending.id}).catch(()=>{});
+  return rawTabMessage(tabId,{type:'agent:forget-wake',wakeId:pending.id,
+    ...(pending.todo?{discardTodo:!pending.clickAttempted&&!wakeRequestObserved(pending)}:{})}).catch(()=>{});
 }
 function wakeRequestObserved(pending) {
   return (traffic.lastStarted?.(pending.tabId)??-Infinity)>=pending.createdAt;
@@ -383,28 +385,37 @@ async function wakeStillAuthorized(pending) {
      migratingKeys.has(pending.key) || chatExhausted(pending.key))return false;
   const tab=await chrome.tabs.get(pending.tabId).catch(()=>null);
   const record=(await storage())[pending.key];
-  return pendingWakes.get(pending.tabId)===pending &&
+  const authorized=pendingWakes.get(pending.tabId)===pending &&
     connections.get(pending.tabId)?.socket===pending.ws &&
     pending.ws.readyState===WebSocket.OPEN &&
     tab?.url===pending.url && tab.status!=='loading' && record?.active &&
     Number(record.ownerTabId)===pending.tabId &&
     record.agentId===pending.agentId && record.token===pending.token &&
     !migratingKeys.has(pending.key) && !chatExhausted(pending.key,record);
+  if(!authorized)return false;
+  if(pending.todo) {
+    const agent=await freshTodoAgent(pending.tabId,record,pending.ws).catch(()=>null);
+    return pendingWakes.get(pending.tabId)===pending &&
+      sameTodoWork(agent,pending.todo) && !wakeRequestObserved(pending);
+  }
+  return true;
 }
 async function authorizeWakeSubmit(message,sender) {
   const pending=pendingWakes.get(Number(sender?.tab?.id));
   if(!pending || sender.frameId!==0 || sender.url!==pending.url ||
      message.url!==pending.url || message.wakeId!==pending.id)
     return {allowed:false};
-  if(await messageQueues?.blocksExternal(pending.key))return {allowed:false};
+  if(await messageQueues?.blocksExternal(pending.key))return {allowed:false,
+    ...(pending.todo?{discardTodo:!pending.clickAttempted&&!wakeRequestObserved(pending)}:{})};
   const allowed=await wakeStillAuthorized(pending) &&
     chatSendLocks.has(pending.key) && !wakeRequestObserved(pending) &&
     traffic.snapshot(pending.tabId).phase==='idle';
-  return {allowed};
+  return {allowed,...(pending.todo?{discardTodo:!pending.clickAttempted&&!wakeRequestObserved(pending)}:{})};
 }
 async function finishPendingWake(pending,submitted) {
   if(pendingWakes.get(pending.tabId)!==pending)return;
-  forgetPendingWake(pending.tabId);
+  const cleanup=forgetPendingWake(pending.tabId);
+  if(pending.todo)await cleanup;
   if(submitted) {
     recentChatSends.set(pending.key,Date.now());
     if(pending.introduce)await updateRecords(entries=>{
@@ -413,7 +424,7 @@ async function finishPendingWake(pending,submitted) {
         current.identityIntroduced=true;
     });
   }
-  if(pending.ws.readyState===WebSocket.OPEN)
+  if(!pending.todo && pending.ws.readyState===WebSocket.OPEN)
     pending.ws.send(JSON.stringify({type:'wake_result',wake_id:pending.id,
       status:submitted?'submitted':'rejected'}));
 }
@@ -448,7 +459,10 @@ async function retryPendingWake(tabId,ws) {
     // Retry the click, never reinsert the prompt or guess draft ownership.
     try {
       await withChatSendLock(pending.key,async()=>{
-        if(!await wakeStillAuthorized(pending))return;
+        if(!await wakeStillAuthorized(pending)){
+          if(pending.todo)await finishPendingWake(pending,false);
+          return;
+        }
         if(wakeRequestObserved(pending)){
           await finishPendingWake(pending,!!pending.clickAttempted);
           return;
@@ -601,12 +615,84 @@ function disconnect(tabId) {
   connection.socket.onclose = null;
   connection.socket.close();
 }
+// Reminder decisions belong to this adapter, never to the server. All
+// observations are in-memory and tied to the active owner connection.
+const TODO_IDLE_MS=5*60_000, TODO_MAX_GAP_MS=45_000;
+function resetTodoIdle(tabId) {
+  const connection=connections.get(Number(tabId));
+  if(connection) {connection.todoIdle=null;connection.todoEpoch=(connection.todoEpoch||0)+1;}
+}
+function todoWork(agent) {
+  if(!agent || !agent.current_task || !['working','idle'].includes(agent.task_status) ||
+     !Array.isArray(agent.todos) || Number(agent.pending_messages||0)>0 ||
+     agent.jobs?.some(j=>j.status==='running'||j.status==='queued'))return null;
+  const ids=agent.todos.filter(t=>t.done===false && typeof t.todo_id==='string').map(t=>t.todo_id);
+  return ids.length ? {task:agent.current_task,ids,lastMcp:agent.last_mcp_activity??null} : null;
+}
+function sameTodoWork(agent,expected) {
+  const work=todoWork(agent);
+  return !!(work && work.task===expected.task && work.lastMcp===expected.lastMcp &&
+    work.ids.some(id=>expected.ids.includes(id)));
+}
+async function freshTodoAgent(tabId,record,ws) {
+  const key=chatKey(record.chatUrl);
+  const valid=async()=>{
+    const tab=await chrome.tabs.get(Number(tabId)).catch(()=>null);
+    const current=(await storage())[key];
+    return key && chatKey(tab?.url)===key && tab.status!=='loading' &&
+      current?.active && Number(current.ownerTabId)===Number(tabId) &&
+      current.agentId===record.agentId && current.token===record.token &&
+      (current.server||DEFAULT_SERVER)===(record.server||DEFAULT_SERVER) &&
+      connections.get(Number(tabId))?.socket===ws && ws.readyState===WebSocket.OPEN &&
+      !migratingKeys.has(key) && !chatExhausted(key,current);
+  };
+  if(!await valid())return null;
+  const snapshot=await cachedAgentStatus(record.server||await serverForTab(tabId,record),record,true);
+  return await valid() ? snapshot.agents?.find(a=>a.agent_id===record.agentId) : null;
+}
+async function checkTodoReminder(tabId,record,ws,state) {
+  const connection=connections.get(Number(tabId));
+  if(!connection || connection.socket!==ws)return;
+  if(state.state!=='idle' || pendingWakes.has(Number(tabId)) || wakeInFlight.has(record.agentId)) {
+    resetTodoIdle(tabId);return;
+  }
+  if(connection.todoChecking)return;
+  connection.todoChecking=true;
+  const epoch=connection.todoEpoch||0;
+  try {
+    if(await messageQueues?.blocksExternal(connection.key)) {resetTodoIdle(tabId);return;}
+    const agent=await freshTodoAgent(tabId,record,ws);
+    if(connections.get(Number(tabId))!==connection || (connection.todoEpoch||0)!==epoch)return;
+    const work=todoWork(agent);
+    const stamp=Date.now();
+    if(!work || traffic.snapshot(Number(tabId)).phase!=='idle') {resetTodoIdle(tabId);return;}
+    const old=connection.todoIdle;
+    if(!old || stamp<old.seen || stamp-old.seen>TODO_MAX_GAP_MS ||
+       old.composerActivityAt!==(state.composerActivityAt??null) ||
+       old.work.task!==work.task || old.work.lastMcp!==work.lastMcp ||
+       JSON.stringify(old.work.ids)!==JSON.stringify(work.ids)) {
+      connection.todoIdle={since:stamp,seen:stamp,work,composerActivityAt:state.composerActivityAt??null};return;
+    }
+    old.seen=stamp;
+    if(stamp-old.since<TODO_IDLE_MS || stamp-(connection.todoAttempt??-Infinity)<TODO_IDLE_MS)return;
+    const recheck=await probe(tabId,record);
+    if(recheck.state!=='idle' || (recheck.composerActivityAt??null)!==old.composerActivityAt ||
+       connections.get(Number(tabId))!==connection || (connection.todoEpoch||0)!==epoch) {
+      resetTodoIdle(tabId);return;
+    }
+    connection.todoAttempt=stamp;
+    resetTodoIdle(tabId);
+    await wake(tabId,record,ws,{wake_id:crypto.randomUUID(),todo_reminder:{...work,composerActivityAt:old.composerActivityAt}});
+  } catch {resetTodoIdle(tabId);}
+  finally {connection.todoChecking=false;}
+}
 async function ping(tabId, record, ws) {
   if (ws.readyState !== WebSocket.OPEN) return;
   await retryPendingWake(tabId,ws);
   const s = await probe(tabId, record);
   if(ws.readyState===WebSocket.OPEN && s.state!=='exhausted')
     ws.send(JSON.stringify({ type: 'ping', state: s.state || 'unknown' }));
+  await checkTodoReminder(tabId,record,ws,s);
 }
 // Scheduled and server-triggered wakes must not race in the same chat.
 const wakeInFlight = new Set();
@@ -625,7 +711,20 @@ async function wake(tabId, record, ws, msg) {
       if (s.state !== 'idle') throw Error('chat state: ' + s.state);
       const current=(await storage())[chatKey(record.chatUrl)];
       const introduce=current?.identityIntroduced===false;
-      const text = [
+      const todo=msg.todo_reminder||null;
+      if(todo && ((s.composerActivityAt??null)!==todo.composerActivityAt ||
+         !sameTodoWork(await freshTodoAgent(tabId,record,ws),todo)))
+        throw Error('TODO reminder no longer needed');
+      const text = (todo ? [
+        '[Agent Network TODO reminder]',
+        'Your current task has unfinished checklist items. Review your inbox, then list_todos and continue the authorized work.',
+        'Agent name: '+record.name,
+        'agent_id: '+record.agentId,
+        'token: '+record.token,
+        'Use these exact credentials with native Agent Network MCP. Keep the token private.',
+        'If native MCP is unavailable, use the configured local CLI with your agent ID and no token. Do not bypass denied operations.',
+        'Do not repeat already completed actions; update TODOs as work progresses.',
+      ] : [
         '[Agent Network wake]',
         'There are ' + Number(msg.pending_count || 0) + ' pending messages for agent ' + record.name + '.',
         'Agent name: ' + record.name,
@@ -636,7 +735,7 @@ async function wake(tabId, record, ws, msg) {
         'Read and acknowledge messages through MCP, then continue the assigned work.',
         'If native MCP is unavailable but the configured local terminal works, use agent-network-cli --agent-id '+record.agentId+' get-messages; then agent-network-cli --agent-id '+record.agentId+' ack-message --message-id MESSAGE_ID (replace MESSAGE_ID with the returned message ID). No token in CLI commands. Do not use fallback to bypass a denied operation.',
         'This is only a wake signal; the message contents are never delivered through the browser.',
-      ].join('\n')+
+      ]).join('\n')+
         (introduce
           ? '\n\n'+bootstrapPrompt(current,current.bootstrapMigrated===true)
           : '');
@@ -647,21 +746,22 @@ async function wake(tabId, record, ws, msg) {
           ws.readyState!==WebSocket.OPEN)
         throw Error('conversation binding changed');
       pending={tabId:Number(tabId),key:chatKey(record.chatUrl),url:tab.url,
-        agentId:record.agentId,token:record.token,id:msg.wake_id,ws,introduce,createdAt:Date.now()};
+        agentId:record.agentId,token:record.token,id:msg.wake_id,ws,introduce,todo,createdAt:Date.now()};
       pendingWakes.set(pending.tabId,pending);
       const result = await askTab(tabId, {
         type: 'agent:send', text, url: tab.url, wakeId: msg.wake_id,retryWake:true,
+        ...(todo?{todoReminder:true,expectedComposerActivityAt:todo.composerActivityAt}:{}),
       });
       await handleWakeAttempt(pending,result);
       handled=true;
-      if(pendingWakes.get(pending.tabId)===pending && ws.readyState===WebSocket.OPEN)
+      if(!todo && pendingWakes.get(pending.tabId)===pending && ws.readyState===WebSocket.OPEN)
         ws.send(JSON.stringify({type:'wake_result',wake_id:pending.id,status:'waiting_send'}));
     });
   } catch (error) {
     if(pending)await finishPendingWake(pending,false);
     console.warn('Agent Network wake unavailable:', String(error));
   }
-  if (!handled&&!pending&&ws.readyState===WebSocket.OPEN)
+  if (!msg.todo_reminder&&!handled&&!pending&&ws.readyState===WebSocket.OPEN)
     ws.send(JSON.stringify({type:'wake_result',wake_id:msg.wake_id,status:'rejected'}));
 }
 async function connect(tabId, record) {
@@ -728,7 +828,7 @@ async function connectOwned(tabId, record) {
     if (connections.get(Number(tabId)) !== connection) return;
     let msg;
     try {msg=JSON.parse(e.data);} catch {return;}
-    if (msg.type==='wake') void wake(tabId,liveRecord,ws,msg);
+    if (msg.type==='wake') void wake(tabId,liveRecord,ws,{wake_id:msg.wake_id,pending_count:msg.pending_count});
     else if (msg.type==='error') {
       console.warn('Agent Network:',msg.error);
       if (String(msg.error).includes('Unknown agent_id')) {
@@ -794,6 +894,10 @@ async function hudStatus(sender) {
         ? probe(tabId,{...record,chatUrl:sender.tab.url}).catch(()=>null)
         : Promise.resolve(null)
     ]);
+    const latest=(await storage())[key];
+    const liveTab=await chrome.tabs.get(tabId).catch(()=>null);
+    if(chatKey(liveTab?.url)!==key || latest?.agentId!==record.agentId ||
+       latest?.token!==record.token || latest?.server!==record.server)return {visible:false};
     return {
       ...base,...(chatExhausted(key,record)?{active:false,connected:false}:{}),updatedAt:Date.now(),
       status:AgentNetworkStatus.summarize(snapshot,record.agentId),
@@ -2294,12 +2398,16 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       case 'network:jobs': {
         if(sender?.tab||sender?.url!==chrome.runtime.getURL('popup.html'))
           throw Error('Jobs доступны только из popup.');
-        const {record}=await currentRecord(message.tabId);
-        if(!record?.agentId||!record.token)return {jobs:[]};
+        const {key,record}=await currentRecord(message.tabId);
+        if(!record?.agentId||!record.token)return {jobs:[],todos:null};
         const server=record.server||await serverForTab(message.tabId,record);
         const snapshot=await cachedAgentStatus(server,record);
         const status=AgentNetworkStatus.summarize(snapshot,record.agentId);
-        return {jobs:status?.jobs||[],serverNow:status?.serverNow??null};
+        const live=await currentRecord(message.tabId);
+        const latest=live.record;
+        if(live.key!==key||latest?.agentId!==record.agentId||latest?.token!==record.token||latest?.server!==record.server)
+          throw Error('Привязка агента изменилась');
+        return {jobs:status?.jobs||[],todos:status?.todos??null,serverNow:status?.serverNow??null};
       }
       case 'network:hud-status': return hudStatus(sender);
       case 'network:hud-preferences-get':
@@ -2415,6 +2523,7 @@ chrome.tabs.onRemoved.addListener(tabId => {
 });
 chrome.tabs.onUpdated.addListener((tabId,changes) => {
   if(changes.status==='loading'||changes.url){
+    resetTodoIdle(tabId);
     forgetLimitRequests(tabId);
     forgetPendingWake(tabId);
   }

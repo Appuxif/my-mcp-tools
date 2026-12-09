@@ -30,6 +30,7 @@ CORE = {
     "finalize_note", "read_note",
     "list_conversations", "get_conversation", "create_conversation", "invite_members",
     "leave_conversation", "get_conversation_history", "send_conversation_message",
+    "add_todo", "list_todos", "update_todo", "complete_todo", "remove_todo",
 }
 JOBS = {"run_job", "run_job_chain", "get_job", "cancel_job"}
 
@@ -241,10 +242,17 @@ class CliProcessTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual({t["name"] for t in catalog["tools"]},CORE|JOBS)
                         self.assertEqual({t.name for t in (await session.list_tools()).tools},CORE|{"get_job","cancel_job"})
                         self.assertEqual((await cli("schema","send-message",agent=None))["name"],"send_message")
-                        self.assertEqual(await cli("doctor",agent=None),{"ok":True,"port":port,"tools":28,"jobs_enabled":True})
+                        self.assertEqual(await cli("doctor",agent=None),{"ok":True,"port":port,"tools":33,"jobs_enabled":True})
                         self.assertEqual({x["name"] for x in await cli("list-agents")},{"local-dev","native-review"})
                         self.assertEqual(await cli("heartbeat"),{"ok":True})
                         self.assertEqual((await cli("update-task","--task","CLI work","--status","working"))["task_status"],"working")
+                        todo=(await cli("add-todo","--items",json.dumps([{"title":"Tests","description":"Run suite"}])))["items"][0]
+                        self.assertEqual((await native("list_todos",agent=a))["items"],[todo])
+                        err=await cli("update-task","--task","CLI work","--status","done",success=False)
+                        self.assertIn("unfinished TODO",err)
+                        await native("complete_todo",agent=a,todo_id=todo["todo_id"])
+                        self.assertEqual((await cli("list-todos"))["done"],1)
+                        await cli("update-task","--task","CLI work","--status","done")
                         self.assertEqual((await cli("read-instructions"))["instructions"],"Private instructions for local-dev")
                         summary="A multiline summary\nРусский текст"
                         file=folder/"context.json"

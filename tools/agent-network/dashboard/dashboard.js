@@ -274,6 +274,27 @@
     });
   }
 
+  function todoProgress(agent) {
+    const items=agent.todos||[];
+    return items.filter(t=>t.done===true).length+' / '+items.length;
+  }
+  function updateTodos(view,agent) {
+    const items=agent.todos;
+    const signature=JSON.stringify(items??null);
+    if(view.signature===signature)return;
+    view.signature=signature;
+    view.container.replaceChildren();
+    add(view.container,'p','todo-count',Array.isArray(items)?todoProgress(agent)+' выполнено':'TODO недоступны');
+    for(const item of items||[]) {
+      const row=add(view.container,'div','todo-item'+(item.done?' done':''));
+      add(row,'div','todo-title',(item.done?'✓ ':'○ ')+item.title);
+      if(item.description) {
+        const detail=add(row,'details','todo-description');
+        add(detail,'summary','','Описание');
+        add(detail,'div','',item.description);
+      }
+    }
+  }
   function updateJobsSummary(view, agent) {
     const counts=agent.job_counts || {running:0,total:0};
     view.summary.textContent=counts.running+' активных / '+counts.total;
@@ -339,6 +360,7 @@
       });
       view.taskValue.textContent = agent.current_task || agent.purpose || 'Нет активной задачи';
       updateJobsSummary(view.jobs,agent);
+      updateTodos(view.todos,agent);
       if (!view.draft.dirty && JSON.stringify(view.draft.names) !== JSON.stringify(original)) {
         view.draft.names = [...original];
         view.renderChips();
@@ -538,6 +560,10 @@
     const task = add(el, 'div', 'inspect-task');
     add(task, 'span', '', 'ТЕКУЩАЯ ЗАДАЧА');
     const taskValue = add(task, 'p', '', agent.current_task || agent.purpose || 'Нет активной задачи');
+    const todoBox=add(el,'div','inspect-task');
+    add(todoBox,'span','','TODO · ТЕКУЩАЯ ЗАДАЧА');
+    const todos={container:add(todoBox,'div','todo-list')};
+    updateTodos(todos,agent);
     const jobsBox=add(el,'div','inspect-task');
     add(jobsBox,'span','','ЛОКАЛЬНЫЕ КОМАНДЫ · JOBS');
     const jobs={summary:add(jobsBox,'p','','')};
@@ -547,7 +573,7 @@
     jobsButton.addEventListener('click',()=>document.dispatchEvent(
       new CustomEvent('agent-network:jobs-open',{detail:{agentId:agent.agent_id,agentName:agent.name}})));
     inspectorView = {agentId:agent.agent_id, headerName, headerRole, fieldValues,
-      taskValue, jobs, draft, renderChips, updateOptions};
+      taskValue, todos, jobs, draft, renderChips, updateOptions};
   }
 
   function agentsTable(data) {
@@ -577,6 +603,7 @@
       const task = add(tr, 'td', '');
       const desc = add(task, 'div', 'task-text', agent.current_task || statusName(agent.task_status));
       desc.title = agent.current_task || '';
+      if(agent.todos?.length)add(task,'div','agent-kind','TODO: '+todoProgress(agent));
       add(tr, 'td', '', relative(agent.last_mcp_activity));
       add(tr, 'td', 'queue-number', agent.pending_messages ? fmt(agent.pending_messages) : '—');
       tbody.append(tr);

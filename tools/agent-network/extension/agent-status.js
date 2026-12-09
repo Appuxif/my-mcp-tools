@@ -56,6 +56,10 @@
       role: agent.role || '',
       task: agent.current_task || '',
       taskStatus: agent.task_status || 'idle',
+      todos: Array.isArray(agent.todos) ? agent.todos.map(t=>({
+        id:String(t.todo_id||''),title:String(t.title||''),description:String(t.description||''),
+        done:t.done===true,
+      })) : null,
       jobs: visibleJobs(agent.jobs).map(j=>({
         name:j.name,status:j.status,exitCode:j.exit_code,
         createdAt:j.created_at,finishedAt:j.finished_at,
@@ -201,7 +205,34 @@
     return active.length;
   }
 
-  const api = {summarize, ago, latestInteraction, jobTiming, activeJobs, visibleJobs, stepProgress, renderActiveJobs};
+  // Shared read-only list; descriptions/paths/URLs are plain untrusted text.
+  function renderTodos(container, todos, doc) {
+    const items=Array.isArray(todos)?todos:[];
+    const signature=JSON.stringify(todos??null);
+    if(container.dataset?.todoSignature===signature)return items.length;
+    if(container.dataset)container.dataset.todoSignature=signature;
+    container.replaceChildren();
+    const append=(parent,tag,cls,text)=>{
+      const el=doc.createElement(tag);el.className=cls;el.textContent=text;parent.append(el);return el;
+    };
+    if(!Array.isArray(todos)) {
+      append(container,'div','todo-count','TODO недоступны');return 0;
+    }
+    append(container,'div','todo-count',items.filter(t=>t.done===true).length+' / '+items.length+' выполнено');
+    if(!items.length)return 0;
+    for(const t of items){
+      const row=append(container,'div','todo-item'+(t.done?' done':''),'');
+      append(row,'div','todo-title',(t.done?'✓ ':'○ ')+String(t.title||''));
+      if(t.description){
+        const details=append(row,'details','todo-description','');
+        append(details,'summary','','Описание');
+        append(details,'div','',String(t.description));
+      }
+    }
+    return items.length;
+  }
+
+  const api = {renderTodos,summarize, ago, latestInteraction, jobTiming, activeJobs, visibleJobs, stepProgress, renderActiveJobs};
   globalThis.AgentNetworkStatus = api;
   if (typeof module !== 'undefined') module.exports = api;
 })();
