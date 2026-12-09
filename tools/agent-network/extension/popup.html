@@ -35,6 +35,13 @@ button.ghost{background:#162438;border-color:#2c425d;color:#b9cee6}
 #server{font:12px system-ui}
 .agent-actions{display:flex;gap:9px;margin-top:14px}
 .agent-actions button{flex:1}
+.agent-picker{max-height:190px;overflow-y:auto;display:grid;gap:5px;margin-top:8px;padding:5px;border:1px solid #293c53;border-radius:7px;background:#0d1827}
+.agent-choice{display:grid;gap:3px;text-align:left;width:100%;min-width:0;background:#162438;border-color:#2c425d;color:#e8f1ff;padding:7px 9px;overflow-wrap:anywhere}
+.agent-choice[aria-pressed="true"]{border-color:#53dccc;background:#193a48}
+.agent-choice small{color:#9cb2ca;font-size:10px;font-weight:400;white-space:normal}
+.agent-choice-name{font-size:12px;white-space:normal}
+.agent-picker-empty{color:#9cb2ca;font-size:11px;padding:4px}
+
 #status{font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere;background:#112236;border:1px solid #263b54;border-radius:8px;padding:11px 12px;min-height:50px;color:#b3d1eb}
 small.hint{display:block;color:#8096af;font-size:10px;margin:9px 0 0;line-height:1.5}
 .team-actions{display:flex;gap:7px;margin-top:9px}
@@ -90,8 +97,8 @@ small.hint{display:block;color:#8096af;font-size:10px;margin:9px 0 0;line-height
 <section class="section">
 <div class="section-title">АГЕНТ · ЭТОТ ЧАТ</div>
 <div class="agent-actions"><label for="name" style="flex:1">Имя</label><button class="ghost" id="refresh-agents" type="button">↻ Обновить список</button></div>
-<input id="name" maxlength="167" list="known-agents" autocomplete="off" placeholder="Выбери агента или введи новое имя">
-<datalist id="known-agents"></datalist>
+<input id="name" maxlength="167" autocomplete="off" placeholder="Введи имя или выбери агента ниже">
+<div id="known-agents" class="agent-picker" aria-label="Сохранённые агенты" hidden></div>
 <small id="catalog-info" class="hint"></small>
 <small id="agent-source" class="hint">Можно выбрать агента сервера для привязки или локального агента для переноса.</small>
 <div id="agent-id-row" hidden>
