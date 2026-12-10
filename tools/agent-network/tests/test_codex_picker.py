@@ -63,3 +63,50 @@ class PickerTests(unittest.TestCase):
     def test_terminal_escape_sequences_removed(self):
         self.assertNotIn("\x1b",picker.clean("name\x1b[31m\u202efoo"))
         self.assertNotIn("\u202e",picker.clean("name\u202efoo"))
+
+
+    def test_session_keys_and_confirmation(self):
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 90)
+        live = {"ready": True, "state": "idle", "nonce": "current"}
+        rows = [(self.record, live)]
+        for key, action in ((10, "open"), (ord("s"), "stop"),
+                            (ord("X"), "force_stop"), (curses.KEY_F5, "refresh")):
+            screen.getch.side_effect = [key]
+            self.assertEqual(picker.pick_screen(screen, rows, sessions=True), (action, rows[0]))
+        screen.getch.side_effect = [ord("n"), ord("r"), ord("q")]
+        self.assertEqual(picker.pick_screen(screen, rows, sessions=True), ("cancel", None))
+        screen.getch.side_effect = [ord("n"), ord("y")]
+        self.assertFalse(picker.confirm_stop(screen, "Developer", force=False))
+        self.assertTrue(picker.confirm_stop(screen, "Developer", force=True))
+
+    def test_session_manager_returns_after_attach_and_stop(self):
+        live = {"ready": True, "state": "idle", "nonce": "current"}
+        row = (self.record, live)
+        attach = Mock(return_value=0)
+        stop = Mock()
+        with patch.object(picker, "session_rows", side_effect=[[row], [row], [row], [(self.record, None)]]), \
+             patch.object(picker, "control", return_value=live), \
+             patch.object(picker.curses, "wrapper", side_effect=[
+                 ("open", row), ("stop", row), False, ("force_stop", row), True, ("cancel", None)
+             ]) as ui:
+            self.assertEqual(picker.manage_sessions(Path("/tmp"), 8787,
+                attach_session=attach, stop_session=stop), 0)
+            attach.assert_called_once_with(live)
+            stop.assert_called_once_with(Path("/tmp"), self.aid, force=True, expected_nonce="current")
+            self.assertEqual(ui.call_args.kwargs["selected_id"], self.aid)
+            self.assertEqual(ui.call_args.kwargs["notice"], "Developer stopped.")
+
+    def test_session_manager_refuses_replaced_runtime_and_stopped_session(self):
+        live = {"ready": True, "state": "idle", "nonce": "old"}
+        row = (self.record, live)
+        attach, stop = Mock(), Mock()
+        with patch.object(picker, "session_rows", return_value=[row]), \
+             patch.object(picker, "control", return_value={**live, "nonce": "new"}), \
+             patch.object(picker.curses, "wrapper", side_effect=[
+                 ("open", row), ("stop", (self.record, None)), ("cancel", None)
+             ]):
+            self.assertEqual(picker.manage_sessions(Path("/tmp"), None,
+                attach_session=attach, stop_session=stop), 0)
+            attach.assert_not_called()
+            stop.assert_not_called()

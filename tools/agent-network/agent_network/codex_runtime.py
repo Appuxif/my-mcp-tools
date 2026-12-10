@@ -191,10 +191,12 @@ def read_runtime(root, aid):
     return read_json(root / aid / "runtime.json")
 
 
-def control(root, aid, action, *, force=False):
+def control(root, aid, action, *, force=False, expected_nonce=None):
     record = read_runtime(root, aid)
     if not record:
         return None
+    if expected_nonce is not None and record.get("nonce") != expected_nonce:
+        raise ManagedError("Session changed; refresh and select again")
     try:
         directory = runtime_dir(record)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:

@@ -235,7 +235,7 @@ def main():
                        for r in model.requests for t in r.get("tools", []))
             assert any(t.get("name") == "mcp__unrelated"
                        for r in model.requests for t in r.get("tools", []))
-            assert not any(t.get("name") in ("mcp__agent_network", "mcp__agent_network_managed")
+            assert not any(t.get("name") == "mcp__agent_network_managed"
                            for r in model.requests for t in r.get("tools", []))
             print("PASS real two-agent App Server, legacy stdio conflict and alias collision, unrelated MCP, instructions", flush=True)
 
@@ -256,8 +256,10 @@ def main():
 
             # Actual native TUI on a real PTY, attach with a different env.
             native_env = {**env, "CODEX_HOME": str(folder / "wrong-home")}
-            terminal = Terminal([*command, "--agent-id", aid, "attach"], native_env, folder, native=True)
+            terminal = Terminal([*command, "sessions"], native_env, folder, native=True)
             try:
+                terminal.expect(b"Enter: attach")
+                terminal.send(b"\r")
                 terminal.expect(b"Worked for")
                 start = len(model.requests)
                 terminal.send(b"Native TUI fixture turn")
@@ -271,13 +273,19 @@ def main():
                 terminal.send(b"\x03")
                 time.sleep(.3)
                 terminal.send(b"\x03")
+                terminal.expect(b"Enter: attach")
+                assert cli("status")["ready"] and lease(aid) == old_lease
+                terminal.send(b"s")
+                terminal.expect(b"Confirm [y/N]")
+                terminal.send(b"y")
+                terminal.expect(b"stopped.")
+                terminal.send(b"q")
                 terminal.exit()
             finally:
                 terminal.close()
-            assert cli("status")["ready"] and lease(aid) == old_lease
-            print("PASS native TUI attach/user turn/detach with preserved CODEX_HOME", flush=True)
+            print("PASS sessions TUI attach/user turn/detach and confirmed idle stop", flush=True)
 
-            cli("stop")
+
             assert not lease(aid) and not Path(a["socket"]).exists()
             assert cli("status", agent=bid)["ready"]
             resumed = cli("resume", "--last", "--detach")

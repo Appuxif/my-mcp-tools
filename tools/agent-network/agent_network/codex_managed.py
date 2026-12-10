@@ -78,10 +78,10 @@ def managed_mcp_config(spec, servers):
         previous = servers[name]
         if previous.get("enabled") is not True or previous.get("disabled_reason"):
             raise ManagedError("Existing Agent Network MCP is disabled; check Codex configuration and policy")
-        # Disable only the replaced entry for this invocation. Pick a fresh
-        # alias even if the old transport is HTTP: its auth/header settings
-        # must not be inherited by the managed loopback connection.
-        overrides.extend(("-c", "mcp_servers.agent-network.enabled=false"))
+        # Preserve the existing entry, including workspace-managed MCPs.
+        # A separate alias avoids deep-merging its transport/auth config.
+        # Disabling an existing entry can break account/read on a real
+        # ChatGPT account even when the native MCP preflight succeeds.
         name = "agent-network-managed"
         suffix = 2
         while name in servers:
@@ -104,9 +104,7 @@ def prepare_mcp_config(spec):
             or any(transport.get(key) for key in (
                 "bearer_token_env_var", "http_headers", "env_http_headers",
                 "http_headers_helper_env_vars", "http_headers_helper",
-            ))
-            or (name != "agent-network"
-                and effective.get("agent-network", {}).get("enabled") is not False)):
+            ))):
         raise ManagedError("Managed MCP configuration was not accepted by Codex")
     return name, overrides
 
@@ -303,6 +301,12 @@ async def supervise(spec, token, token_id, directory, lock_fd):
             path=str(directory / "ctl.sock"), limit=MAX_CONTROL)
         async with AppClient(directory / "app.sock", session.on_event) as rpc:
             session.rpc = rpc
+            # The native TUI performs this account bootstrap. Check it
+            # before allocating a thread or submitting any model turn.
+            try:
+                await rpc.request("account/read", {"refreshToken": False})
+            except CodexRPCError as exc:
+                raise ManagedError(f"Codex account bootstrap failed: {exc}") from None
             config = (await rpc.request("config/read", {"cwd": cwd})).get("config", {})
             params = {"cwd": cwd, "developerInstructions": developer_instruction(config.get("developer_instructions"), mcp_name=mcp_name)}
             for key in ("model", "sandbox", "approvalPolicy"):
@@ -464,6 +468,23 @@ def attach(status):
                             "resume", status["thread_id"]], cwd=status["cwd"], env=env)
 
 
+def stop_session(root, aid, *, force=False, expected_nonce=None):
+    result = control(root, aid, "stop", force=force, expected_nonce=expected_nonce)
+    if not result:
+        raise ManagedError("No running managed session")
+    if result.get("error"):
+        raise ManagedError(result["error"])
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        current = read_runtime(root, aid)
+        if current is None:
+            return
+        if current.get("nonce") != result["nonce"]:
+            raise ManagedError("Original session exited; a replacement is already running")
+        time.sleep(.1)
+    raise ManagedError("Stop requested; session has not exited")
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(prog="agent-network-cli codex",
         description="Select/create an Agent Network identity and manage its local Codex App Server.")
@@ -471,6 +492,7 @@ def parse_args(argv):
     parser.add_argument("--port", type=int, help="Verify the configured local Agent Network port")
     parser.add_argument("--detach", action="store_true", help="Start without opening the native TUI")
     parser.add_argument("--force", action="store_true", help="Allow stop to interrupt a turn")
+    parser.add_argument("--json", action="store_true", help="List sessions as JSON instead of TUI")
     parser.add_argument("--codex-bin", default="codex", help="Codex executable")
     parser.add_argument("-C", "--cd", type=Path, help="Working directory")
     parser.add_argument("-m", "--model")
@@ -503,6 +525,8 @@ def parse_args(argv):
         parser.error("--last is only valid with resume")
     if args.force and action != "stop":
         parser.error("--force is only valid with stop")
+    if args.json and action != "sessions":
+        parser.error("--json is only valid with sessions")
     return args, action, tid, " ".join(words) or None
 
 
@@ -514,12 +538,14 @@ def main(agent_id, argv):
         agent_id = agent_id or args.agent_id
         root = state_root()
         if action == "sessions":
+            from .codex_picker import manage_sessions, session_rows
+            if not args.json and sys.stdin.isatty() and sys.stdout.isatty():
+                return manage_sessions(root, args.port, attach_session=attach,
+                                       stop_session=stop_session)
             items = []
-            for record in codex_agents(args.port):
-                aid = record["agent_id"]
-                live = control(root, aid, "status")
-                items.append({"agent_id": aid, "name": record["name"],
-                              **(checked_binding(record.get("binding")) or {}),
+            for record, live in session_rows(root, args.port):
+                items.append({"agent_id": record["agent_id"], "name": record["name"],
+                              **(record.get("binding") or {}),
                               "running": bool(live), "state": (live or {}).get("state", "unknown")})
             print(json.dumps(items))
             return 0
@@ -535,16 +561,7 @@ def main(agent_id, argv):
                                      "binding": checked_binding(agent_record(aid, args.port).get("binding"))}))
             return 0
         if action == "stop":
-            result = control(root, aid, "stop", force=args.force)
-            if not result:
-                raise ManagedError("No running managed session")
-            if result.get("error"):
-                raise ManagedError(result["error"])
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline and read_runtime(root, aid) is not None:
-                time.sleep(.1)
-            if read_runtime(root, aid) is not None:
-                raise ManagedError("Stop requested; session has not exited")
+            stop_session(root, aid, force=args.force)
             print("Managed Codex stopped")
             return 0
         if live:

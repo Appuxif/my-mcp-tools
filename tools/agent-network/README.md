@@ -1376,6 +1376,7 @@ agent-network-cli codex --agent-id "$AGENT_ID" attach
 agent-network-cli codex --agent-id "$AGENT_ID" status
 agent-network-cli codex --agent-id "$AGENT_ID" stop
 agent-network-cli codex sessions
+agent-network-cli codex sessions --json
 ```
 
 The no-ID curses picker lists Codex agents from the server, including
@@ -1383,6 +1384,18 @@ their current binding and local runtime state. Enter selects, N creates
 an agent (name, role, teams, optional purpose), R resets a stopped
 binding after confirmation, F5 refreshes, Q/Esc cancels. Use explicit
 `--agent-id` (alias `--agent_id`) for noninteractive automation.
+
+The separate `sessions` screen lists registered Codex identities with
+their current local runtime state, saved thread, project directory and
+network connection. Up/Down selects, Enter attaches to a running native
+TUI and returns to the list on detach, S confirms a normal idle-only
+stop, X confirms a force stop (may interrupt work), F5 refreshes and
+Q/Esc exits. Stopped identities are informational; use the original
+`codex` picker to start or resume them. Selection is preserved across
+refreshes, and a replaced runtime must be selected again. JSON remains
+the default when stdin/stdout is not a TTY, or explicitly via
+`sessions --json`.
+
 
 One managed supervisor and App Server per agent, protected by a local
 flock and private Unix sockets. Closing the native TUI detaches it;
@@ -1408,14 +1421,16 @@ Agent Network skill. Native Codex may still save its own preferences
 (such as first-launch accessibility detection); the wrapper does not
 persist its injected MCP or developer-instruction configuration. Before launch, Codex's own
 effective MCP listing is inspected without logging its contents. If
-the name `agent-network` already exists, that entry is disabled only for
-the managed invocation and the new local HTTP server gets an unused
+the name `agent-network` already exists, its configuration is preserved
+and the new local HTTP server gets an unused
 `agent-network-managed[-N]` alias, avoiding deep-merge transport or
 auth-header conflicts. The actual alias is included in the developer
 instruction and validated through native tool discovery. Other MCP
 entries are left intact; a disabled existing Agent Network entry or a
 managed alias rejected by effective policy causes a startup error
-rather than overriding the denial. Supported launch options include -C, -m, -p, -s,
+rather than overriding the denial. The launcher checks native account
+bootstrap before opening a thread, so workspace-requirement failures
+cannot be mistaken for a ready session. Supported launch options include -C, -m, -p, -s,
 -a, -c, --enable and --disable. This is not a transparent wrapper for
 every native CLI subcommand: use regular Codex for login, config/mcp,
 exec, review, fork, etc. The user controls sandbox/approval policy;

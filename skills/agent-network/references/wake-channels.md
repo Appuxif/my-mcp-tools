@@ -141,8 +141,8 @@ The App Server uses a private Unix socket and the existing Codex home
 (`CODEX_HOME` or `~/.codex`). The wrapper injects native Agent Network MCP
 configuration and appends the short skill reference for the session
 without editing the global config. A pre-existing Agent Network MCP
-entry is disabled for the managed invocation and the injected HTTP server
-uses an unused alias, communicated in the developer instructions. Other
+entry is preserved and the injected HTTP server uses an unused alias,
+communicated in the developer instructions. Other
 MCP entries are preserved. Disabled entries and policy denials are not
 silently overridden. Use the current runtime environment
 credential, never an old token from conversation history. The App Server

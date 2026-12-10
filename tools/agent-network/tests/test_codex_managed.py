@@ -99,12 +99,10 @@ class RuntimeTests(unittest.TestCase):
                    "unrelated": {"enabled": True}}
         name, args = managed_mcp_config(spec, servers)
         self.assertEqual(name, "agent-network-managed-2")
-        self.assertEqual(args, ["-c", "mcp_servers.agent-network.enabled=false",
-                               "-c", 'mcp_servers.agent-network-managed-2.url="http://127.0.0.1:8787/mcp"'])
+        self.assertEqual(args, ["-c", 'mcp_servers.agent-network-managed-2.url="http://127.0.0.1:8787/mcp"'])
         self.assertTrue(original["enabled"])
         self.assertIn(f"Use the configured {name} MCP", runtime.developer_instruction(None, mcp_name=name))
-        effective = {**servers, "agent-network": {**original, "enabled": False},
-                     name: {"enabled": True, "transport": {"type": "streamable_http",
+        effective = {**servers, name: {"enabled": True, "transport": {"type": "streamable_http",
                                       "url": "http://127.0.0.1:8787/mcp"}}}
         with patch("agent_network.codex_managed.configured_mcp_servers",
                    side_effect=[servers, effective]):
@@ -173,6 +171,30 @@ class RuntimeTests(unittest.TestCase):
                     self.assertEqual(runtime.codex_home(),str((Path.cwd()/"relative-codex").resolve()))
                 with patch.dict(os.environ,{"CODEX_HOME":""}):
                     self.assertEqual(runtime.codex_home(),default)
+
+    def test_sessions_json_and_interactive_dispatch(self):
+        from agent_network import codex_managed as managed
+        aid = uid()
+        record = {"agent_id": aid, "name": "Fixture", "binding": None}
+        rows = [(record, None)]
+        with patch("agent_network.codex_picker.session_rows", return_value=rows), \
+             patch("agent_network.codex_picker.manage_sessions", return_value=0) as ui, \
+             patch.object(managed.sys.stdin, "isatty", return_value=True), \
+             patch.object(managed.sys.stdout, "isatty", return_value=True):
+            self.assertEqual(managed.main(None, ["sessions"]), 0)
+            ui.assert_called_once()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(managed.main(None, ["sessions", "--json"]), 0)
+                self.assertEqual(json.loads(out.getvalue()), [
+                    {"agent_id": aid, "name": "Fixture", "running": False, "state": "unknown"}])
+            self.assertEqual(ui.call_count, 1)
+
+    def test_control_checks_expected_nonce_before_connecting(self):
+        with patch.object(runtime, "read_runtime", return_value={"nonce": "replacement"}), \
+             patch.object(runtime.socket, "socket") as sock:
+            with self.assertRaisesRegex(runtime.ManagedError, "Session changed"):
+                runtime.control(Path("/tmp"), uid(), "stop", force=True, expected_nonce="selected")
+            sock.assert_not_called()
 
     def test_control_rejects_symlink_or_world_access(self):
         with tempfile.TemporaryDirectory() as tmp:
