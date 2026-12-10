@@ -49,15 +49,17 @@ def admin_request(path, body=None, *, port=None):
     return cli.request_json(configured_port, admin, path, body, detailed_errors=False)
 
 
-def codex_agents(port=None):
-    result = admin_request("/api/v1/cli/codex/agents", port=port)
+def codex_agents(port=None, *, include_chatgpt=False):
+    path = "/api/v1/cli/runtime/agents" if include_chatgpt else "/api/v1/cli/codex/agents"
+    result = admin_request(path, port=port)
     if not isinstance(result, dict) or not isinstance(result.get("items"), list):
         raise ManagedError("Invalid Codex agent list")
     return result["items"]
 
 
 def agent_record(agent_id, port=None):
-    record = next((r for r in codex_agents(port) if r.get("agent_id") == agent_id), None)
+    record = next((r for r in codex_agents(port, include_chatgpt=True)
+                   if r.get("agent_id") == agent_id), None)
     if record is None:
         raise ManagedError("Unknown Codex agent; select or create one first")
     return record
@@ -74,13 +76,38 @@ def checked_binding(binding):
     return {"thread_id": binding["thread_id"], "cwd": binding["cwd"]}
 
 
-def managed_credential(agent_id, port=None):
+def migrate_to_codex(record, port=None):
+    snapshot = record.get("runtime")
+    aid = identifier(record["agent_id"])
+    if record.get("kind") != "chatgpt" or not isinstance(snapshot, dict):
+        raise ManagedError("Select a ChatGPT agent from the current runtime catalogue")
+    if snapshot.get("connected") or snapshot.get("codex_lease_id"):
+        raise ManagedError("Stop the ChatGPT agent before migration")
+    result = admin_request("/api/v1/cli/runtime/to-codex",
+                           {"agent_id": aid, "expected": snapshot}, port=port)
+    new = result.get("runtime", {})
+    if (result.get("agent_id") != aid or new.get("kind") != "codex" or
+            new.get("generation") != snapshot.get("generation", -1) + 1):
+        raise ManagedError("Migration result uncertain; refresh the catalogue")
+    return new
+
+
+def mark_recovery_accepted(port, agent_id, generation, token_id):
+    return admin_request("/api/v1/cli/runtime/codex-recovered", {
+        "agent_id": agent_id, "generation": generation, "token_id": token_id,
+    }, port=port).get("recovered") is True
+
+
+def managed_credential(agent_id, port=None, *, expected_generation=None):
     """Only the trusted local admin CLI may issue a managed credential."""
     configured_port, admin = cli.load_config()
     if port is not None and port != configured_port:
         raise ManagedError("Port differs from the configured local Agent Network server")
+    body = {"agent_id": agent_id}
+    if expected_generation is not None:
+        body["expected_generation"] = expected_generation
     issued = cli.request_json(configured_port, admin, "/api/v1/cli/codex/credentials",
-                              {"agent_id": agent_id}, detailed_errors=False)
+                              body, detailed_errors=False)
     if not isinstance(issued, dict) or issued.get("agent_id") != agent_id:
         raise ManagedError("Unexpected managed credential identity")
     token_id = identifier(issued.get("token_id"), "credential ID")

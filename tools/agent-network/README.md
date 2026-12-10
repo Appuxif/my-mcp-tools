@@ -926,7 +926,7 @@ no files, native Telegram group chats, Telegram-side history database or new tea
 
 ## ChatGPT extension
 
-Version **0.9.11** keeps the floating HUD within the viewport, with a scrollable body and always-visible header/footer controls. Version **0.9.10** adds current-task TODO lists and local idle reminders. Version **0.9.9** shows group conversations, member counts and group delivery activity in the HUD. Version **0.9.8.1** replaces the native agent-name datalist with a visible scrollable picker, shows the catalog count and preserves selection of stopped agents for migration. Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
+Version **0.9.12** adds operator-confirmed bidirectional ChatGPT/Codex runtime migration. Version **0.9.11** keeps the floating HUD within the viewport, with a scrollable body and always-visible header/footer controls. Version **0.9.10** adds current-task TODO lists and local idle reminders. Version **0.9.9** shows group conversations, member counts and group delivery activity in the HUD. Version **0.9.8.1** replaces the native agent-name datalist with a visible scrollable picker, shows the catalog count and preserves selection of stopped agents for migration. Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
 
 **ChatGPT conversation counters:** the HUD and popup show separately the
 number of user messages, ChatGPT messages, and their sum since this local
@@ -1379,7 +1379,7 @@ agent-network-cli codex sessions
 agent-network-cli codex sessions --json
 ```
 
-The no-ID curses picker lists Codex agents from the server, including
+The no-ID curses picker lists Codex and ChatGPT agents from the server, including
 their current binding and local runtime state. Enter selects, N creates
 an agent (name, role, teams, optional purpose), R resets a stopped
 binding after confirmation, F5 refreshes, Q/Esc cancels. Use explicit
@@ -1481,6 +1481,72 @@ util-linux script, local fake Responses provider; no paid model calls):
 cd tools/agent-network
 TELEGRAM_BOT_TOKEN= TELEGRAM_USER_ID= .venv/bin/python tests/codex_app_server_smoke.py
 ```
+
+## Move an existing identity between ChatGPT and Codex
+
+The active platform is the agent's server-side kind, not its identity.
+Migration is an administrator-only, generation-fenced transaction; it
+preserves the same agent ID, profile, teams, instructions, saved context,
+current and archived tasks, TODO events, retained conversations, pending
+messages and Jobs. It does not copy the native conversation transcript
+between products or extend the usual Agent Network message retention.
+
+**ChatGPT → Codex:** explicitly ask the source agent to save its context
+if a compact summary is needed. Finish the current response and any
+queued or drafted work, then Stop the ChatGPT adapter in its popup.
+Run `agent-network-cli codex`, select that ChatGPT identity and confirm
+the switch. Or use `agent-network-cli codex --agent-id UUID --migrate`
+for an explicitly authorized noninteractive switch. Add `--detach` if
+desired. If a Codex thread was saved previously, it is resumed; otherwise
+a new thread is created. The managed launcher submits a recovery turn,
+including on resumed threads, to reconcile the saved summary and task
+history. The user's current Codex installation and CODEX_HOME must have
+access to the saved thread. There is no automatic deletion or replacement
+of an inaccessible thread.
+
+**Codex → ChatGPT:** ask the source to save a compact summary if needed.
+Finish outstanding turns and stop the managed session (the sessions
+manager's S action or `agent-network-cli codex --agent-id UUID stop`).
+Detaching the TUI alone does not stop the App Server. Open the intended
+ChatGPT conversation, which may be the previous one shown in the
+agent catalogue. Refresh the popup, select the stopped Codex identity,
+and confirm migration. An empty ChatGPT tab still requires the normal
+explicit confirmation of the actual conversation URL after navigation.
+No synthetic chat is created and no message is submitted just to bind
+the agent. Use the existing manual identity/context reminder or copy
+instructions control if immediate initialization is needed; the next
+normal wake uses the existing migrated-chat initialization flow.
+
+The server retains the saved Codex thread and last known ChatGPT URL.
+Old local Chrome bindings are retired on authoritative catalogue refresh;
+their local schedules are disabled. The saved ChatGPT conversation is
+reserved for the same identity while it is on Codex, if its previous URL
+was known and not already reassigned. Legacy primary-token-only chats
+may not have an authoritative saved URL. Choose the old chat manually
+in that case.
+
+The source must have no connected wake channel or active managed Codex
+lease. The operator is responsible for finishing work before stopping;
+a disconnected browser is not proof that ChatGPT has finished a response.
+Normal Codex Stop also checks the native queue. The server compares the
+confirmed metadata and revokes old scoped credentials and the primary
+credential atomically. A fresh target lease replaces them; any old
+primary-token clients must be reconfigured deliberately. This is not
+a security boundary against a trusted local OS administrator using the
+admin CLI. The switch fences Agent Network access, not arbitrary work
+performed outside Agent Network by an old native conversation.
+
+If Codex launch fails after the platform switch, the identity remains
+Codex and can be launched again or explicitly moved back. Recovery is
+marked accepted when a recovery turn is accepted, not when a model has
+successfully processed it. If a runtime lease is stranded after an
+unclean Codex shutdown, first ensure the process is gone, then relaunch
+and stop normally or use the existing administrator credential rotation.
+If the browser loses the response to a migration, refresh the server
+catalogue. If the platform already changed, explicitly rebind the
+ChatGPT identity to the intended chat to rotate the lost credential.
+Do not automatically retry a side-effecting migration. These operations
+require the matching server, CLI and Chrome extension versions.
 
 ## Legacy Codex CLI optional wake sidecar
 

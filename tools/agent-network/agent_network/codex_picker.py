@@ -22,7 +22,8 @@ def line(record, live):
     binding = record.get("binding")
     state = (live or {}).get("state") or ("connected" if record.get("connected") else "stopped")
     thread = binding["thread_id"][:8] if binding else "new thread"
-    return f"{clean(record['name'])}  |  {clean(record['role'])}  |  {clean(state)}  |  {thread}"
+    kind = record.get("kind", "codex")
+    return f"{clean(record['name'])}  |  {clean(kind)}  |  {clean(record['role'])}  |  {clean(state)}  |  {thread}"
 
 
 def session_line(record, live):
@@ -31,9 +32,10 @@ def session_line(record, live):
     return f"{clean(record['name'])}  |  {clean(record['role'])}  |  {clean(state)}"
 
 
-def session_rows(root, port=None):
+def session_rows(root, port=None, *, include_chatgpt=False):
     rows = []
-    for record in codex_agents(port):
+    records = codex_agents(port, include_chatgpt=True) if include_chatgpt else codex_agents(port)
+    for record in records:
         aid = identifier(record["agent_id"])
         record = {**record, "binding": checked_binding(record.get("binding"))}
         rows.append((record, control(root, aid, "status")))
@@ -67,7 +69,7 @@ def pick_screen(screen, rows, *, sessions=False, selected_id=None, notice=""):
             put(1, f"{running} running / {len(rows)} identities  |  {notice}" if notice
                 else f"{running} running / {len(rows)} identities")
         else:
-            put(1, "Select an existing identity or create a new agent")
+            put(1, "Select Codex or migrate a stopped ChatGPT identity")
         page = max(1, height - (9 if sessions else 6))
         top = max(0, min(top, index))
         if index >= top + page:
@@ -138,11 +140,11 @@ def create_agent(port):
     return identifier(created["agent"]["agent_id"])
 
 
-def choose_agent(root, port=None):
+def choose_agent(root, port=None, *, include_chatgpt=True):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ManagedError("Use --agent-id when no interactive terminal is available")
     while True:
-        rows = session_rows(root, port)
+        rows = session_rows(root, port, include_chatgpt=include_chatgpt)
         action, item = curses.wrapper(pick_screen, rows)
         if action == "cancel":
             return None
@@ -155,8 +157,17 @@ def choose_agent(root, port=None):
             continue
         record, live = item
         if action == "open":
+            if record.get("kind") == "chatgpt":
+                if live or record.get("runtime", {}).get("connected"):
+                    print("Stop the source ChatGPT agent and finish its current turn first.")
+                    input("Press Enter to return to the list.")
+                    continue
             return record["agent_id"]
         if action == "reset":
+            if record.get("kind") == "chatgpt":
+                print("Migrate this agent to Codex before resetting its saved thread.")
+                input("Press Enter to return to the list.")
+                continue
             binding = record.get("binding")
             if live or record.get("connected"):
                 print("Stop this agent before resetting its thread.")

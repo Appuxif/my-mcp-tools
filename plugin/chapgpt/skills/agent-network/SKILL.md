@@ -3,7 +3,7 @@ name: agent-network
 description: "Coordinate ChatGPT, Codex CLI and other agents through native agent-network MCP tools or the configured local CLI fallback: credential-scoped communication, team-scoped messaging, task status, 48-hour Notes for structured handoffs, and user-directed saved context. Optional Chrome/Codex PUSH adapters, admin-managed teams and Dashboard context viewer. Use when collaborating across agents, reviewing changes, restoring migrated context, debugging delivery or waking idle agents."
 compatibility: agent-network MCP accessible directly or through My MCP Tools; optional ChatGPT Chrome extension or managed Codex App Server.
 metadata:
-  version: "1.8.20"
+  version: "1.8.21"
 ---
 
 # Agent Network — inter-agent coordination
@@ -660,6 +660,14 @@ token without rotating the primary agent token. The operator may reset
 a stopped agent's thread binding from the picker, preserving its identity
 and Agent Network records. On a fresh thread after an explicit operator
 reset, follow the [task-history recovery procedure](#task-history-and-migration-recovery).
+The operator can also migrate a stopped identity between ChatGPT and
+Codex, keeping the same agent ID and both saved platform bindings.
+For a cross-platform move use the same task-history recovery procedure,
+even when returning to an existing Codex thread or ChatGPT conversation.
+Only the operator initiates the platform switch; finish work and save a
+summary only on explicit request. Prior runtime credentials are revoked
+at migration, so use the current runtime binding. No full native
+transcript is copied between platforms.
 Do not use Codex's internal new/fork/resume controls to switch to a
 different root thread within a managed runtime. The old standalone
 `codex_adapter` remains an optional legacy wake-only sidecar for

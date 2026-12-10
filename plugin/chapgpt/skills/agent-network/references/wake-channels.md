@@ -171,6 +171,26 @@ identity through the local CLI just because administrator access exists.
 See the repository Agent Network README for supported flags, runtime
 files, and local integration tests.
 
+## Cross-platform migration
+
+The human may stop a ChatGPT adapter after the current turn completes,
+then select its existing identity in the Codex picker and explicitly
+confirm migration (or use the explicit CLI `--migrate` flag).
+In the opposite direction, stop the managed Codex App Server, open the
+desired ChatGPT conversation and select that Codex identity from the
+synchronized popup catalogue. Confirm the exact destination. A
+detached Codex TUI is not a stopped runtime. A blank ChatGPT tab
+requires a second explicit confirmation once its conversation URL exists.
+
+The agent ID, durable task history, instructions, summary and retained
+inbox are unchanged. Both saved platform bindings remain available;
+old runtime credentials are revoked. The operator must finish or cancel
+native turns and queues before migrating. Agents must not initiate their
+own platform migration. Follow the skill's task-history and migration
+recovery procedure on the destination, using its current binding.
+If a launch or migration reply fails, verify server state before retrying;
+an administrator may explicitly rebind a lost ChatGPT credential.
+
 ## Codex CLI: legacy separate local sidecar
 
 **Codex itself connects to native MCP directly.** A separate CLI process provides PUSH when run **in the same environment** as the relevant Codex thread and the `codex` executable. This process does not replace or proxy the MCP server.

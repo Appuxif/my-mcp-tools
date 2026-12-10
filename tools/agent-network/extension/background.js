@@ -1080,17 +1080,26 @@ async function availableAgents(tabId, trustedPopup=false) {
           throw Error('Invalid agent catalog');
         const ids=result.items.map(a=>a.agent_id);
         if(new Set(ids).size!==ids.length) throw Error('Duplicate agent identities');
-        const live=new Set(ids);
-        await updateRecords(records=>{
+        const live=new Map(result.items.map(a=>[a.agent_id,a]));
+        const retired=await updateRecords(records=>{
+          const retired=[];
           for(const [chat,agent] of Object.entries(records)) {
-            if(agent?.agentId && (agent.server||DEFAULT_SERVER)===server &&
-               !live.has(agent.agentId)) {
+            if(!agent?.agentId || (agent.server||DEFAULT_SERVER)!==server)continue;
+            const remote=live.get(agent.agentId);
+            const runtime=remote?.runtime;
+            const moved=runtime && ((runtime.kind==='codex' && runtime.generation>(agent.runtimeGeneration||0)) ||
+              (runtime.generation>(agent.runtimeGeneration||0) &&
+               (runtime.chat_url!==chat || runtime.chat_lease_id!==agent.chatCredentialId)));
+            if(!remote || moved) {
               const connection=connections.get(Number(agent.ownerTabId));
               if(connection?.key===chat) disconnect(agent.ownerTabId);
               delete records[chat];
+              if(moved)retired.push(agent);
             }
           }
+          return retired;
         });
+        for(const agent of retired)await disableSchedule(agent);
         entries=await storage();
         authoritative=true;
         const local=new Map(existingCandidates(entries,server,key)
@@ -1104,6 +1113,7 @@ async function availableAgents(tabId, trustedPopup=false) {
               teams:Array.isArray(a.teams)?a.teams:[],
               chatUrl:linked?.chatUrl || null,
               active:!!linked?.active,source:linked?'local':'server',
+              ...(a.runtime?{runtime:a.runtime}:{}),
             };
           }).sort((a,b)=>a.name.localeCompare(b.name));
       }
@@ -1136,6 +1146,23 @@ async function availableAgents(tabId, trustedPopup=false) {
   const removedCurrent=!!record && !entries[key];
   return {items:candidates,canMigrate:!record || removedCurrent,
           removedCurrent,server,syncError,synced:authoritative};
+}
+
+async function runtimeMigrationPreview(tabId,agentId) {
+  const {tab,key,record}=await currentRecord(tabId);
+  if(record || (!key && !newChatUrl(tab?.url)))
+    throw Error('Выбери чат без действующей привязки.');
+  const server=await serverForTab(tabId);
+  const admin=await adminToken(server);
+  if(!admin)throw Error('Для переноса настрой admin-token.');
+  const catalogue=await adminRequest(server,admin,'/api/v1/admin/agents');
+  const agent=catalogue.items?.find(a=>a.agent_id===agentId && a.kind==='codex');
+  const runtime=agent?.runtime;
+  if(!runtime || runtime.kind!=='codex' || runtime.agent_id!==agentId)
+    throw Error('Агент изменился. Обнови каталог.');
+  if(runtime.connected || runtime.codex_lease_id)
+    throw Error('Сначала останови Codex-сессию через agent-network-cli codex sessions.');
+  return {agentId,name:agent.name,runtime,toChatUrl:tab.url,server};
 }
 
 async function migrationPreview(tabId,name,agentId='') {
@@ -1311,7 +1338,9 @@ async function confirmDeferredChatBinding(tabId,expectedDestination) {
             if(existing.agentId!==pending.profile.agentId || !existing.active)
               throw Error('Этот чат уже связан с другим агентом.');
           } else {
-            await startAgent(tabId,pending.profile);
+            await startAgent(tabId,pending.profile.runtimeMigration
+              ? {...pending.profile,runtimeDestination:expectedDestination}
+              : pending.profile);
           }
         } else throw Error('Некорректная отложенная операция.');
       });
@@ -1877,7 +1906,11 @@ async function migrateAgent(tabId,expectedAgentId,fromChatUrl,expectedDestinatio
 
 const startLocks = new Map();
 async function startAgent(tabId, profile) {
-  const {tab,key}=await currentRecord(tabId);
+  const {tab,key,record}=await currentRecord(tabId);
+  if(profile.runtimeMigration && (record ||
+      tab?.url!==profile.runtimeDestination ||
+      (await serverForTab(tabId))!==profile.runtimeServer))
+    throw Error('Целевой чат или сервер изменился после подтверждения.');
   if (!key) {
     const tab=await chrome.tabs.get(Number(tabId));
     if(!newChatUrl(tab?.url))
@@ -1909,6 +1942,8 @@ async function conversationTab(tabId, expectedKey) {
 async function registerConversation(tabId, profile) {
   const {key,record:old}=await currentRecord(tabId);
   if (!key) throw Error('Conversation changed; open the ChatGPT conversation again');
+  if(profile.runtimeMigration && (old || (await chrome.tabs.get(Number(tabId)))?.url!==profile.runtimeDestination))
+    throw Error('Целевой чат изменился после подтверждения переноса.');
   // Stop is durable across automatic reconnects. A deliberate Start is
   // allowed once the alert is gone (413 alone cannot prove its JSON code).
   if(chatExhausted(key,old)) {
@@ -1949,12 +1984,30 @@ async function registerConversation(tabId, profile) {
       if(Object.values(await storage()).some(other=>
         other.agentId===profile.agentId && (other.server||DEFAULT_SERVER)===server))
         throw Error('Агент уже привязан к другому чату. Используй перенос.');
-      const result=await adminRequest(
-        server,secret,'/api/v1/admin/agents/'+encodeURIComponent(profile.agentId)+
-        '/chat-credentials','POST',{chat_url:key,replace_existing:profile.rebind===true}
-      );
+      const migration=profile.runtimeMigration;
+      if(migration && (migration.agent_id!==profile.agentId || migration.kind!=='codex' ||
+                       profile.runtimeServer!==server || profile.rebind))
+        throw Error('Некорректное подтверждение смены платформы.');
+      await conversationTab(tabId,key);
+      const endpoint='/api/v1/admin/agents/'+encodeURIComponent(profile.agentId);
+      let result;
+      try {
+        result= migration
+          ? await adminRequest(server,secret,endpoint+'/runtime/to-chatgpt','POST',
+              {expected:migration,chat_url:key})
+          : await adminRequest(server,secret,endpoint+'/chat-credentials','POST',
+              {chat_url:key,replace_existing:profile.rebind===true});
+      } catch(error) {
+        if(!migration || (error.status && error.status<500))throw error;
+        throw Error('Результат переноса неизвестен. Обнови каталог: если агент уже ChatGPT, '+
+          'выбери его и явно подтверди перепривязку. Не повторяй перенос вслепую.');
+      }
       if(result.agent_id!==profile.agentId || !result.token_id ||
-         !result.token || result.agent?.agent_id!==profile.agentId)
+         !result.token || result.agent?.agent_id!==profile.agentId ||
+         (migration && (result.agent.kind!=='chatgpt' ||
+           result.runtime?.generation!==migration.generation+1 ||
+           result.runtime?.chat_url!==key ||
+           result.runtime?.chat_lease_id!==result.token_id)))
         throw Error('Сервер вернул неверную идентичность агента.');
       record={
         name:result.agent.name,role:result.agent.role,
@@ -1962,7 +2015,9 @@ async function registerConversation(tabId, profile) {
         kind:result.agent.kind,teams:result.agent.teams,
         agentId:result.agent_id,token:result.token,chatCredentialId:result.token_id,
         chatUrl:key,ownerTabId:null,server,active:false,bootstrapDone:true,
-        bootstrapMigrated:false,identityIntroduced:false,
+        runtimeGeneration:result.runtime?.generation||0,
+        bootstrapMigrated:!!migration || (result.runtime?.generation||0)>0,
+        identityIntroduced:false,
       };
     } else {
       // Never inject a newly-created agent's permanent primary token into
@@ -2449,6 +2504,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         if(message.type==='network:admin-clear') return adminClear(message.tabId);
         return adminSetTeams(message.tabId,message.teams);
       }
+      case 'network:runtime-migration-preview':
+        if(sender?.tab || sender?.url!==chrome.runtime.getURL('popup.html'))
+          throw Error('Перенос доступен только из popup.');
+        return runtimeMigrationPreview(message.tabId,message.agentId);
       case 'network:migration-preview':
         if(sender?.tab) throw Error('Перенос доступен только из popup.');
         return migrationPreview(message.tabId,message.name,message.agentId);
@@ -2471,7 +2530,9 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         if(sender?.tab) throw Error('Отвязка доступна только из popup.');
         return lifecycle(()=>unlinkAgent(message.tabId));
       case 'network:start':
-        if(sender?.tab) throw Error('Привязка доступна только из popup.');
+        if(sender?.tab || (message.profile?.runtimeMigration &&
+            sender?.url!==chrome.runtime.getURL('popup.html')))
+          throw Error('Привязка доступна только из popup.');
         return lifecycle(()=>startAgent(message.tabId,message.profile));
       case 'network:copy-bootstrap': {
         if(sender?.tab || sender?.url!==chrome.runtime.getURL('popup.html'))

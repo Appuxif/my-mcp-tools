@@ -297,6 +297,36 @@ def main():
             reset = cli("status")
             assert reset["thread_id"] != a["thread_id"]
             assert store.codex_binding(aid)["thread_id"] == reset["thread_id"]
+            until(lambda: ready(aid), "Reset thread did not finish initialization")
+            cli("stop")
+            chat_url = "https://chatgpt.com/c/00000000-0000-0000-0000-000000000123"
+            migrated = store.migrate_runtime(aid, "chatgpt", store.runtime_snapshot(aid), chat_url=chat_url)
+            store.save_context(aid, migrated["token"], "Fixture context saved on ChatGPT")
+            task = store.update_task(aid, migrated["token"], "Fixture migration work", "working")
+            assert cli("--detach", check=False).returncode != 0
+            start = len(model.requests)
+            # Use the real selector and explicit confirmation to resume the
+            # old thread after work on the other platform.
+            picker((b"Enter: open", b"\r"), (b"from ChatGPT to Codex?", b"y\n"))
+            moved = cli("status")
+            assert moved["thread_id"] == reset["thread_id"]
+            until(lambda: ready(aid), "Migration recovery turn did not finish")
+            assert any(transcript_contains(r, "operator moved this existing Agent Network identity")
+                       for r in model.requests[start:])
+            state = store.runtime_snapshot(aid)
+            assert state["kind"] == "codex" and state["generation"] == 2
+            assert state["chat_url"] == chat_url and not state["codex_recovery_pending"]
+            assert store.admin_read_context(aid)["context"] == "Fixture context saved on ChatGPT"
+            assert store._agent(aid)["current_task"] == "Fixture migration work"
+            assert task["task_id"] and lease(bid) == peer_lease
+            cli("stop")
+            # Check explicit noninteractive migration as well.
+            store.migrate_runtime(aid, "chatgpt", store.runtime_snapshot(aid), chat_url=chat_url)
+            final = cli("--migrate", "--detach", "-s", "read-only")
+            assert final["thread_id"] == reset["thread_id"]
+            until(lambda: ready(aid), "Second migration recovery did not finish")
+            assert store.runtime_snapshot(aid)["generation"] == 4
+            print("PASS real round-trip migration, explicit confirmation, original thread, saved context and recovery turn", flush=True)
             picker((b"Enter: open", b"n"), (b"Name:", b"Zeta\n"), (b"Role [Developer]:", b"\n"),
                    (b"Team names, comma separated", b"\n"), (b"Purpose (optional):", b"fixture\n"),
                    (b"Create Zeta?", b"y\n"))

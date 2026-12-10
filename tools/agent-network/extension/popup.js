@@ -77,7 +77,12 @@ function fillExisting() {
   if (candidate) {
     for(const field of ['role','purpose','description']) $(field).value=candidate[field]||'';
     for(const field of ['role','purpose','description']) $(field).disabled=true;
-    $('agent-source').textContent=candidate.chatUrl
+    $('agent-source').textContent=candidate.kind==='codex' && candidate.runtime
+      ? 'Codex · '+(candidate.runtime.codex_lease_id || candidate.runtime.connected
+          ? 'останови сессию перед переносом.'
+          : 'можно перенести в ChatGPT.')+
+        (candidate.runtime.chat_url?' Сохранённый чат: '+candidate.runtime.chat_url:'')
+      : candidate.chatUrl
       ? 'Локальный агент · текущий чат: '+candidate.chatUrl+' · Можно перенести.'
       : candidate.kind==='chatgpt'
         ? 'Агент сервера · при привязке будет выдан отдельный токен для этого чата.'
@@ -473,6 +478,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         throw Error('Имя нового агента не должно превышать 64 символа.');
       if(!candidate && knownAgents.some(agent=>agent.name===profile.name))
         throw Error('Выбери агента с конкретным Agent ID из списка.');
+      if(candidate?.kind==='codex' && candidate.runtime) {
+        const preview=await request('network:runtime-migration-preview',{agentId:candidate.agentId});
+        if(!confirm('Перенести '+preview.name+' из Codex в '+preview.toChatUrl+
+          '? Сессия Codex должна быть остановлена. ID, история задач и сохранённый контекст останутся; прежние полномочия будут отозваны.'))return;
+        await request('network:start',{profile:{...profile,agentId:preview.agentId,
+          runtimeMigration:preview.runtime,runtimeDestination:preview.toChatUrl,
+          runtimeServer:preview.server}});
+        await refresh();
+        return;
+      }
       if(candidate?.chatUrl) {
         const preview=await request('network:migration-preview',{
           name:candidate.name,agentId:candidate.agentId,

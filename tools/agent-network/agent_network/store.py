@@ -18,6 +18,7 @@ from .jobs import JobsMixin, SCHEMA as JOB_SCHEMA
 from .conversations import ConversationsMixin
 from .todos import TodosMixin
 from .tasks import TasksMixin
+from .runtime_migration import RuntimeMigrationMixin
 
 
 
@@ -72,7 +73,7 @@ def public_agent(row: sqlite3.Row, *, present: bool = False, active_window: floa
     return data
 
 
-class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin):
+class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrationMixin):
     message_ttl_seconds = MESSAGE_TTL_SECONDS
 
     @staticmethod
@@ -158,6 +159,12 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin):
                 );
                 CREATE INDEX IF NOT EXISTS chat_tokens_agent ON agent_chat_tokens(agent_id);
                 -- One independently revocable managed Codex credential per agent.
+                CREATE TABLE IF NOT EXISTS agent_runtime_state (
+                    agent_id TEXT PRIMARY KEY REFERENCES agents(agent_id) ON DELETE CASCADE,
+                    generation INTEGER NOT NULL DEFAULT 0,
+                    last_chat_url TEXT,
+                    codex_recovery_pending INTEGER NOT NULL DEFAULT 0
+                );
                 CREATE TABLE IF NOT EXISTS agent_codex_tokens (
                     agent_id TEXT PRIMARY KEY REFERENCES agents(agent_id) ON DELETE CASCADE,
                     token_id TEXT NOT NULL UNIQUE,
@@ -264,6 +271,11 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin):
                             "ON agent_chat_tokens(agent_id)")
             self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS chat_tokens_chat_unique "
                             "ON agent_chat_tokens(chat_url)")
+            # Preserve pre-upgrade scoped chat bindings, even after lease expiry.
+            self.db.execute(
+                "INSERT OR IGNORE INTO agent_runtime_state(agent_id,last_chat_url) "
+                "SELECT agent_id,chat_url FROM agent_chat_tokens"
+            )
             # PRAGMA foreign_keys cannot be enabled inside an open transaction.
             self.db.commit()
             self.db.execute("PRAGMA foreign_keys=ON")
@@ -1046,6 +1058,8 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin):
                     (agent_id, hashed),
                 ).fetchone():
                     return row
+                if row["kind"] != "chatgpt":
+                    raise InvalidAgentToken("Invalid agent token")
                 scoped = self.db.execute(
                     "SELECT token_id FROM agent_chat_tokens WHERE "
                     "agent_id=? AND token_hash=? AND last_used_at>?",
@@ -1078,6 +1092,7 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin):
                 (agent_id, chat_url),
             ).fetchone():
                 raise ValueError("Agent or chat has an in-progress transfer")
+            self._check_dormant_chat_owner(agent_id, chat_url)
             foreign = self.db.execute(
                 "SELECT agent_id FROM agent_chat_tokens WHERE chat_url=?",
                 (chat_url,),
@@ -1104,9 +1119,11 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin):
                 "VALUES(?,?,?,?,?,?)",
                 (token_id, agent_id, digest(secret), chat_url, stamp, stamp),
             )
+            self._remember_chat_url(agent_id, chat_url)
             agent_public = self._public(agent)
             return {"agent_id":agent_id, "token_id":token_id,
-                    "token":secret, "agent":{key: agent_public[key] for key in (
+                    "token":secret, "runtime":self.runtime_snapshot(agent_id),
+                    "agent":{key: agent_public[key] for key in (
                         "agent_id", "name", "kind", "role",
                         "purpose", "description", "teams")}}
 
@@ -1127,6 +1144,9 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin):
             raise ValueError("Source and destination must be different")
         with self.lock, self.db:
             self._prune_chat_transfers()
+            if self._agent(agent_id)["kind"] != "chatgpt":
+                raise ValueError("Only ChatGPT agents can be transferred")
+            self._check_dormant_chat_owner(agent_id, new_chat_url)
             if admin_recovery:
                 # A stale browser credential is not an authorization failure
                 # for an authenticated admin. The CURRENT server lease is
@@ -1222,6 +1242,9 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin):
             ).fetchone()
             if pending is None:
                 raise ValueError("Chat transfer missing or expired")
+            if self._agent(agent_id)["kind"] != "chatgpt":
+                raise ValueError("Source runtime changed during transfer")
+            self._check_dormant_chat_owner(agent_id, pending["dest_chat_url"])
             legacy = pending["source_token_id"].startswith("primary:")
             empty_recovery = pending["source_token_id"].startswith("recovery-empty:")
             if legacy or empty_recovery:
@@ -1281,6 +1304,7 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin):
                 "DELETE FROM agent_chat_transfers WHERE transfer_id=?",
                 (transfer_id,),
             )
+            self._remember_chat_url(agent_id, pending["dest_chat_url"])
             return {"agent_id":agent_id, "token_id":transfer_id,
                     "chat_url":pending["dest_chat_url"], "status":"committed"}
 
@@ -1327,15 +1351,18 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin):
             ).fetchone()
             return dict(row) if row else None
 
-    def codex_agents(self):
+    def codex_agents(self, *, include_chatgpt=False):
         """Administrator's picker; no credentials or historical thread contents."""
         with self.lock:
             return [{**agent, "binding": self.codex_binding(agent["agent_id"]),
+                     "runtime": self.runtime_snapshot(agent["agent_id"]),
                      "connected": bool(self.db.execute(
                          "SELECT 1 FROM channels WHERE agent_id=? AND kind='codex' AND connected=1",
                          (agent["agent_id"],),
                      ).fetchone())}
-                    for agent in self.agents() if agent["kind"] == "codex"]
+                    for agent in self.agents()
+                    if agent["kind"] == "codex" or
+                    (include_chatgpt and agent["kind"] == "chatgpt")]
 
     def bind_codex_thread(self, agent_id, token_id, thread_id, cwd):
         if not isinstance(cwd, str) or not 1 <= len(cwd) <= 4096 or not Path(cwd).is_absolute():
@@ -1402,12 +1429,14 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin):
             "AND (? IS NULL OR codex_token_id=?)", (agent_id, token_id, token_id),
         )
 
-    def issue_codex_token(self, agent_id: str) -> dict:
+    def issue_codex_token(self, agent_id: str, *, expected_generation=None) -> dict:
         """Admin-issued runtime credential; never rotate the primary token."""
         with self.lock, self.db:
             row = self._agent(agent_id)
             if row["kind"] != "codex":
                 raise ValueError("Only Codex agents can receive a managed credential")
+            if expected_generation is not None and self.runtime_snapshot(agent_id)["generation"] != expected_generation:
+                raise ValueError("Runtime changed; select the agent again")
             self._disconnect_managed_codex_channels(agent_id)
             token_id, secret = opaque_id(), secrets.token_urlsafe(32)
             self.db.execute(
@@ -2120,7 +2149,10 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin):
         if state not in ("idle", "busy", "draft", "unknown"):
             raise ValueError("Invalid adapter state")
         with self.lock, self.db:
-            self.verify(agent_id, token)
+            agent = self.verify(agent_id, token)
+            state_snapshot = self.runtime_snapshot(agent_id)
+            if state_snapshot["generation"] and kind != agent["kind"]:
+                raise InvalidAgentToken("Adapter does not match the current runtime")
             lease = self.db.execute(
                 "SELECT token_id FROM agent_codex_tokens WHERE agent_id=? AND token_hash=?",
                 (agent_id, digest(token)),

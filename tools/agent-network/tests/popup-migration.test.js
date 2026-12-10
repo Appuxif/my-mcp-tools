@@ -80,6 +80,13 @@ function createPopup({migrateFails=false,registered=false,agents=[EXISTING],
           if(!adminConfigured || !current) return {ok:false,error:'Denied'};
           currentTeams=msg.teams.map(name=>({team_id:name,name}));
           return {ok:true,agent:{agent_id:current.agentId,teams:currentTeams}};
+        case 'network:runtime-migration-preview': {
+          const agent=agents.find(a=>a.agentId===msg.agentId);
+          if(!agent?.runtime || agent.runtime.connected || agent.runtime.codex_lease_id)
+            return {ok:false,error:'Stop Codex first'};
+          return {ok:true,agentId:agent.agentId,name:agent.name,runtime:agent.runtime,
+            toChatUrl:DEST,server:'http://127.0.0.1:8787'};
+        }
         case 'network:migration-preview': {
           const agent=agents.find(a=>a.agentId===msg.agentId);
           if(!agent) return {ok:false,error:'Agent not found'};
@@ -623,4 +630,24 @@ test('popup displays and refreshes TODOs of the bound agent',async()=>{
   todos[1].done=true;
   await p.click('jobs-refresh');
   assert.match(list.textContent,/2 \/ 2 выполнено/);
+});
+
+test('Codex migration requires an explicit operator confirmation and uses exact preview',async()=>{
+  const candidate={...EXISTING,kind:'codex',chatUrl:null,runtime:{
+    agent_id:EXISTING.agentId,kind:'codex',generation:2,connected:false,codex_lease_id:null,
+    chat_url:SOURCE,binding:null,chat_lease_id:null,codex_recovery_pending:false,
+  }};
+  for(const allowTakeover of [false,true]){
+    const ui=createPopup({agents:[candidate],allowTakeover});await ui.ready();
+    ui.setName(candidate.name);
+    await ui.click('start');
+    assert.equal(ui.messages.filter(m=>m.type==='network:runtime-migration-preview').length,1);
+    const starts=ui.messages.filter(m=>m.type==='network:start');
+    assert.equal(starts.length,allowTakeover?1:0);
+    if(allowTakeover){
+      assert.equal(starts[0].profile.agentId,candidate.agentId);
+      assert.equal(starts[0].profile.runtimeMigration.generation,2);
+      assert.equal(starts[0].profile.runtimeDestination,DEST);
+    }
+  }
 });

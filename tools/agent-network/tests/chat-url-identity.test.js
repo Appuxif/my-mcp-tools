@@ -22,7 +22,7 @@ function networkHarness({
   bindForeignDuringLegacyHud=false,
   registrationDelay=0,transferCommitDelay=0,sendDelay=0,socketStartsOpen=true,noAdmin=false,
   rotatedToken=null,remoteAgentIds=null,remoteProfiles=[],registryFails=false,networkDown=false,
-  remoteBindConflict=false,queueSupport=false,realTraffic=false,countSupport=false,initialTranscripts={},wakeResponses=null,
+  runtimeMigrationLostResponse=false,remoteBindConflict=false,queueSupport=false,realTraffic=false,countSupport=false,initialTranscripts={},wakeResponses=null,
   todoMeta=null, fakeTime=false, beforeTodoAuthorize=null,
 }={}) {
   const data = {
@@ -290,10 +290,26 @@ function networkHarness({
         .filter(a=>a?.agentId && a.server!=='https://elsewhere.example' &&
                (remoteAgentIds===null || remoteAgentIds.includes(a.agentId)));
       return {ok:true,status:200,async json(){return {items:[
-        ...records.map(a=>({agent_id:a.agentId,name:a.name,kind:'chatgpt',
+        ...records.filter(a=>!remoteProfiles.some(p=>p.agent_id===a.agentId)).map(a=>({agent_id:a.agentId,name:a.name,kind:'chatgpt',
           role:a.role||'',purpose:a.purpose||'',description:a.description||'',teams:[]})),
         ...remoteProfiles,
       ]}}};
+    }
+    if(url.endsWith('/runtime/to-chatgpt') && options.method==='POST') {
+      const id=url.split('/agents/')[1].split('/runtime/')[0];
+      const agent=remoteProfiles.find(a=>a.agent_id===id);
+      const body=JSON.parse(options.body);
+      if(!agent || agent.kind!=='codex' || agent.runtime.connected || agent.runtime.codex_lease_id ||
+         JSON.stringify(body.expected)!==JSON.stringify(agent.runtime))
+        return {ok:false,status:409,async json(){return {detail:'Runtime changed'}}};
+      agent.kind='chatgpt';
+      agent.runtime={...agent.runtime,kind:'chatgpt',generation:agent.runtime.generation+1,
+        chat_url:body.chat_url,chat_lease_id:'fixture-runtime-lease'};
+      if(runtimeMigrationLostResponse)throw Error('Response lost');
+      return {ok:true,status:200,async json(){return {
+        agent_id:id,agent,token_id:agent.runtime.chat_lease_id,
+        token:'FIXTURE_NEW_CHAT_CREDENTIAL',runtime:agent.runtime,
+      }}};
     }
     if(url.includes('/chat-credentials')) {
       const id=url.split('/agents/')[1].split('/chat-credentials')[0];
@@ -3053,4 +3069,71 @@ test('pending local reminder cancelled when inbox arrives; ambiguous submission 
     assert.ok(h.events.some(e=>e.type==='agent:forget-wake'&&e.body.wakeId===id&&e.body.discardTodo===notSubmitted));
     assert.equal(h.events.filter(e=>e.type==='agent:retry-wake').length,0);
   }
+});
+
+function runtimeFixture(){
+  return {agent_id:'runtime-fixture',name:'Runtime-Agent',role:'Developer',kind:'codex',
+    purpose:'',description:'',teams:[],runtime:{agent_id:'runtime-fixture',kind:'codex',
+      generation:1,chat_url:PLAIN,chat_lease_id:null,codex_lease_id:null,
+      binding:null,connected:false,codex_recovery_pending:false}};
+}
+test('runtime migration retires local old chat and binds original chat with fresh generation',async()=>{
+  const agent=runtimeFixture();
+  const h=networkHarness({urls:[PLAIN],remoteProfiles:[agent],initial:{
+    [PLAIN]:{agentId:agent.agent_id,name:agent.name,role:'Developer',token:'FIXTURE_OLD_CHAT',
+      chatCredentialId:'old-lease',chatUrl:PLAIN,active:false,bootstrapDone:true},
+  }});
+  const list=await h.popupRequest(10,'network:available-agents');
+  assert.equal(list.removedCurrent,true);
+  assert.equal(h.data.agentsByChat[PLAIN],undefined);
+  assert.equal((await h.request(10,'network:runtime-migration-preview',{agentId:agent.agent_id})).ok,false);
+  const preview=await h.popupRequest(10,'network:runtime-migration-preview',{agentId:agent.agent_id});
+  assert.equal(preview.ok,true,preview.error);
+  const profile={name:agent.name,role:agent.role,agentId:agent.agent_id,
+    runtimeMigration:preview.runtime,runtimeDestination:PLAIN,runtimeServer:preview.server};
+  const wrong=await h.popupRequest(10,'network:start',{profile:{...profile,runtimeDestination:OTHER}});
+  assert.equal(wrong.ok,false);
+  const moved=await h.popupRequest(10,'network:start',{profile});
+  assert.equal(moved.ok,true,moved.error);
+  const stored=h.data.agentsByChat[PLAIN];
+  assert.equal(stored.agentId,agent.agent_id);
+  assert.equal(stored.runtimeGeneration,2);
+  assert.equal(stored.bootstrapMigrated,true);
+  assert.equal(stored.identityIntroduced,false);
+  assert.equal(h.registrations,0);
+  assert.equal(h.events.filter(e=>e.type==='agent:send').length,0);
+});
+test('runtime migration defers an empty chat and requires exact destination confirmation',async()=>{
+  const agent=runtimeFixture();
+  const h=networkHarness({urls:['https://chatgpt.com/'],remoteProfiles:[agent]});
+  const preview=await h.popupRequest(10,'network:runtime-migration-preview',{agentId:agent.agent_id});
+  assert.equal(preview.ok,true,preview.error);
+  const profile={name:agent.name,role:agent.role,agentId:agent.agent_id,
+    runtimeMigration:preview.runtime,runtimeDestination:preview.toChatUrl,runtimeServer:preview.server};
+  const deferred=await h.popupRequest(10,'network:start',{profile});
+  assert.equal(deferred.ok,true,deferred.error);
+  assert.equal(deferred.deferred,true);
+  assert.equal(h.events.filter(e=>e.url?.endsWith('/runtime/to-chatgpt')).length,0);
+  h.tabs.get(10).url=OTHER;
+  await vm.runInContext('finishDeferredChatBinding(10)',h.context);
+  const wrong=await h.popupRequest(10,'network:confirm-deferred',{expectedDestination:PLAIN});
+  assert.equal(wrong.ok,false);
+  const moved=await h.popupRequest(10,'network:confirm-deferred',{expectedDestination:OTHER});
+  assert.equal(moved.ok,true,moved.error);
+  assert.equal(h.data.agentsByChat[OTHER].runtimeGeneration,2);
+});
+test('runtime migration lost reply is not retried or treated as a new identity',async()=>{
+  const agent=runtimeFixture();
+  const h=networkHarness({urls:[OTHER],remoteProfiles:[agent],runtimeMigrationLostResponse:true});
+  const preview=await h.popupRequest(10,'network:runtime-migration-preview',{agentId:agent.agent_id});
+  const profile={name:agent.name,role:agent.role,agentId:agent.agent_id,
+    runtimeMigration:preview.runtime,runtimeDestination:OTHER,runtimeServer:preview.server};
+  const moved=await h.popupRequest(10,'network:start',{profile});
+  assert.equal(moved.ok,false);
+  assert.match(moved.error,/Результат переноса неизвестен/);
+  assert.equal(h.events.filter(e=>e.url?.endsWith('/runtime/to-chatgpt')).length,1);
+  assert.equal(h.data.agentsByChat[OTHER],undefined);
+  const list=await h.popupRequest(10,'network:available-agents');
+  assert.equal(list.items[0].kind,'chatgpt');
+  assert.equal(h.registrations,0);
 });

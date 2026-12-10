@@ -172,6 +172,29 @@ class RuntimeTests(unittest.TestCase):
                 with patch.dict(os.environ,{"CODEX_HOME":""}):
                     self.assertEqual(runtime.codex_home(),default)
 
+    def test_explicit_runtime_migration_launch_and_decline(self):
+        from agent_network import codex_managed as managed
+        aid = uid()
+        runtime_state = {"agent_id":aid, "kind":"chatgpt", "generation":2,
+                         "connected":False}
+        record = {"agent_id":aid,"name":"Fixture","kind":"chatgpt",
+                  "binding":None,"runtime":runtime_state}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(managed,"state_root",return_value=Path(tmp)), \
+             patch.object(managed,"control",return_value=None), \
+             patch.object(managed,"agent_record",return_value=record), \
+             patch.object(managed.shutil,"which",return_value="/usr/bin/codex"), \
+             patch.object(managed,"migrate_to_codex",return_value={"generation":3,"kind":"codex"}) as move, \
+             patch.object(managed,"launch",return_value={"ready":True}) as launch, \
+             patch.object(managed.sys.stdin,"isatty",return_value=False), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(aid,["--detach","-C",tmp]),1)
+            move.assert_not_called()
+            launch.assert_not_called()
+            self.assertEqual(main(aid,["--migrate","--detach","-C",tmp]),0)
+            move.assert_called_once_with(record,None)
+            self.assertEqual(launch.call_args.args[1]["generation"],3)
+
     def test_sessions_json_and_interactive_dispatch(self):
         from agent_network import codex_managed as managed
         aid = uid()

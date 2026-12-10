@@ -21,11 +21,18 @@ from .codex_runtime import (
     CREDENTIAL_KEYS, MAX_CONTROL, ManagedError, identifier,
     resolve_agent_id, managed_credential, revoke_managed_credential, owner_snapshot, private_dir, state_root, private_lock,
     write_json, agent_record, codex_agents, checked_binding, bind_thread, reset_binding, require_stopped,
+    migrate_to_codex, mark_recovery_accepted,
     read_runtime, control, safe_env, codex_home, developer_instruction,
 )
 
 START_TIMEOUT = 120
 START_PROMPT = "Initialize this registered Agent Network session."
+MIGRATION_PROMPT = (
+    "The operator moved this existing Agent Network identity from ChatGPT to Codex. "
+    "Follow the installed Agent Network skill's task-history and migration recovery procedure. "
+    "Use the current runtime identity, restore the saved context and reconcile task history, "
+    "including any progress since the previous Codex turn. Continue only authorized unfinished work."
+)
 WAKE_PROMPT = "Agent Network has pending messages. Read your inbox and acknowledge received messages using the Agent Network skill."
 
 
@@ -148,8 +155,14 @@ async def serve_control(reader, writer, status, stop, session):
                             if session.rpc is None or await session.refresh() != "idle":
                                 result["error"] = "Agent is not confirmed idle; use --force to stop it"
                             else:
-                                result["stopping"] = True
-                                stop.set()
+                                queue = await session.rpc.request("thread/queue/list", {
+                                    "threadId": session.thread_id, "limit": 1,
+                                })
+                                if queue.get("data") != [] or queue.get("nextCursor") or session.state != "idle":
+                                    result["error"] = "Agent has queued or active turns; finish them before stopping"
+                                else:
+                                    result["stopping"] = True
+                                    stop.set()
                 except TimeoutError:
                     result["error"] = "Agent state unavailable; use --force to stop it"
         elif action != "status":
@@ -349,12 +362,22 @@ async def supervise(spec, token, token_id, directory, lock_fd):
             if stop.is_set():
                 raise ManagedError("Launch cancelled")
             prompt = spec.get("prompt")
-            if not spec.get("thread_id"):
+            if spec.get("restore_context"):
+                prompt = MIGRATION_PROMPT + ("\n\n" + prompt if prompt else "")
+            elif not spec.get("thread_id"):
                 prompt = prompt or START_PROMPT
             if prompt:
                 turn_attempted = True
                 if not await session.start_turn(prompt, stop=stop):
                     raise ManagedError("Cannot submit the initial prompt: thread is not idle")
+                if spec.get("restore_context"):
+                    # Acceptance is not proof of completion; a failed acknowledgement
+                    # leaves recovery pending for the next launch.
+                    try:
+                        await asyncio.to_thread(mark_recovery_accepted, spec["port"],
+                                                spec["agent_id"], spec["generation"], token_id)
+                    except Exception:
+                        print("Recovery acknowledgement unavailable; next launch may repeat it", flush=True)
             ready = True
             print("Managed Codex session ready", flush=True)
             wakes = asyncio.create_task(network_wakes(session, spec, token, stop))
@@ -404,10 +427,16 @@ def worker():
         try:
             # Issue only after the singleton lock and orphan check. A second
             # launcher must not invalidate the active runtime's credential.
-            port, token_id, token, binding = managed_credential(aid, spec.get("port"))
+            port, token_id, token, binding = managed_credential(
+                aid, spec.get("port"), expected_generation=spec.get("generation"))
             spec["port"] = port
             if binding != spec["binding"]:
                 raise ManagedError("Thread binding changed during launch; select the agent again")
+            runtime = agent_record(aid, port).get("runtime", {})
+            if runtime.get("kind") != "codex" or runtime.get("codex_lease_id") != token_id:
+                raise ManagedError("Runtime changed during startup; select the agent again")
+            spec["generation"] = runtime["generation"]
+            spec["restore_context"] = runtime.get("codex_recovery_pending", False)
             record = {"socket_dir": str(directory), "nonce": spec["nonce"]}
             write_json(folder / "runtime.json", record)
             return asyncio.run(supervise(spec, token, token_id, directory, lock.fileno()))
@@ -491,6 +520,7 @@ def parse_args(argv):
     parser.add_argument("--agent-id", "--agent_id", help="Existing Agent Network agent UUID")
     parser.add_argument("--port", type=int, help="Verify the configured local Agent Network port")
     parser.add_argument("--detach", action="store_true", help="Start without opening the native TUI")
+    parser.add_argument("--migrate", action="store_true", help="Explicitly move a stopped ChatGPT identity to Codex")
     parser.add_argument("--force", action="store_true", help="Allow stop to interrupt a turn")
     parser.add_argument("--json", action="store_true", help="List sessions as JSON instead of TUI")
     parser.add_argument("--codex-bin", default="codex", help="Codex executable")
@@ -527,6 +557,8 @@ def parse_args(argv):
         parser.error("--force is only valid with stop")
     if args.json and action != "sessions":
         parser.error("--json is only valid with sessions")
+    if args.migrate and action not in ("start", "resume"):
+        parser.error("--migrate is only valid when launching a session")
     return args, action, tid, " ".join(words) or None
 
 
@@ -551,7 +583,7 @@ def main(agent_id, argv):
             return 0
         if agent_id is None and action in ("start", "resume", "attach"):
             from .codex_picker import choose_agent
-            agent_id = choose_agent(root, args.port)
+            agent_id = choose_agent(root, args.port, include_chatgpt=action != "attach")
             if agent_id is None:
                 return 0
         aid = resolve_agent_id(agent_id)
@@ -578,7 +610,8 @@ def main(agent_id, argv):
             return attach(live)
         if action == "attach":
             raise ManagedError("No running managed session; launch or resume first")
-        binding = checked_binding(agent_record(aid, args.port).get("binding"))
+        record = agent_record(aid, args.port)
+        binding = checked_binding(record.get("binding"))
         if binding and thread_id and binding["thread_id"] != thread_id:
             raise ManagedError("Agent already bound to a different Codex thread")
         if binding:
@@ -591,7 +624,16 @@ def main(agent_id, argv):
         cwd = (args.cd or (Path(binding["cwd"]) if binding else Path.cwd())).resolve(strict=True)
         if not cwd.is_dir():
             raise ManagedError("Expected an existing working directory")
+        runtime = record.get("runtime", {})
+        if record.get("kind") == "chatgpt":
+            require_stopped(root, aid)
+            if not args.migrate and (not sys.stdin.isatty() or not sys.stdout.isatty() or
+                    input(f"Migrate {record['name']} from ChatGPT to Codex? "
+                          "Stop the old chat first; previous credentials will be revoked. [y/N]: ").strip().lower() != "y"):
+                raise ManagedError("Migration not confirmed; use --migrate for explicit noninteractive transfer")
+            runtime = migrate_to_codex(record, args.port)
         spec = {"agent_id": aid, "thread_id": thread_id, "binding": binding, "cwd": str(cwd),
+                "generation": runtime.get("generation"),
                 "codex": codex, "codex_home": codex_home(), "port": args.port,
                 "model": args.model, "sandbox": args.sandbox,
                 "approvalPolicy": args.ask_for_approval, "profile": args.profile,

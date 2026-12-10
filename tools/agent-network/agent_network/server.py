@@ -85,6 +85,11 @@ class AgentChatCredentialRequest(BaseModel):
     replace_existing: bool = False
 
 
+class RuntimeMigrationRequest(BaseModel):
+    expected: dict
+    chat_url: str
+
+
 class AgentChatTransferRequest(BaseModel):
     source_token_id: str = ""
     old_chat_url: str
@@ -364,7 +369,11 @@ def create_app(config: Config | None = None) -> FastAPI:
             status = "ok"
             resolved_agent_id = ""
             try:
-                result = fn(*args, **kwargs)
+                if fn.__name__ in operations.items:
+                    with store.lock:
+                        result = fn(*args, **kwargs)
+                else:
+                    result = fn(*args, **kwargs)
                 # An invalid credential must never attribute a call to its
                 # claimed agent_id; record only an authenticated identity.
                 resolved_agent_id = str(signature.bind(*args, **kwargs).arguments.get("agent_id") or "")
@@ -923,6 +932,40 @@ def create_app(config: Config | None = None) -> FastAPI:
         require_dashboard_admin(req)
         return {"items": store.codex_agents()}
 
+    @app.get("/api/v1/cli/runtime/agents")
+    def cli_runtime_agents(req: Request):
+        require_dashboard_admin(req)
+        return JSONResponse({"items": store.codex_agents(include_chatgpt=True)},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v1/cli/runtime/to-codex")
+    async def cli_runtime_to_codex(req: Request):
+        require_dashboard_admin(req)
+        body = await read_cli_json(req)
+        if (set(body) != {"agent_id", "expected"} or
+                not isinstance(body["agent_id"], str) or not isinstance(body["expected"], dict)):
+            raise HTTPException(400, "Invalid migration request")
+        try:
+            result = store.migrate_runtime(body["agent_id"], "codex", body["expected"])
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v1/cli/runtime/codex-recovered")
+    async def cli_runtime_codex_recovered(req: Request):
+        require_dashboard_admin(req)
+        body = await read_cli_json(req)
+        if (set(body) != {"agent_id", "generation", "token_id"} or
+                not isinstance(body["agent_id"], str) or
+                type(body["generation"]) is not int or
+                not isinstance(body["token_id"], str)):
+            raise HTTPException(400, "Invalid recovery request")
+        try:
+            recovered = store.mark_codex_recovered(**body)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"recovered": recovered}
+
     @app.post("/api/v1/cli/codex/binding")
     async def cli_codex_binding(req: Request):
         require_dashboard_admin(req)
@@ -957,10 +1000,13 @@ def create_app(config: Config | None = None) -> FastAPI:
         """Local administrator launches a managed Codex runtime."""
         require_dashboard_admin(req)
         body = await read_cli_json(req)
-        if set(body) != {"agent_id"} or not isinstance(body["agent_id"], str):
-            raise HTTPException(400, "Expected agent_id")
+        if (set(body) not in ({"agent_id"}, {"agent_id", "expected_generation"}) or
+                not isinstance(body["agent_id"], str) or
+                ("expected_generation" in body and type(body["expected_generation"]) is not int)):
+            raise HTTPException(400, "Expected agent_id and optional runtime generation")
         try:
-            issued = store.issue_codex_token(body["agent_id"])
+            issued = store.issue_codex_token(body["agent_id"],
+                expected_generation=body.get("expected_generation"))
         except ValueError as exc:
             raise HTTPException(404 if str(exc) == "Unknown agent_id" else 400,
                                 str(exc)) from exc
@@ -1021,16 +1067,32 @@ def create_app(config: Config | None = None) -> FastAPI:
     def extension_agent_catalog(req: Request) -> JSONResponse:
         """Authoritative metadata for the trusted Chrome popup, no credentials."""
         require_extension_admin(req)
-        items = [{
-            "agent_id": a["agent_id"], "name": a["name"], "kind": a["kind"],
-            "role": a["role"], "purpose": a["purpose"],
-            "description": a["description"], "teams": a["teams"],
-        } for a in store.agents()]
+        with store.lock:
+            items = [{
+                "agent_id": a["agent_id"], "name": a["name"], "kind": a["kind"],
+                "role": a["role"], "purpose": a["purpose"],
+                "description": a["description"], "teams": a["teams"],
+                **({"runtime": store.runtime_snapshot(a["agent_id"])}
+                   if a["kind"] in ("chatgpt", "codex") else {}),
+            } for a in store.agents()]
         return JSONResponse({"items": items}, headers={"Cache-Control": "no-store"})
 
     def validate_chat_url(url: str) -> None:
         if not re.fullmatch(r"https://chatgpt[.]com/c/[a-zA-Z0-9-]{8,100}", url):
             raise HTTPException(400, "Invalid ChatGPT conversation URL")
+
+    @app.post("/api/v1/admin/agents/{target_agent_id}/runtime/to-chatgpt")
+    def extension_runtime_to_chatgpt(target_agent_id: str,
+                                    body: RuntimeMigrationRequest,
+                                    req: Request) -> JSONResponse:
+        require_extension_admin(req)
+        validate_chat_url(body.chat_url)
+        try:
+            result = store.migrate_runtime(target_agent_id, "chatgpt",
+                                           body.expected, chat_url=body.chat_url)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/admin/chatgpt-agents")
     def extension_create_chatgpt_agent(body: ExtensionChatAgentCreate,
