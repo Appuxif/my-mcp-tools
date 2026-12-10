@@ -63,7 +63,7 @@
       '      <button type="button" id="hide" class="icon-button" aria-label="Скрыть в значок" title="Скрыть в значок">×</button>',
       '    </div>',
       '  </div>',
-      '  <div class="body">',
+      '  <div id="hud-body" class="body" tabindex="0" role="region" aria-label="Состояние и задачи агента">',
       '    <div class="statusline">',
       '      <span id="ui-state" class="status-pill">Подключаюсь</span>',
       '      <span id="role" class="role"></span>',
@@ -101,13 +101,13 @@
       '      <div class="signal">Wake <strong id="wake">—</strong></div>',
       '    </div>',
       '    <div id="alert" class="alert" hidden></div>',
-      '    <div class="footer">',
+      '  </div>',
+      '  <div class="footer">',
       '      <div class="footer-buttons">',
       '        <button type="button" id="messages" class="dashboard" title="Переписка этого агента">✉ Чаты</button>',
       '        <button type="button" id="dashboard" class="dashboard">↗ Дашборд</button>',
       '      </div>',
       '      <span id="updated" class="timestamp">Загрузка…</span>',
-      '    </div>',
       '  </div>',
       '</section>',
       '<button type="button" id="restore" class="bubble" aria-label="Показать Agent Network"',
@@ -366,15 +366,29 @@
   }
 
   function clampPosition() {
-    if(!host || !position) return;
-    const width=mode === 'icon' ? 45 : mode === 'collapsed' ? 225 : 300;
+    if(!host) return;
+    if(!position) {
+      // Default placement is responsive CSS; remove stale inline coordinates
+      // when a different agent has no saved drag position.
+      host.style.right='';
+      host.style.left='';
+      host.style.removeProperty('--hud-top');
+      return;
+    }
+    const preferredWidth=mode === 'icon' ? 45 :
+      mode === 'collapsed' ? 225 : innerWidth<=600 ? 270 : 300;
+    const width=mode === 'icon' ? preferredWidth :
+      Math.min(preferredWidth,Math.max(0,innerWidth-16));
+    // Leave room for the header, footer and usable scroll area in full mode.
+    // These values match the CSS defaults for undragged placement.
+    const minVisible=mode === 'full' ? 280 : 54;
     position={
       x:Math.min(Math.max(4,position.x),Math.max(4,innerWidth-width-4)),
-      y:Math.min(Math.max(4,position.y),Math.max(4,innerHeight-54))
+      y:Math.min(Math.max(4,position.y),Math.max(4,innerHeight-minVisible-4))
     };
     host.style.right='auto';
     host.style.left=position.x+'px';
-    host.style.top=position.y+'px';
+    host.style.setProperty('--hud-top',position.y+'px');
   }
   function startDrag(event) {
     if(event.button !== 0 || event.target.closest('button')) return;
@@ -443,6 +457,8 @@
   }
 
   function draw(data) {
+    const body=el('hud-body');
+    const scrollTop=body.scrollTop;
     current=data;
     text('name',data.name || 'Agent Network',data.name || '');
     const status=data.status;
@@ -493,6 +509,7 @@
     if(!alert.hidden) alert.textContent=data.error
       ? 'Сервер недоступен' : 'Агент не найден на сервере. Проверьте регистрацию.';
     text('updated',data.updatedAt ? 'Обновлено '+ago(data.updatedAt/1000) : 'Загрузка…');
+    if(Number.isFinite(scrollTop))body.scrollTop=scrollTop;
   }
 
   async function poll() {

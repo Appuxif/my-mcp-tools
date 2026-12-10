@@ -20,7 +20,7 @@ function createPage(registered=true, {delayInitialStatus=false}={}) {
   let appended=null;
   const els=new Map();
   const newElement=(tag='div')=>({
-    tagName:tag.toUpperCase(),id:'',hidden:false,style:{},dataset:{},
+    tagName:tag.toUpperCase(),id:'',hidden:false,style:{setProperty(k,v){this[k]=v;},removeProperty(k){delete this[k];}},dataset:{},
     _text:'',title:'',className:'',children:[],listeners:{},attributes:{},
     set textContent(v){this._text=String(v);this.children=[];},
     get textContent(){return this._text+this.children.map(c=>c.textContent).join('');},
@@ -145,6 +145,12 @@ function createPage(registered=true, {delayInitialStatus=false}={}) {
   return {
     flush,els,preferences,requests,location,intervalCallbacks,
     setRegistered(value){isRegistered=value;},
+    resize(width,height){context.innerWidth=width;context.innerHeight=height;callbacks.resize?.();},
+    dragTo(x,y){
+      els.get('drag-handle').listeners.pointerdown({button:0,target:{closest:()=>null},pointerId:1,clientX:1000,clientY:96,preventDefault(){}});
+      callbacks.pointermove({pointerId:1,clientX:x,clientY:y});
+      callbacks.pointerup({pointerId:1});
+    },
     setJobs(jobs){response.status.jobs=jobs;},
     setTodos(todos){response.status.todos=todos;},
     releaseInitialStatus(value={ok:true,visible:false}){
@@ -423,4 +429,31 @@ test('HUD renders current TODO status and literal expandable descriptions',async
   for(const callback of page.intervalCallbacks)callback();
   await page.flush();
   assert.match(list.textContent,/2 \/ 2 выполнено/);
+});
+
+test('HUD clamps saved drag coordinates to leave room for scrollable content',async()=>{
+  const page=createPage();
+  page.preferences['agentNetworkHud:a']={mode:'full',x:1390,y:790};
+  await showHud(page);
+  assert.equal(page.host.style.left,'1136px');
+  assert.equal(page.host.style['--hud-top'],'516px');
+  page.resize(400,420);
+  assert.equal(page.host.style.left,'126px');
+  assert.equal(page.host.style['--hud-top'],'136px');
+  page.click('collapse');
+  page.dragTo(400,420);
+  assert.equal(page.host.style['--hud-top'],'362px');
+  page.click('collapse');
+  assert.equal(page.host.style['--hud-top'],'136px');
+  assert.equal(page.host.style.left,'126px');
+  page.resize(240,200);
+  assert.equal(page.host.style.left,'12px');
+  assert.equal(page.host.style['--hud-top'],'4px');
+});
+test('HUD keeps the current body scroll offset during metadata refresh',async()=>{
+  const page=createPage();await showHud(page);
+  page.els.get('hud-body').scrollTop=175;
+  page.setTodos([{todo_id:'todo-1',title:'Next task',done:false}]);
+  page.intervalCallbacks[0]();await page.flush();
+  assert.equal(page.els.get('hud-body').scrollTop,175);
 });
