@@ -128,6 +128,27 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["env"]["CODEX_HOME"], "/tmp/custom")
             self.assertIn("model_reasoning_effort='high'", run.call_args.args[0])
 
+    def test_cli_uses_project_venv_even_when_another_venv_is_active(self):
+        from agent_network import cli
+        project = Path(cli.__file__).resolve().parents[1] / ".venv"
+        with patch.object(cli.sys, "prefix", "/tmp/foreign-project/venv"), \
+             patch.object(cli.sys, "base_prefix", "/usr"), \
+             patch.object(Path, "is_file", return_value=True), \
+             patch.object(cli.os, "execv", side_effect=OSError) as execute, \
+             contextlib.redirect_stderr(io.StringIO()):
+            aid = uid()
+            self.assertEqual(cli.main(["--agent-id", aid, "codex", "--detach", "-C", "/tmp"]), 1)
+            execute.assert_called_once_with(str(project / "bin/python"),
+                [str(project / "bin/python"), "-I", "-m", "agent_network.cli",
+                 "--agent-id", aid, "codex", "--detach", "-C", "/tmp"])
+        with patch.object(cli.sys, "prefix", str(project)), \
+             patch.object(Path, "is_file", return_value=True), \
+             patch.object(cli.os, "execv") as execute, \
+             patch("agent_network.codex_managed.main", return_value=0) as managed:
+            self.assertEqual(cli.main(["codex", "--detach"]), 0)
+            execute.assert_not_called()
+            managed.assert_called_once_with(None, ["--detach"])
+
     def test_codex_home_default_override_and_launch_spec(self):
         aid = uid()
         with tempfile.TemporaryDirectory() as tmp:

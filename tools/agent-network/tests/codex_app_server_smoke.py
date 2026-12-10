@@ -17,12 +17,12 @@ import shutil
 import socket
 import struct
 import subprocess
-import sys
 import tempfile
 import termios
 import threading
 import time
 import tomllib
+import venv
 
 import uvicorn
 from agent_network.server import Config, create_app
@@ -175,7 +175,13 @@ def main():
                if k in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SHELL", "USER", "LOGNAME")}
         env.update(HOME=str(fake_home), CODEX_HOME=str(home), XDG_STATE_HOME=str(folder / "state"),
                    TELEGRAM_BOT_TOKEN="", TELEGRAM_USER_ID="")
-        command = [sys.executable, "-m", "agent_network.cli", "codex"]
+        # Launch through the actual executable from an unrelated project
+        # venv (no Agent Network installed there), not the test interpreter.
+        foreign = folder / "foreign-venv"
+        venv.EnvBuilder(with_pip=False).create(foreign)
+        env["PATH"] = str(foreign / "bin") + os.pathsep + env["PATH"]
+        env["VIRTUAL_ENV"] = str(foreign)
+        command = [str(Path(__file__).resolve().parents[1] / "agent-network-cli"), "codex"]
 
         def cli(*args, agent=aid, check=True, child_env=env):
             p = subprocess.run([*command, "--agent-id", agent, *args], env=child_env, cwd=folder,

@@ -229,14 +229,22 @@ def main(argv=None):
     args = parser.parse_args(argv)
     op = args.op
     if op == "codex":
-        # Keep normal CLI operations standard-library-only. Managed sessions
-        # use the existing project virtualenv for WebSocket support.
-        if sys.prefix == sys.base_prefix:
-            python = Path(__file__).resolve().parents[1] / ".venv/bin/python"
-            if python.is_file():
-                os.execv(str(python), [str(python), "-m", "agent_network.cli",
+        # The script may be invoked through PATH while an unrelated project
+        # virtualenv is active. Use Agent Network's own interpreter, not
+        # merely any interpreter whose prefix differs from base_prefix.
+        # Compare environment directories: resolving the executable itself
+        # would collapse venv symlinks to the same system Python.
+        venv = Path(__file__).resolve().parents[1] / ".venv"
+        python = venv / "bin/python"
+        if python.is_file() and Path(sys.prefix).resolve() != venv.resolve():
+            try:
+                os.execv(str(python), [str(python), "-I", "-m", "agent_network.cli",
                     *(["--agent-id", args.agent_id] if args.agent_id else []),
                     "codex", *args.args])
+            except OSError:
+                print("Agent Network Codex: cannot start the project virtualenv; "
+                      "check the Agent Network Python installation.", file=sys.stderr)
+                return 1
         from .codex_managed import main as codex_main
         return codex_main(args.agent_id, args.args)
     try:

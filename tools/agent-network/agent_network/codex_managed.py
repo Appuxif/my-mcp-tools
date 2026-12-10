@@ -423,7 +423,7 @@ def launch(root, spec):
     fd, log_path = tempfile.mkstemp(dir=folder, prefix="launch-", suffix=".log")
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-m", "agent_network.codex_managed", "_worker"],
+            [sys.executable, "-I", "-m", "agent_network.codex_managed", "_worker"],
             stdin=subprocess.PIPE, stdout=fd, stderr=fd,
             start_new_session=True, env={k:v for k,v in os.environ.items() if k not in CREDENTIAL_KEYS},
         )
