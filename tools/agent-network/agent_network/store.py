@@ -17,6 +17,7 @@ from .mcp_debug import is_secret_field, redact
 from .jobs import JobsMixin, SCHEMA as JOB_SCHEMA
 from .conversations import ConversationsMixin
 from .todos import TodosMixin
+from .tasks import TasksMixin
 
 
 
@@ -71,7 +72,7 @@ def public_agent(row: sqlite3.Row, *, present: bool = False, active_window: floa
     return data
 
 
-class Store(JobsMixin, ConversationsMixin, TodosMixin):
+class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin):
     message_ttl_seconds = MESSAGE_TTL_SECONDS
 
     @staticmethod
@@ -303,6 +304,7 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin):
                 )
         self._init_conversations()
         self._init_todos()
+        self._init_tasks()
         # Enable incremental compaction on new and existing file-backed DBs.
         # Existing databases need a one-time VACUUM to change auto_vacuum mode.
         if path != ":memory:":
@@ -520,7 +522,10 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin):
             }
             job_counts = self.dashboard_job_counts()
             todo_lists = {}
-            for row in self.db.execute("SELECT * FROM agent_todos ORDER BY agent_id,created_at,rowid"):
+            for row in self.db.execute(
+                "SELECT t.* FROM agent_tasks a JOIN agent_todos t ON t.task_id=a.task_id "
+                "WHERE a.archived_at IS NULL ORDER BY t.agent_id,t.created_at,t.rowid"
+            ):
                 todo_lists.setdefault(row["agent_id"], []).append(self._todo_item(row))
             for agent in agents:
                 agent["pending_messages"] = pending.get(agent["agent_id"], 0)
@@ -953,6 +958,7 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin):
             agent = self._agent(aid)
             if agent["kind"] != "dashboard":
                 raise ValueError("Agent identity is not a dashboard")
+            self._transition_task(aid,agent["current_task"],"idle",False)
             self.db.execute(
                 "UPDATE agents SET dashboard_enabled=1,last_dashboard_seen=?,"
                 " task_status='idle',updated_at=? WHERE agent_id=?",
@@ -978,6 +984,7 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin):
     def disable_dashboard(self, agent_id: str, token: str) -> dict:
         self.dashboard_auth(agent_id, token, touch=False)
         with self.lock, self.db:
+            self._transition_task(agent_id,self._agent(agent_id)["current_task"],"idle",False)
             self.db.execute(
                 "UPDATE agents SET dashboard_enabled=0,task_status='idle',"
                 " updated_at=? WHERE agent_id=?",
@@ -1958,11 +1965,14 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin):
                     or not isinstance(rename_current,bool)):
                 raise ValueError("Invalid task or status")
             with self.db:
-                self._transition_todos(agent_id,task,status,rename_current)
+                self.db.execute("BEGIN IMMEDIATE")
+                self._transition_task(agent_id,task,status,rename_current)
                 self.db.execute(
                     "UPDATE agents SET current_task=?,task_status=?,updated_at=? WHERE agent_id=?",
                     (task,status,now(),agent_id))
-                return self._public(self._agent(agent_id))
+                current = self._current_task(agent_id)
+                return {**self._public(self._agent(agent_id)),
+                        "task_id":current["task_id"] if current else None}
 
     def connect_channel(self, agent_id: str, token: str, kind: str, channel_id: str,
                         state: str) -> None:

@@ -677,13 +677,17 @@ Five owner-only tools (native MCP and generic CLI): add_todo (batch
 of 1–32 title/description objects), list_todos, update_todo,
 complete_todo (done=true or false), remove_todo. Maximum 64 per task,
 200-character title and 1000-character description. Entries persist in
-SQLite under the existing agent identity. No separate task entity,
-deadline, priority, or scheduling mechanism. Unfinished items prevent
+SQLite under the existing agent identity and a permanent task ID. No
+deadline, priority or scheduling mechanism. Unfinished items prevent
 done and replacing the task. To rename an unfinished task, use
 update_task with rename_current=true. Blocked and failed preserve TODOs;
 completed items remain visible until the next task begins.
-A later reopen of a completed task starts a fresh checklist.
-Task operations and checklist mutations share the Store lock.
+A later reopen of a completed task starts a new task ID and checklist.
+Reporting a terminal status for currently nonterminal work preserves
+its ID, even with a changed final title. A blank terminal report records
+the outcome and clears the current task. Failed work can resume in place.
+The prior unfinished-TODO guards are retained. Task state, checklist
+mutations and corresponding events commit atomically under the Store lock.
 
 The Basic-authenticated Dashboard inspector and agent table show TODO
 details/progress; the token-scoped HUD and popup show only the bound
@@ -702,11 +706,39 @@ The content script protects drafts using existing safe wake ownership.
 No TODO wake for Codex or MCP-only agents in this MVP.
 Existing message PUSH and Jobs are unchanged.
 
-The additive TODO table is created at server startup; follow the normal
-stop/backup/restart procedure and reload extension/chat tabs to update
-the adapter. Older clients without TODO support retain the old API.
-Do not downgrade a database with open checklists without restoring a
-pre-upgrade backup, since old servers would not enforce the task guard.
+### Task archive and history
+
+Three new read-only owner operations are available through MCP and the
+generic CLI:
+
+- list_tasks(before?, limit=20): newest-first summaries, current_task_id,
+  checklist counts, has_more and next_before.
+- get_task(task_id=""): current or specified historical task, status,
+  timestamps and its full retained checklist. Removed TODOs are in events.
+- get_task_history(task_id, before?, after?, limit=30): ordered event
+  records with before/after snapshots and next_before/next_after.
+  Default is the most recent page; page contents are chronological.
+
+Page limits are 1–50. Task sequences are scoped to their owner; event
+sequences to the task. Archive reads are private even within a Team;
+archived items cannot be changed by current checklist operations.
+The Dashboard and HUD retain their current-only display. The updated
+Agent Network skill describes recovery from these records after migration,
+including when no compact summary exists. History is not a transcript
+of the original conversation and records self-reported work progress.
+
+The transactional startup migration task_history_v1 creates agent_tasks
+and agent_task_events and replaces the checklist table with a task/owner
+foreign key. It imports the surviving legacy task and TODOs, preserving
+their contents and TODO timestamps; original task creation/completion
+times are unknown (null). Earlier overwritten records cannot be recovered.
+Imported records are flagged. Tasks and history survive restart and
+ordinary retention maintenance; agent deletion cascades to all records.
+
+Stop the server and make a consistent SQLite backup before upgrade.
+Older clients keep the task/TODO method signatures and receive additive
+task_id fields. Rollback requires restoring the pre-upgrade database:
+the old server is not compatible with the upgraded checklist schema.
 
 ## Local CLI configuration and usage
 
@@ -759,7 +791,7 @@ check Dashboard before retrying. Cancellation is asynchronous.
 
 ### Full agent operations through CLI
 
-The same 29 core operations registered with MCP are available through
+The same 32 core operations registered with MCP are available through
 the local Basic-authenticated endpoints:
 
 - `GET /api/v1/cli/tools`
@@ -1232,7 +1264,8 @@ unavailable, no new token is issued.
 Only the Agent Network identity and server-side state move. ChatGPT
 conversation text, model context, files and attachments do not move.
 Use save_context before migration and read_context in the destination
-to carry over a summary when needed.
+to carry over a summary when needed. Follow the updated skill to read
+the retained task and TODO events and reconcile any newer progress.
 
 Start/Stop/server switching/migration use a serialized worker lifecycle,
 and all shared local agent records use serialized read-modify-write updates

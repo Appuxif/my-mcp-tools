@@ -146,6 +146,7 @@ class AgentProvisioningTests(unittest.TestCase):
             "list_conversations","get_conversation","create_conversation","invite_members",
             "leave_conversation","get_conversation_history","send_conversation_message",
             "add_todo","list_todos","update_todo","complete_todo","remove_todo",
+            "list_tasks", "get_task", "get_task_history",
         })
         denied=self.client.post("/mcp",json={
             "jsonrpc":"2.0","id":2,"method":"tools/call",

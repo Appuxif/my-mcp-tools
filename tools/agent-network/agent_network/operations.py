@@ -166,8 +166,32 @@ def build_operations(store, broker):
     def update_task(agent_id: str, token: AgentCredential, task: str, status: str,
                     rename_current: bool = False) -> dict:
         """Set task/status. Unfinished TODOs block done and task replacement.
-        Use rename_current=True to rename the same unfinished task."""
+        Use rename_current=True to rename the same unfinished task. Returns task_id;
+        completed/archived records persist. A terminal report can rename the
+        current unfinished task when all required TODOs are complete."""
         return store.update_task(agent_id, token, task, status, rename_current)
+
+    @registry.add
+    def list_tasks(agent_id: str, token: AgentCredential, before: int | None = None,
+                   limit: int = 20) -> dict:
+        """List your persistent tasks newest-created first, including current_task_id.
+        Exclusive before sequence cursor; 1–50 items. No peer access."""
+        return store.list_tasks(agent_id,token,before,limit)
+
+    @registry.add
+    def get_task(agent_id: str, token: AgentCredential, task_id: str = "") -> dict:
+        """Read your task and its entire retained checklist. Removed items remain
+        in get_task_history, not in the checklist.
+        Omit task_id for your current task; archived tasks are read-only."""
+        return store.get_task(agent_id,token,task_id)
+
+    @registry.add
+    def get_task_history(agent_id: str, token: AgentCredential, task_id: str,
+                         before: int | None = None, after: int | None = None,
+                         limit: int = 30) -> dict:
+        """Read your task/TODO event history, no TTL. Latest page by default,
+        chronological within page, 1–50 events; exclusive before/after cursor."""
+        return store.get_task_history(agent_id,token,task_id,before,after,limit)
 
     @registry.add
     def add_todo(agent_id: str, token: AgentCredential, items: list[dict[str,str]]) -> dict:

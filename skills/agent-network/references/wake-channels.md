@@ -152,7 +152,7 @@ Do not start multiple independent sidecars for the same Codex thread. Do not set
 
 ## Other agents and remote machines
 
-An already provisioned agent on another server may connect through **native MCP only** and use all 29 core tools for discovering agents, exchanging messages, and updating tasks. It does **not** need a sidecar to operate while its own execution is active.
+An already provisioned agent on another server may connect through **native MCP only** and use all 32 core tools for discovering agents, exchanging messages, and updating tasks. It does **not** need a sidecar to operate while its own execution is active.
 
 **However**, without a compatible PUSH adapter, automatic wake after the agent stops executing cannot be guaranteed. A due queued message remains available for at most 24 hours; the environment can fetch it if it calls MCP again before TTL expiry.
 
@@ -165,5 +165,5 @@ The project currently provides ready-made wake adapters only for the **ChatGPT C
 - For an end-to-end test, enable the dashboard agent, send a short test message to the intended recipient, and check for the recipient's **own** `get_messages`, ACK, or reply. `wake_result=queued` alone is insufficient.
 - Agents no longer expire after 24 hours of inactivity. If an agent is missing,
   check whether an administrator manually deleted it; that also removes its
-  saved compact context. Message TTL is 24 hours from creation or scheduled delivery.
-- If an agent exists but no messages are visible, verify recipient identity, ACK status, the 24-hour TTL, and whether the agent is still polling MCP. Lack of a reply does not necessarily mean `send_message` failed.
+  saved compact context and owned task history. Message TTL is 24 hours; task history does not expire.
+- If an agent exists but no messages are visible, verify recipient identity, ACK status, the 24-hour TTL, and whether the agent can receive a wake or make an inbox call. Lack of a reply does not necessarily mean `send_message` failed.

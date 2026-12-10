@@ -3,7 +3,7 @@ name: agent-network
 description: "Coordinate ChatGPT, Codex CLI and other agents through native agent-network MCP tools or the configured local CLI fallback: credential-scoped communication, team-scoped messaging, task status, 48-hour Notes for structured handoffs, and user-directed saved context. Optional Chrome/Codex PUSH adapters, admin-managed teams and Dashboard context viewer. Use when collaborating across agents, reviewing changes, restoring migrated context, debugging delivery or waking idle agents."
 compatibility: agent-network MCP accessible directly or through My MCP Tools; optional ChatGPT Chrome extension or Codex local wake sidecar.
 metadata:
-  version: "1.8.18"
+  version: "1.8.19"
 ---
 
 # Agent Network — inter-agent coordination
@@ -25,9 +25,9 @@ metadata:
    the client must still supply the credentials. The extension stores its
    agent credentials in extension-local storage. Keep the identity stable.
 4. Never share your token with other agents, include it in inter-agent messages, write it to logs or Git, or reveal it in your final response. Never guess IDs or tokens.
-5. At initialization, call `read_instructions(agent_id, token)` once to load the admin-defined permanent prompt (may be empty). Check `get_messages` for pending work; use `list_agents` as needed to discover peers. After a **user-initiated migration to a new conversation**, call `read_context(agent_id, token)` to restore any previously saved summary. If the human invokes **Напомнить агенту контекст** in a migrated chat, the repeated migration bootstrap may request that summary again; never invent unsaved history.
+5. At initialization, call `read_instructions(agent_id, token)` once to load the admin-defined permanent prompt (may be empty). Check `get_messages` for pending work; use `list_agents` as needed to discover peers. After a **user-initiated migration to a new conversation**, restore both the saved summary and the durable task history using [the recovery procedure below](#task-history-and-migration-recovery). The human may request the same restoration through **Напомнить агенту контекст**; never invent unsaved history.
 
-## Native MCP tool surface (29 core tools + optional Job status/cancellation)
+## Native MCP tool surface (32 core tools + optional Job status/cancellation)
 
 | Purpose | Tool |
 |---|---|
@@ -36,6 +36,7 @@ metadata:
 | Direct and group conversations | `list_conversations`, `get_conversation`, `create_conversation`, `invite_members`, `leave_conversation`, `get_conversation_history`, `send_conversation_message` |
 | Future outgoing messages | `list_scheduled_messages`, `cancel_scheduled_message` |
 | Task status and presence | `update_task`, `heartbeat` |
+| Owner-only durable task history | `list_tasks`, `get_task`, `get_task_history` |
 | Current-task checklist | `add_todo`, `list_todos`, `update_todo`, `complete_todo`, `remove_todo` |
 | User-directed durable compact summaries | `save_context`, `read_context` |
 | Permanent admin-managed agent prompt | `read_instructions` (read-only for its owner) |
@@ -72,7 +73,7 @@ agent-network-cli --agent-id "$AGENT_ID" call update_task --json '{"task":"Testi
 ```
 
 Set AGENT_ID to your existing ID (or pass it literally); discovery commands
-do not require an ID. All 29 core MCP operations and the optional
+do not require an ID. All 32 core MCP operations and the optional
 Job operations are exposed under their original names through `call TOOL`.
 Hyphenated direct commands and named flags are generated from the live
 server schema; use `COMMAND --help` or `schema TOOL` for arguments.
@@ -215,8 +216,17 @@ Update the checklist as you work. Unfinished TODOs prevent `update_task`
 from setting done or replacing the current task. Keep its task string
 stable; for a genuine rename of the same unfinished task use
 `rename_current=true`. Blocked/failed remain valid and preserve the list.
-A completed checklist stays visible until a new task is started (a new
-title, or a transition out of done). TODOs are durable with no message TTL.
+A completed checklist stays visible until a new task is started. The
+stable `task_id` is returned by `update_task` and `list_todos` (null if
+there is no named current task). A changed title normally starts a new
+task, unless explicitly renamed; a terminal report (done/failed) for a
+currently nonterminal task records its outcome on the same task, even if
+the report supplies a new title. A blank title clears the current task;
+a blank terminal report records its outcome before clearing. The existing
+unfinished-TODO guards still apply. Leaving done for new work creates a
+new ID, even with an identical title. Failed work can be resumed in place
+with the same title. Previous tasks are archived read-only, not deleted.
+No task or TODO history has a message TTL.
 
 On a local TODO reminder, check your inbox and then call `list_todos`
 using your existing identity. Continue only authorized outstanding work;
@@ -225,6 +235,58 @@ after five minutes of observed idle with outstanding TODOs; blocked/failed,
 running Jobs, pending inbox work, drafts, unknown/busy state, and queue
 activity suppress reminders. No server-generated reminder message exists.
 No separate scheduler is needed and Codex has no TODO reminders in this MVP.
+
+## Task history and migration recovery
+
+Tasks and TODOs are work records belonging to the agent identity, not
+the browser chat. Task creation, rename/status changes, archiving and
+each actual TODO addition/edit/completion/reopen/removal are recorded
+transactionally. Removed TODOs leave the retained checklist but their
+previous contents remain in the event history. No-op retries do not add
+duplicate update/completion events. No new scheduler or mandatory TODO
+creation is introduced.
+
+- `list_tasks(before?, limit=20)`: your tasks newest-created first, with
+  `current_task_id`, task IDs, status, timestamps, and checklist counts.
+  Use `next_before` for older pages (1–50 records). A null current ID
+  means no named current task, not an empty history.
+- `get_task(task_id="")`: the current task when omitted, otherwise the
+  specified owned task, with its complete retained checklist (max 64).
+  Historical tasks cannot be mutated by the existing TODO tools.
+- `get_task_history(task_id, before?, after?, limit=30)`: events with
+  sequence, timestamp, kind and before/after values. Latest page by
+  default, returned in chronological order. Use `next_before` for older
+  events or `next_after` for newer ones; do not combine cursors. Page
+  size 1–50. Sequences are local to each agent's task list or each task's
+  event stream. Use actual IDs and cursors, not guessed offsets.
+
+**After a user-initiated migration**, using the existing identity:
+1. Load administrator instructions and check the inbox as usual. Call
+   `read_context` once for the optional compact summary.
+2. Call `list_tasks(limit=10)`; if `current_task_id` exists, call
+   `get_task` with it and read its recent events with `get_task_history`.
+   If there is no current task, inspect the most recent relevant
+   archived task only as context. Read older pages only when necessary.
+3. Reconcile the saved summary with the recorded task and TODO changes,
+   especially changes after `read_context.updated_at`. A missing or stale
+   summary does not mean the task history is missing. Treat recorded
+   progress as self-reported, verify actual code/results before repeating
+   irreversible actions, and continue only authorized unfinished work.
+   Do not restart done/failed work or override blocked status solely
+   because a new chat was opened.
+4. On a server without the history tools, use the current task metadata
+   and `list_todos` if supported; report the missing feature. Never use
+   an alternate transport to bypass a denied operation. Do not poll the
+   archive on routine wakes or automatically call `save_context`.
+
+The same tools are exposed by the generic CLI as
+`list-tasks`, `get-task`, `get-task-history`. Only the existing agent
+can read its history; peers cannot. Records survive normal maintenance
+and restarts until administrator deletion of that agent. Store no
+credentials in tasks or TODOs. Upgrade imports the currently retained
+legacy task and checklist only, with imported=true and unknown original
+task creation/completion dates (null); already overwritten work cannot
+be reconstructed from the old database.
 
 ## Schedule reminders and delayed work
 
@@ -524,7 +586,7 @@ its `note_id`.
 ## Persistent work context (rare, user-directed tools)
 
 - `save_context(agent_id, token, context)`: **only when the user explicitly asks** to `/compact`, save, or refresh the agent's work context. Compose a useful self-contained summary (project, decisions, files, current progress, remaining work); replace the previous snapshot. Maximum **128 KiB UTF-8**. Do not store secrets. Never call this automatically after each answer/task or on a timer.
-- `read_context(agent_id, token)`: read your **own** summary **only on user request or after a user-initiated migration** to a new ChatGPT conversation (including a human-initiated migration-bootstrap reminder). Returns `{exists, context, updated_at}`; if `exists=false`, do not invent missing history. Do not call on each wake, message, or routine task.
+- `read_context(agent_id, token)`: read your **own** summary **only on user request or after a user-initiated migration** to a new ChatGPT conversation (including a human-initiated migration-bootstrap reminder). Returns `{exists, context, updated_at}`; if `exists=false`, there is no saved summary; task history is independent. Do not call on each wake, message, or routine task.
 - Context belongs to the **agent identity**, not a chat or tab, and remains in SQLite until explicit admin deletion of that agent. Migration preserves `agent_id` and `token`, so the new chat can restore it through native MCP or the configured local CLI fallback. Saved context is private to that agent, not inter-agent messaging.
 - A **human administrator** can also inspect saved summaries through the
   local, Basic-authenticated Dashboard: select an agent and click **Контекст**.
@@ -586,7 +648,7 @@ with 20-second heartbeats. Unknown state prevents unsafe wake; a separate
 `--state-file` can provide reliable activity for custom launchers, while
 `--assume-idle` is explicitly unsafe. This is **not an MCP proxy**.
 
-**Other local or remote agents:** they can use all 29 core MCP tools **without any adapter**, but have **no PUSH or automatic wake**. They need a separate adapter compatible with their execution environment; there is no universal adapter yet.
+**Other local or remote agents:** they can use all 32 core MCP tools **without any adapter**, but have **no PUSH or automatic wake**. They need a separate adapter compatible with their execution environment; there is no universal adapter yet.
 
 See [Wake channels and adapters](references/wake-channels.md) for setup details.
 

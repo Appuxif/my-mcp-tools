@@ -31,6 +31,7 @@ CORE = {
     "list_conversations", "get_conversation", "create_conversation", "invite_members",
     "leave_conversation", "get_conversation_history", "send_conversation_message",
     "add_todo", "list_todos", "update_todo", "complete_todo", "remove_todo",
+    "list_tasks", "get_task", "get_task_history",
 }
 JOBS = {"run_job", "run_job_chain", "get_job", "cancel_job"}
 
@@ -242,7 +243,7 @@ class CliProcessTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual({t["name"] for t in catalog["tools"]},CORE|JOBS)
                         self.assertEqual({t.name for t in (await session.list_tools()).tools},CORE|{"get_job","cancel_job"})
                         self.assertEqual((await cli("schema","send-message",agent=None))["name"],"send_message")
-                        self.assertEqual(await cli("doctor",agent=None),{"ok":True,"port":port,"tools":33,"jobs_enabled":True})
+                        self.assertEqual(await cli("doctor",agent=None),{"ok":True,"port":port,"tools":36,"jobs_enabled":True})
                         self.assertEqual({x["name"] for x in await cli("list-agents")},{"local-dev","native-review"})
                         self.assertEqual(await cli("heartbeat"),{"ok":True})
                         self.assertEqual((await cli("update-task","--task","CLI work","--status","working"))["task_status"],"working")
@@ -252,7 +253,19 @@ class CliProcessTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("unfinished TODO",err)
                         await native("complete_todo",agent=a,todo_id=todo["todo_id"])
                         self.assertEqual((await cli("list-todos"))["done"],1)
-                        await cli("update-task","--task","CLI work","--status","done")
+                        finished=await cli("update-task","--task","CLI work","--status","done")
+                        tid=finished["task_id"]
+                        self.assertEqual((await native("get_task",agent=a))["todos"],(await cli("list-todos"))["items"])
+                        await native("update_task",agent=a,task="Next task",status="working")
+                        listed=await cli("list-tasks","--limit","1")
+                        self.assertTrue(listed["has_more"])
+                        older=await cli("list-tasks","--before",str(listed["next_before"]))
+                        self.assertEqual(older["items"][0]["task_id"],tid)
+                        self.assertEqual((await cli("get-task","--task-id",tid))["done"],1)
+                        events=await native("get_task_history",agent=a,task_id=tid,limit=2)
+                        self.assertEqual([e["event"] for e in events["items"]],["task_updated","task_archived"])
+                        self.assertEqual(await cli("get-task-history","--task-id",tid,"--limit","2"),events)
+                        self.assertIn("Task not found",await cli("get-task","--task-id",tid,agent=b,success=False))
                         self.assertEqual((await cli("read-instructions"))["instructions"],"Private instructions for local-dev")
                         summary="A multiline summary\nРусский текст"
                         file=folder/"context.json"
