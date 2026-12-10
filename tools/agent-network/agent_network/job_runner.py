@@ -260,9 +260,13 @@ class JobRunner:
         with self.lock:
             self.active.pop(jid, None)
 
-    def cancel(self, agent_id, token, job_id):
-        with self.lock:
-            return self._cancel(self.store.get_job(agent_id, token, job_id))
+    def cancel(self, agent_id, token, job_id, *, touch=False):
+        # All JobRunner mutations use runner -> Store ordering.
+        with self.lock, self.store.lock:
+            job = self.store.get_job(agent_id, token, job_id)
+            if touch:
+                self.store.touch_mcp(agent_id, token)
+            return self._cancel(job)
 
     def admin_cancel(self, agent_id, job_id):
         with self.lock:

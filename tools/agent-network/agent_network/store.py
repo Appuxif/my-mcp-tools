@@ -1553,18 +1553,18 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
 
     def update_profile(self, agent_id: str, token: str, *, role: str = "",
                        purpose: str = "", description: str = "") -> dict:
-        self.verify(agent_id, token)
         if not role.strip() or len(role) > 120 or len(purpose) > 1000 or len(description) > 2000:
             raise ValueError("Invalid profile")
         with self.lock, self.db:
+            self.verify(agent_id, token)
             self.db.execute(
                 "UPDATE agents SET role=?, purpose=?, description=?, updated_at=? WHERE agent_id=?",
                 (role.strip(), purpose, description, now(), agent_id))
             return self._public(self._agent(agent_id))
 
     def touch_mcp(self, agent_id: str, token: AgentCredential, *, polled: bool = False) -> None:
-        self.verify(agent_id, token)
         with self.lock, self.db:
+            self.verify(agent_id, token)
             stamp = now()
             if polled:
                 self.db.execute(
@@ -2174,7 +2174,7 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
                             (stamp, state, channel_id))
             self.db.execute(
                 "UPDATE agents SET last_channel_activity=? "
-                "WHERE agent_id=(SELECT agent_id FROM channels WHERE channel_id=?)",
+                "WHERE agent_id=(SELECT agent_id FROM channels WHERE channel_id=? AND connected=1)",
                 (stamp, channel_id))
 
     def disconnect_channel(self, channel_id: str):
@@ -2190,6 +2190,20 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
         with self.lock, self.db:
             self.db.execute("UPDATE channels SET last_wake_result=? WHERE channel_id=?",
                             (result[:256], channel_id))
+
+    def channel_wake_result(self, channel_id: str, result: str):
+        """Only a still-connected channel may update the current wake outcome."""
+        with self.lock, self.db:
+            changed = self.db.execute(
+                "UPDATE channels SET last_wake_result=? WHERE channel_id=? AND connected=1",
+                (result[:256], channel_id),
+            ).rowcount
+            if changed:
+                self.db.execute(
+                    "UPDATE agents SET last_wake_result=? WHERE agent_id="
+                    "(SELECT agent_id FROM channels WHERE channel_id=? AND connected=1)",
+                    (result[:256], channel_id),
+                )
 
     def candidates(self, inactive_seconds: float, cooldown_seconds: float) -> list[dict]:
         stamp = now()

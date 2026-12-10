@@ -242,7 +242,7 @@ class Broker:
                         "pending_count": pending,
                     }), timeout=5)
                 except Exception:
-                    self.store.wake_result(agent_id, "socket_failed")
+                    self.store.channel_wake_result(channel_id, "socket_failed")
                     self.store.disconnect_channel(channel_id)
                     self.connections.pop(channel_id, None)
                     # A timed-out socket must actually disconnect so its
@@ -282,16 +282,18 @@ class Broker:
                 if channel_id not in self.connections:
                     await ws.close(code=1008, reason="Channel disconnected")
                     return
-                self.store.verify(agent_id, token)
                 event = msg.get("type")
+                with self.store.lock:
+                    self.store.verify(agent_id, token)
+                    if event == "ping":
+                        self.store.update_channel(channel_id, msg.get("state", "unknown"))
+                    elif event == "wake_result":
+                        result = str(msg.get("status", "unknown"))[:120]
+                        self.store.channel_wake_result(channel_id, result)
+                # Never hold a synchronous Store lock across WebSocket I/O.
                 if event == "ping":
-                    self.store.update_channel(channel_id, msg.get("state", "unknown"))
                     await ws.send_json({"type": "pong"})
-                elif event == "wake_result":
-                    result = str(msg.get("status", "unknown"))[:120]
-                    self.store.channel_result(channel_id, result)
-                    self.store.wake_result(agent_id, result)
-                else:
+                elif event != "wake_result":
                     await ws.send_json({"type": "error", "error": "Unsupported adapter event"})
         except (WebSocketDisconnect, asyncio.CancelledError):
             pass
@@ -360,7 +362,7 @@ def create_app(config: Config | None = None) -> FastAPI:
         ),
     )
 
-    def audit(fn, *, source="mcp"):
+    def audit(fn, *, source="mcp", fence_runtime=False):
         """Record tool input with credential fields removed before SQLite storage."""
         signature = inspect.signature(fn)
         @functools.wraps(fn)
@@ -369,7 +371,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             status = "ok"
             resolved_agent_id = ""
             try:
-                if fn.__name__ in operations.items:
+                if fence_runtime:
                     with store.lock:
                         result = fn(*args, **kwargs)
                 else:
@@ -417,8 +419,8 @@ def create_app(config: Config | None = None) -> FastAPI:
     operations = build_operations(store, broker)
     cli_handlers = {}
     for operation in operations.items.values():
-        mcp.add_tool(mcp_wire_signature(audit(operation.handler)))
-        cli_handlers[operation.name] = audit(operation.handler, source="cli")
+        mcp.add_tool(mcp_wire_signature(audit(operation.handler, fence_runtime=True)))
+        cli_handlers[operation.name] = audit(operation.handler, source="cli", fence_runtime=True)
 
     if runner is not None:
         def require_local_transport(ctx: Context):
@@ -432,9 +434,10 @@ def create_app(config: Config | None = None) -> FastAPI:
         def get_job(agent_id: str, token: str, job_id: str, ctx: Context) -> dict:
             """Read your own local job's status, exit code and log path."""
             require_local_transport(ctx)
-            result = store.get_job(agent_id, token, job_id)
-            store.touch_mcp(agent_id, token)
-            return result
+            with store.lock:
+                result = store.get_job(agent_id, token, job_id)
+                store.touch_mcp(agent_id, token)
+                return result
 
         @mcp.tool()
         @audit
@@ -442,9 +445,9 @@ def create_app(config: Config | None = None) -> FastAPI:
             """Request cancellation of your own running job. Final cancellation
             sends the same inbox notification as other terminal outcomes."""
             require_local_transport(ctx)
-            result = runner.cancel(agent_id, token, job_id)
-            store.touch_mcp(agent_id, token)
-            return result
+            # Preserve runner -> Store lock order; authenticate and record
+            # activity in the same critical section as cancellation.
+            return runner.cancel(agent_id, token, job_id, touch=True)
 
     mcp_app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
@@ -1235,8 +1238,11 @@ def create_app(config: Config | None = None) -> FastAPI:
         agent_id, token = agent_view_credentials(req)
         try:
             # Only the locally bound agent may be managed from its popup.
-            store.verify(agent_id, token)
-            return store.assign_teams(agent_id, body.teams)
+            with store.lock:
+                store.verify(agent_id, token)
+                return store.assign_teams(agent_id, body.teams)
+        except InvalidAgentToken as exc:
+            raise HTTPException(403, "Invalid agent credentials") from exc
         except ValueError as exc:
             status = 404 if str(exc) == "Unknown agent_id" else 400
             raise HTTPException(status, str(exc)) from exc

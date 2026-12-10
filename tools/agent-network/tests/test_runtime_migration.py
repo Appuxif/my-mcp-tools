@@ -2,6 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import uuid
@@ -178,3 +180,90 @@ class RuntimeMigrationTests(unittest.TestCase):
         self.assertFalse(self.store.revoke_chat_token(self.aid,self.chat["token_id"]))
         self.assertFalse(self.store.revoke_codex_token(self.aid,lease["token_id"]))
         self.store.verify(self.aid,new["token"])
+
+
+    def test_profile_authentication_and_write_linearize_before_migration(self):
+        verified = threading.Event()
+        release = threading.Event()
+        attempt = threading.Event()
+        original = self.store.verify
+        before = self.snapshot()
+        def verify(agent_id, token):
+            row = original(agent_id, token)
+            if threading.current_thread().name.startswith("profile"):
+                # Catch verification outside the outer write lock directly,
+                # without relying on scheduling or an induced deadlock.
+                self.assertTrue(self.store.lock._is_owned())
+                verified.set()
+                self.assertTrue(release.wait(3))
+            return row
+        def move():
+            attempt.set()
+            return self.store.migrate_runtime(self.aid, "codex", before)
+        with patch.object(self.store, "verify", side_effect=verify):
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="profile") as writer, \
+                 ThreadPoolExecutor(max_workers=1, thread_name_prefix="switch") as migrator:
+                pending = writer.submit(self.store.update_profile, self.aid,
+                                        self.chat["token"], role="Before migration")
+                try:
+                    self.assertTrue(verified.wait(3))
+                    switched = migrator.submit(move)
+                    self.assertTrue(attempt.wait(3))
+                    self.assertFalse(switched.done())
+                finally:
+                    release.set()
+                self.assertEqual(pending.result(timeout=3)["role"], "Before migration")
+                self.assertEqual(switched.result(timeout=3)["runtime"]["kind"], "codex")
+        response = self.client.post("/api/v1/agents/profile", json={
+            "agent_id":self.aid,"token":self.chat["token"],"role":"Stale write"})
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.store._agent(self.aid)["role"],"Before migration")
+
+    def test_stale_channel_events_do_not_touch_new_runtime(self):
+        self.store.connect_channel(self.aid,self.chat["token"],"chatgpt","old","idle")
+        self.store.disconnect_channel("old")
+        self.codex()
+        before = dict(self.store._agent(self.aid))
+        self.store.update_channel("old","busy")
+        self.store.channel_wake_result("old","socket_failed")
+        after = dict(self.store._agent(self.aid))
+        self.assertEqual(after["last_channel_activity"],before["last_channel_activity"])
+        self.assertEqual(after["last_wake_result"],before["last_wake_result"])
+
+
+class NativeJobLockOrderTests(unittest.TestCase):
+    def test_native_cancel_preserves_runner_to_store_order(self):
+        # Test the registered MCP handler, not an approximation of its audit
+        # wrapper. Jobs are added to the shared CLI registry afterwards.
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(Config(database=str(Path(tmp)/"net.db"),enable_local_jobs=True))
+            store, runner = app.state.store, app.state.job_runner
+            try:
+                agent = store.register("fixture","worker","chatgpt")
+                aid, token = agent["agent"]["agent_id"], agent["token"]
+                jid = str(uuid.uuid4())
+                store.register_job(aid,token,jid,"fixture","local",str(Path(tmp)/"job.log"))
+                handler = app.state.mcp._tool_manager.get_tool("cancel_job").fn
+                ctx = SimpleNamespace(request_context=SimpleNamespace(request=None))
+                original_cancel = runner.cancel
+                original_verify = store.verify
+                def cancel(*args, **kwargs):
+                    self.assertFalse(store.lock._is_owned(),
+                                     "Store lock acquired before runner lock")
+                    return original_cancel(*args, **kwargs)
+                def verify(*args, **kwargs):
+                    self.assertTrue(runner.lock._is_owned())
+                    self.assertTrue(store.lock._is_owned())
+                    return original_verify(*args, **kwargs)
+                with patch.object(runner,"cancel",side_effect=cancel), \
+                     patch.object(store,"verify",side_effect=verify):
+                    result = handler(aid,token,jid,ctx)
+                    self.assertFalse(result["cancellation_requested"])
+                state = store.runtime_snapshot(aid)
+                store.migrate_runtime(aid,"codex",state)
+                with self.assertRaises(Exception) as error:
+                    handler(aid,token,jid,ctx)
+                self.assertIn("Invalid agent token",str(error.exception))
+            finally:
+                runner.close()
+                store.close()
