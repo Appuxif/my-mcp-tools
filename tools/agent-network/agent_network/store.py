@@ -141,7 +141,8 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin):
                     state TEXT NOT NULL DEFAULT 'unknown',
                     connected_at REAL NOT NULL,
                     last_seen REAL NOT NULL,
-                    last_wake_result TEXT NOT NULL DEFAULT ''
+                    last_wake_result TEXT NOT NULL DEFAULT '',
+                    codex_token_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS channels_agent ON channels(agent_id, connected);
                 -- Revocable per-chat credentials, separate from the agent's
@@ -155,6 +156,23 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin):
                     last_used_at REAL NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS chat_tokens_agent ON agent_chat_tokens(agent_id);
+                -- One independently revocable managed Codex credential per agent.
+                CREATE TABLE IF NOT EXISTS agent_codex_tokens (
+                    agent_id TEXT PRIMARY KEY REFERENCES agents(agent_id) ON DELETE CASCADE,
+                    token_id TEXT NOT NULL UNIQUE,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    created_at REAL NOT NULL
+                );
+                -- Current binding plus retired thread ownership: reset never
+                -- deletes the conversation or allows its adoption by another agent.
+                CREATE TABLE IF NOT EXISTS agent_codex_threads (
+                    thread_id TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+                    cwd TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1))
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS codex_current_thread
+                    ON agent_codex_threads(agent_id) WHERE active=1;
                 -- Staged migration credentials are NOT accepted by verify().
                 -- The source remains authorized until an acknowledged bootstrap
                 -- commits the transfer. Aborts never expose a live token to B.
@@ -213,6 +231,9 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin):
                 );
                 CREATE INDEX IF NOT EXISTS subnotes_parent ON subnotes(note_id);
             """)
+            channel_columns = {r["name"] for r in self.db.execute("PRAGMA table_info(channels)")}
+            if "codex_token_id" not in channel_columns:
+                self.db.execute("ALTER TABLE channels ADD COLUMN codex_token_id TEXT")
             message_columns = {r["name"] for r in self.db.execute("PRAGMA table_info(messages)")}
             for column in ("deliver_at", "delay_seconds"):
                 if column not in message_columns:
@@ -1013,6 +1034,11 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin):
                 raise InvalidAgentToken("Invalid agent token")
             hashed = digest(token)
             if not secrets.compare_digest(row["token_hash"], hashed):
+                if row["kind"] == "codex" and self.db.execute(
+                    "SELECT 1 FROM agent_codex_tokens WHERE agent_id=? AND token_hash=?",
+                    (agent_id, hashed),
+                ).fetchone():
+                    return row
                 scoped = self.db.execute(
                     "SELECT token_id FROM agent_chat_tokens WHERE "
                     "agent_id=? AND token_hash=? AND last_used_at>?",
@@ -1286,6 +1312,117 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin):
                 )
             return revoked
 
+    def codex_binding(self, agent_id):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT thread_id,cwd FROM agent_codex_threads WHERE agent_id=? AND active=1",
+                (agent_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def codex_agents(self):
+        """Administrator's picker; no credentials or historical thread contents."""
+        with self.lock:
+            return [{**agent, "binding": self.codex_binding(agent["agent_id"]),
+                     "connected": bool(self.db.execute(
+                         "SELECT 1 FROM channels WHERE agent_id=? AND kind='codex' AND connected=1",
+                         (agent["agent_id"],),
+                     ).fetchone())}
+                    for agent in self.agents() if agent["kind"] == "codex"]
+
+    def bind_codex_thread(self, agent_id, token_id, thread_id, cwd):
+        if not isinstance(cwd, str) or not 1 <= len(cwd) <= 4096 or not Path(cwd).is_absolute():
+            raise ValueError("Expected absolute working directory")
+        try:
+            if str(uuid.UUID(thread_id)) != thread_id:
+                raise ValueError()
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Invalid Codex thread ID") from None
+        with self.lock, self.db:
+            if not self.db.execute(
+                "SELECT 1 FROM agent_codex_tokens WHERE agent_id=? AND token_id=?",
+                (agent_id, token_id),
+            ).fetchone():
+                raise InvalidAgentToken("Managed runtime credential was replaced")
+            current = self.codex_binding(agent_id)
+            if current and current["thread_id"] != thread_id:
+                raise ValueError("Agent already bound to a different thread")
+            owner = self.db.execute(
+                "SELECT agent_id FROM agent_codex_threads WHERE thread_id=?", (thread_id,)
+            ).fetchone()
+            if owner and owner["agent_id"] != agent_id:
+                raise ValueError("Thread belongs to another agent")
+            self.db.execute(
+                "INSERT INTO agent_codex_threads(thread_id,agent_id,cwd,active) VALUES(?,?,?,1) "
+                "ON CONFLICT(thread_id) DO UPDATE SET cwd=excluded.cwd,active=1",
+                (thread_id, agent_id, cwd),
+            )
+            return self.codex_binding(agent_id)
+
+    def reset_codex_binding(self, agent_id, expected_thread_id, *, token_id=None):
+        """Compare-and-reset; only stopped runtimes or their startup cleanup."""
+        with self.lock, self.db:
+            if self._agent(agent_id)["kind"] != "codex":
+                raise ValueError("Not a Codex agent")
+            current = self.codex_binding(agent_id)
+            if not current or current["thread_id"] != expected_thread_id:
+                return False
+            if self.db.execute(
+                "SELECT 1 FROM channels WHERE agent_id=? AND kind='codex' AND connected=1",
+                (agent_id,),
+            ).fetchone():
+                raise ValueError("Stop the Codex runtime before resetting its thread")
+            if token_id is not None:
+                if not self.db.execute(
+                    "SELECT 1 FROM agent_codex_tokens WHERE agent_id=? AND token_id=?",
+                    (agent_id, token_id),
+                ).fetchone():
+                    return False
+            else:
+                # Prevent a delayed startup from restoring a reset binding.
+                self._disconnect_managed_codex_channels(agent_id)
+                self.db.execute("DELETE FROM agent_codex_tokens WHERE agent_id=?", (agent_id,))
+            self.db.execute("UPDATE agent_codex_threads SET active=0 WHERE thread_id=?",
+                            (expected_thread_id,))
+            return True
+
+    def _disconnect_managed_codex_channels(self, agent_id, token_id=None):
+        # Invoked inside the credential mutation transaction. A revoked
+        # connection is immediately ineligible for new wake claims, even
+        # before its next authenticated heartbeat closes the socket.
+        self.db.execute(
+            "UPDATE channels SET connected=0 WHERE agent_id=? AND codex_token_id IS NOT NULL "
+            "AND (? IS NULL OR codex_token_id=?)", (agent_id, token_id, token_id),
+        )
+
+    def issue_codex_token(self, agent_id: str) -> dict:
+        """Admin-issued runtime credential; never rotate the primary token."""
+        with self.lock, self.db:
+            row = self._agent(agent_id)
+            if row["kind"] != "codex":
+                raise ValueError("Only Codex agents can receive a managed credential")
+            self._disconnect_managed_codex_channels(agent_id)
+            token_id, secret = opaque_id(), secrets.token_urlsafe(32)
+            self.db.execute(
+                "INSERT INTO agent_codex_tokens(agent_id,token_id,token_hash,created_at) "
+                "VALUES(?,?,?,?) ON CONFLICT(agent_id) DO UPDATE SET "
+                "token_id=excluded.token_id,token_hash=excluded.token_hash,created_at=excluded.created_at",
+                (agent_id, token_id, digest(secret), now()),
+            )
+            return {"agent_id": agent_id, "token_id": token_id, "token": secret,
+                    "binding": self.codex_binding(agent_id)}
+
+    def revoke_codex_token(self, agent_id: str, token_id: str) -> bool:
+        """A delayed cleanup cannot revoke a replacement runtime credential."""
+        with self.lock, self.db:
+            removed = bool(self.db.execute(
+                "DELETE FROM agent_codex_tokens WHERE agent_id=? AND token_id=?",
+                (agent_id, token_id),
+            ).rowcount)
+            if removed:
+                self._disconnect_managed_codex_channels(agent_id, token_id)
+            return removed
+
     def rotate_agent_token(self, agent_id: str) -> dict:
         """Explicit admin action; old credentials immediately stop working.
 
@@ -1304,6 +1441,8 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin):
             # may regain agent access using a pre-rotation token.
             self.db.execute("DELETE FROM agent_chat_transfers WHERE agent_id=?", (agent_id,))
             self.db.execute("DELETE FROM agent_chat_tokens WHERE agent_id=?", (agent_id,))
+            self._disconnect_managed_codex_channels(agent_id)
+            self.db.execute("DELETE FROM agent_codex_tokens WHERE agent_id=?", (agent_id,))
             return {"agent_id": agent_id, "name": row["name"],
                     "kind": row["kind"], "token": secret}
 
@@ -1966,17 +2105,21 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin):
 
     def connect_channel(self, agent_id: str, token: str, kind: str, channel_id: str,
                         state: str) -> None:
-        self.verify(agent_id, token)
         if kind not in ("chatgpt", "codex", "other"):
             raise ValueError("Unsupported channel kind")
         if state not in ("idle", "busy", "draft", "unknown"):
             raise ValueError("Invalid adapter state")
         with self.lock, self.db:
+            self.verify(agent_id, token)
+            lease = self.db.execute(
+                "SELECT token_id FROM agent_codex_tokens WHERE agent_id=? AND token_hash=?",
+                (agent_id, digest(token)),
+            ).fetchone()
             stamp = now()
             self.db.execute(
-                "INSERT INTO channels(channel_id,agent_id,kind,connected,state,connected_at,last_seen) "
-                "VALUES(?,?,?,1,?,?,?)",
-                (channel_id, agent_id, kind, state, stamp, stamp))
+                "INSERT INTO channels(channel_id,agent_id,kind,connected,state,connected_at,last_seen,codex_token_id) "
+                "VALUES(?,?,?,1,?,?,?,?)",
+                (channel_id, agent_id, kind, state, stamp, stamp, lease["token_id"] if lease else None))
             self.db.execute("UPDATE agents SET last_channel_activity=? WHERE agent_id=?",
                             (stamp, agent_id))
 

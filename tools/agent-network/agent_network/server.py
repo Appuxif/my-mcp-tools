@@ -918,6 +918,65 @@ def create_app(config: Config | None = None) -> FastAPI:
             raise HTTPException(status, str(exc)) from exc
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
+    @app.get("/api/v1/cli/codex/agents")
+    def cli_codex_agents(req: Request):
+        require_dashboard_admin(req)
+        return {"items": store.codex_agents()}
+
+    @app.post("/api/v1/cli/codex/binding")
+    async def cli_codex_binding(req: Request):
+        require_dashboard_admin(req)
+        body = await read_cli_json(req)
+        if set(body) != {"agent_id", "token_id", "thread_id", "cwd"} or not all(
+            isinstance(v, str) for v in body.values()
+        ):
+            raise HTTPException(400, "Invalid binding request")
+        try:
+            return store.bind_codex_thread(**body)
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/v1/cli/codex/binding/reset")
+    async def cli_codex_reset(req: Request):
+        require_dashboard_admin(req)
+        body = await read_cli_json(req)
+        if set(body) not in ({"agent_id", "expected_thread_id"},
+                             {"agent_id", "expected_thread_id", "token_id"}) or not all(
+            isinstance(v, str) for v in body.values()
+        ):
+            raise HTTPException(400, "Invalid reset request")
+        try:
+            return {"reset": store.reset_codex_binding(**body)}
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/v1/cli/codex/credentials")
+    async def cli_codex_credentials(req: Request) -> JSONResponse:
+        """Local administrator launches a managed Codex runtime."""
+        require_dashboard_admin(req)
+        body = await read_cli_json(req)
+        if set(body) != {"agent_id"} or not isinstance(body["agent_id"], str):
+            raise HTTPException(400, "Expected agent_id")
+        try:
+            issued = store.issue_codex_token(body["agent_id"])
+        except ValueError as exc:
+            raise HTTPException(404 if str(exc) == "Unknown agent_id" else 400,
+                                str(exc)) from exc
+        return JSONResponse(issued, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v1/cli/codex/credentials/revoke")
+    async def cli_codex_revoke(req: Request) -> JSONResponse:
+        require_dashboard_admin(req)
+        body = await read_cli_json(req)
+        if set(body) != {"agent_id", "token_id"} or not all(
+            isinstance(value, str) for value in body.values()
+        ):
+            raise HTTPException(400, "Expected agent_id and token_id")
+        return JSONResponse({"revoked": store.revoke_codex_token(
+            body["agent_id"], body["token_id"])}, headers={"Cache-Control": "no-store"})
+
     @app.post("/api/v1/dashboard/agents/{target_agent_id}/credentials/rotate")
     async def dashboard_rotate_credentials(target_agent_id: str, req: Request) -> JSONResponse:
         """Explicit admin token rotation; old tokens become invalid."""

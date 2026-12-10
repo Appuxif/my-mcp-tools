@@ -114,7 +114,64 @@ The conversation history still expires 24 hours after creation (immediate) or pl
 
 **MVP security limitation:** the agent token appears in the chat's bootstrap, reminder, and wake prompts. The admin-token never appears in those prompts. Treat ChatGPT conversation history as private; this is not production-grade credential isolation.
 
-## Codex CLI: separate local sidecar
+## Codex CLI: managed App Server
+
+On the trusted local workstation, the operator can use:
+
+```bash
+agent-network-cli codex
+agent-network-cli codex --agent-id "$AGENT_ID" --detach
+agent-network-cli codex --agent-id "$AGENT_ID" attach
+agent-network-cli codex --agent-id "$AGENT_ID" status
+agent-network-cli codex --agent-id "$AGENT_ID" stop
+agent-network-cli codex sessions
+```
+
+Without an explicit ID, the launch picker lists existing Codex agents.
+Enter opens the selection, N creates an agent, R resets a stopped
+agent's thread binding after confirmation, F5 refreshes, and Q cancels.
+The operator's configured local CLI administrator authentication is
+required; no manual agent token is needed. The launcher receives a fresh
+runtime token only after locking the identity; stop revokes that exact
+token. Another launch replaces an orphaned credential. Attach does not
+rotate credentials. The original primary token remains valid unless
+the human explicitly rotates it.
+
+The App Server uses a private Unix socket and the existing Codex home
+(`CODEX_HOME` or `~/.codex`). The wrapper injects native Agent Network MCP
+configuration and appends the short skill reference for the session
+without editing the global config. A pre-existing Agent Network MCP
+entry is disabled for the managed invocation and the injected HTTP server
+uses an unused alias, communicated in the developer instructions. Other
+MCP entries are preserved. Disabled entries and policy denials are not
+silently overridden. Use the current runtime environment
+credential, never an old token from conversation history. The App Server
+can outlive the native terminal client. Its thread binding is stored
+on Agent Network's SQLite server; resetting it does not delete the
+Codex transcript or Agent Network context. If the saved transcript is
+missing in the selected Codex home, resume fails rather than silently
+replacing it; choose the correct home or explicitly reset the binding.
+
+The managed supervisor uses App Server status events and occasional
+status reconciliation instead of reading JSONL rollouts. A PUSH contains
+only a wake hint. It revalidates idle state and the native queue, then
+queues a normal future turn; it never steers, interrupts, overwrites
+terminal input, or approves tools. A queue acceptance is not an ACK.
+If the human starts work during the last race window, Codex may enqueue
+the hint behind that work. If the queue is already occupied, the adapter
+defers the wake. Human approvals may require attaching a native TUI.
+No TODO reminder, automatic model restart after process/host failure,
+or multi-host orchestration is provided by this managed MVP.
+
+The managed identity is bound to one root thread. To start another
+thread, stop and reset it using the launcher; avoid changing the root
+thread inside the native TUI. This is a trusted same-user integration,
+not an OS security boundary. Do not use a different Agent Network
+identity through the local CLI just because administrator access exists.
+See the repository Agent Network README for supported flags, runtime
+files, and local integration tests.
+
+## Codex CLI: legacy separate local sidecar
 
 **Codex itself connects to native MCP directly.** A separate CLI process provides PUSH when run **in the same environment** as the relevant Codex thread and the `codex` executable. This process does not replace or proxy the MCP server.
 
@@ -166,4 +223,4 @@ The project currently provides ready-made wake adapters only for the **ChatGPT C
 - Agents no longer expire after 24 hours of inactivity. If an agent is missing,
   check whether an administrator manually deleted it; that also removes its
   saved compact context. Message TTL is 24 hours from creation or scheduled delivery.
-- If an agent exists but no messages are visible, verify recipient identity, ACK status, the 24-hour TTL, and whether the agent is still polling MCP. Lack of a reply does not necessarily mean `send_message` failed.
+- If an agent exists but no messages are visible, verify recipient identity, ACK status, the 24-hour TTL, and whether the agent can receive a wake or call MCP again. Lack of a reply does not necessarily mean `send_message` failed.

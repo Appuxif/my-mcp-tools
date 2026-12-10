@@ -221,12 +221,24 @@ def main(argv=None):
         epilog="Commands: tools, schema TOOL, doctor, call TOOL [--json JSON|--file PATH], "
                "run-job-chain, get-job, cancel-job (legacy run-job is deprecated), or any tool name with hyphens and named flags "
                "(e.g. get-messages --limit 30). Use tools to discover all commands. "
-               "Pass --agent-id before the command; use --json - to read stdin.")
+               "Pass --agent-id before the command; use --json - to read stdin. "
+               "Use codex --help for managed Codex sessions.")
     parser.add_argument("--agent-id", help="Your existing agent ID (required for calls)")
     parser.add_argument("op", metavar="COMMAND")
     parser.add_argument("args", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     op = args.op
+    if op == "codex":
+        # Keep normal CLI operations standard-library-only. Managed sessions
+        # use the existing project virtualenv for WebSocket support.
+        if sys.prefix == sys.base_prefix:
+            python = Path(__file__).resolve().parents[1] / ".venv/bin/python"
+            if python.is_file():
+                os.execv(str(python), [str(python), "-m", "agent_network.cli",
+                    *(["--agent-id", args.agent_id] if args.agent_id else []),
+                    "codex", *args.args])
+        from .codex_managed import main as codex_main
+        return codex_main(args.agent_id, args.args)
     try:
         if op in ("run-job", "get-job", "cancel-job"):
             values = job_arguments(op, args.args)

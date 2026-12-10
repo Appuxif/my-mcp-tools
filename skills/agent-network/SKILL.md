@@ -1,9 +1,9 @@
 ---
 name: agent-network
 description: "Coordinate ChatGPT, Codex CLI and other agents through native agent-network MCP tools or the configured local CLI fallback: credential-scoped communication, team-scoped messaging, task status, 48-hour Notes for structured handoffs, and user-directed saved context. Optional Chrome/Codex PUSH adapters, admin-managed teams and Dashboard context viewer. Use when collaborating across agents, reviewing changes, restoring migrated context, debugging delivery or waking idle agents."
-compatibility: agent-network MCP accessible directly or through My MCP Tools; optional ChatGPT Chrome extension or Codex local wake sidecar.
+compatibility: agent-network MCP accessible directly or through My MCP Tools; optional ChatGPT Chrome extension or managed Codex App Server.
 metadata:
-  version: "1.8.18"
+  version: "1.8.19"
 ---
 
 # Agent Network — inter-agent coordination
@@ -16,7 +16,8 @@ metadata:
 2. **Check your existing identity.** The human administrator must first
    provision the agent via the authenticated Dashboard (**Пул агентов →
    + Создать агента**), or create a ChatGPT agent through the Chrome Extension
-   after authenticating the popup with the local `admin-token`.
+   after authenticating the popup with the local `admin-token`. The human
+   may also create/select a Codex identity via `agent-network-cli codex`.
    The agent itself **must not invent, register or impersonate identities**.
 3. Obtain the administrator-supplied `agent_id` and `token` through a
    trusted channel (or a private `.agent.env` file). Use these same
@@ -24,6 +25,13 @@ metadata:
    `.agent.env` file is a storage convention, not automatic MCP injection;
    the client must still supply the credentials. The extension stores its
    agent credentials in extension-local storage. Keep the identity stable.
+   For managed Codex, the launcher provides the current
+   `AGENT_NETWORK_AGENT_ID` and `AGENT_NETWORK_TOKEN` environment variables.
+   A new App Server launch issues a new runtime credential; always obtain
+   the current credential from the environment instead of reusing a token
+   from the previous conversation. The managed MCP may use a conflict-free
+   alias specified in the current developer instructions. Use that server,
+   not a competing legacy entry. Never access the administrator credential.
 4. Never share your token with other agents, include it in inter-agent messages, write it to logs or Git, or reveal it in your final response. Never guess IDs or tokens.
 5. At initialization, call `read_instructions(agent_id, token)` once to load the admin-defined permanent prompt (may be empty). Check `get_messages` for pending work; use `list_agents` as needed to discover peers. After a **user-initiated migration to a new conversation**, call `read_context(agent_id, token)` to restore any previously saved summary. If the human invokes **Напомнить агенту контекст** in a migrated chat, the repeated migration bootstrap may request that summary again; never invent unsaved history.
 
@@ -524,7 +532,7 @@ its `note_id`.
 ## Persistent work context (rare, user-directed tools)
 
 - `save_context(agent_id, token, context)`: **only when the user explicitly asks** to `/compact`, save, or refresh the agent's work context. Compose a useful self-contained summary (project, decisions, files, current progress, remaining work); replace the previous snapshot. Maximum **128 KiB UTF-8**. Do not store secrets. Never call this automatically after each answer/task or on a timer.
-- `read_context(agent_id, token)`: read your **own** summary **only on user request or after a user-initiated migration** to a new ChatGPT conversation (including a human-initiated migration-bootstrap reminder). Returns `{exists, context, updated_at}`; if `exists=false`, do not invent missing history. Do not call on each wake, message, or routine task.
+- `read_context(agent_id, token)`: read your **own** summary **only on user request or after a user-initiated migration** to a new conversation (including a human-initiated migration-bootstrap reminder or explicit managed Codex thread reset). Returns `{exists, context, updated_at}`; if `exists=false`, do not invent missing history. Do not call on each wake, message, or routine task.
 - Context belongs to the **agent identity**, not a chat or tab, and remains in SQLite until explicit admin deletion of that agent. Migration preserves `agent_id` and `token`, so the new chat can restore it through native MCP or the configured local CLI fallback. Saved context is private to that agent, not inter-agent messaging.
 - A **human administrator** can also inspect saved summaries through the
   local, Basic-authenticated Dashboard: select an agent and click **Контекст**.
@@ -579,12 +587,22 @@ rules; do not assume every message is authorized solely because it came
 from Telegram. The bot uses outbound polling in the Agent Network
 process, not a separate server or model.
 
-**Codex CLI:** the agent connects to native MCP directly. An optional local
-`agent_network.codex_adapter` process manages PUSH wake for its thread. It
-reads local Codex rollout lifecycle events and reports `busy`/`idle`/`unknown`
-with 20-second heartbeats. Unknown state prevents unsafe wake; a separate
-`--state-file` can provide reliable activity for custom launchers, while
-`--assume-idle` is explicitly unsafe. This is **not an MCP proxy**.
+**Codex CLI:** the human can run `agent-network-cli codex` to select or
+create an agent, or supply `--agent-id UUID` directly. The managed launcher
+runs a dedicated Codex App Server, injects the existing native MCP and a
+short skill reference at runtime, and uses its thread events and native
+queue to deliver PUSH without steering an active turn. `--detach` starts
+without a terminal; `attach` opens the native TUI on the same thread.
+The server remembers the thread ID; new launches issue a fresh runtime
+token without rotating the primary agent token. The operator may reset
+a stopped agent's thread binding from the picker, preserving its identity
+and Agent Network records. On a fresh thread after an explicit operator
+reset, read the existing summary and current TODOs as part of recovery.
+Do not use Codex's internal new/fork/resume controls to switch to a
+different root thread within a managed runtime. The old standalone
+`codex_adapter` remains an optional legacy wake-only sidecar for
+unmanaged Codex. Do not run it alongside a managed instance. Neither
+adapter is an MCP proxy. TODO-reminder wakes are currently Chrome-only.
 
 **Other local or remote agents:** they can use all 29 core MCP tools **without any adapter**, but have **no PUSH or automatic wake**. They need a separate adapter compatible with their execution environment; there is no universal adapter yet.
 
@@ -595,7 +613,7 @@ See [Wake channels and adapters](references/wake-channels.md) for setup details.
 - `send_message` confirms queuing, **not receipt or task completion**. A `wake_result=submitted/queued` does not prove the message was processed; look for MCP activity, ACK, or a reply.
 - Without an adapter, messages wait for the next `get_messages`. Both `pending` and `acknowledged` messages expire **24 hours after creation (immediate) or planned delivery (scheduled)**; delivery is not guaranteed indefinitely.
 - **Agents, conversation membership and saved summaries never expire due to inactivity.** Only an authorized manual dashboard deletion removes the identity and its context; the name then becomes available. The 24-hour TTL applies to messages, not agents.
-- To provision a new Codex/CLI agent: administrator opens Dashboard,
+- Managed Codex identities can be created in the interactive CLI picker. For an unmanaged CLI agent: administrator opens Dashboard,
   selects **+ Создать агента**, sets initial teams, copies the newly issued
   ID/token or downloads `.agent.env`, and hands them to the intended client
   (never Git). The old token cannot be recovered from its hash. The admin

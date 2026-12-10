@@ -1,0 +1,313 @@
+"""Explicit real-Codex integration smoke; uses only isolated homes and a fake model.
+
+Run from tools/agent-network with its virtualenv. Requires Codex and util-linux
+script on Linux. No external model calls or actual user terminal are involved.
+"""
+from __future__ import annotations
+
+import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import shlex
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import tomllib
+
+import uvicorn
+from agent_network.server import Config, create_app
+
+
+class Model(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"data":[]}')
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append(data)
+        i = len(self.server.requests)
+        item = {"id": f"msg_{i}", "type": "message", "role": "assistant",
+                "status": "completed", "content": [
+                    {"type": "output_text", "text": "Fixture response", "annotations": []}
+                ]}
+        response = {"id": f"resp_{i}", "object": "response", "created_at": 1,
+                    "model": data.get("model"), "status": "completed", "output": [item],
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2,
+                              "input_tokens_details": {"cached_tokens": 0},
+                              "output_tokens_details": {"reasoning_tokens": 0}}}
+        events = [
+            {"type": "response.created", "response": {**response, "status": "in_progress", "output": []}},
+            {"type": "response.output_item.added", "output_index": 0,
+             "item": {**item, "status": "in_progress", "content": []}},
+            {"type": "response.output_text.delta", "item_id": item["id"], "output_index": 0,
+             "content_index": 0, "delta": "Fixture response"},
+            {"type": "response.output_item.done", "output_index": 0, "item": item},
+            {"type": "response.completed", "response": response},
+        ]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for event in events:
+            self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+        self.wfile.flush()
+
+
+def until(predicate, label, timeout=25):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return
+        time.sleep(.1)
+    raise AssertionError(label)
+
+
+class Terminal:
+    def __init__(self, command, env, cwd, *, native=False):
+        self.master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        if native:
+            command = ["script", "-q", "-e", "-f", "-c", shlex.join(command), "/dev/null"]
+        try:
+            self.proc = subprocess.Popen(command, cwd=cwd, env={**env, "TERM": "xterm-256color"},
+                                         stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        finally:
+            os.close(slave)
+        self.buffer = b""
+
+    def drain(self):
+        if select.select([self.master], [], [], .1)[0]:
+            try:
+                chunk = os.read(self.master, 65536)
+            except OSError:
+                return
+            self.buffer += chunk
+            if b"\x1b[6n" in chunk:
+                self.send(b"\x1b[1;1R")
+
+    def expect(self, text):
+        def found():
+            self.drain()
+            return text in self.buffer
+        until(found, f"Missing terminal marker {text!r}")
+        self.buffer = self.buffer[self.buffer.index(text)+len(text):]
+
+    def send(self, value):
+        os.write(self.master, value)
+
+    def exit(self, timeout=25):
+        until(lambda: (self.drain(), self.proc.poll() is not None)[1], "Terminal did not exit", timeout)
+        assert self.proc.returncode == 0
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        os.close(self.master)
+
+
+def main():
+    assert shutil.which("codex") and shutil.which("script"), "Codex and util-linux script required"
+    with tempfile.TemporaryDirectory(prefix="an-managed-smoke-") as tmp:
+        folder = Path(tmp)
+        home = folder / "codex"
+        home.mkdir()
+        model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+        model.requests = []
+        model_thread = threading.Thread(target=model.serve_forever, daemon=True)
+        model_thread.start()
+        config = home / "config.toml"
+        config.write_text(
+            'model="gpt-5.4"\nmodel_provider="fixture"\ndeveloper_instructions="Existing fixture instructions."\n'
+            '[model_providers.fixture]\nname="fixture"\nbase_url="http://127.0.0.1:'
+            + str(model.server_port) + '/v1"\nwire_api="responses"\nrequires_openai_auth=false\n'
+        )
+        app = create_app(Config(database=str(folder / "net.db"), inactive_seconds=0,
+                                wake_scan_seconds=.1, wake_cooldown_seconds=60))
+        store = app.state.store
+        first = store.register("Alpha", "developer", "codex")
+        peer = store.register("Beta", "reviewer", "codex")
+        sender = store.register("Sender", "test", "other")
+        aid, bid = first["agent"]["agent_id"], peer["agent"]["agent_id"]
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        # Existing legacy stdio name conflicts with an HTTP URL override.
+        # Reserve the first fallback name too, and keep a real unrelated
+        # MCP enabled to prove runtime injection does not replace the map.
+        with config.open("a") as stream:
+            stream.write(
+                '\n[mcp_servers.agent-network]\ncommand="/bin/true"\nargs=[]\n'
+                '\n[mcp_servers.agent-network-managed]\ncommand="/bin/true"\nenabled=false\n'
+                '\n[mcp_servers.unrelated]\nurl="http://127.0.0.1:' + str(port) + '/mcp"\n'
+            )
+        before = config.read_bytes()
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", ws="websockets"))
+        thread = threading.Thread(target=lambda: server.run(sockets=[listener]), daemon=True)
+        thread.start()
+        fake_home = folder / "operator"
+        cli_config = fake_home / ".config/agent-network/cli.json"
+        cli_config.parent.mkdir(parents=True)
+        cli_config.write_text(json.dumps({"port": port, "admin_token_file": str(app.state.admin_token_file)}))
+        cli_config.chmod(0o600)
+        # Explicitly use only synthetic model/agent credentials from this fixture.
+        env = {k: v for k, v in os.environ.items()
+               if k in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SHELL", "USER", "LOGNAME")}
+        env.update(HOME=str(fake_home), CODEX_HOME=str(home), XDG_STATE_HOME=str(folder / "state"),
+                   TELEGRAM_BOT_TOKEN="", TELEGRAM_USER_ID="")
+        command = [sys.executable, "-m", "agent_network.cli", "codex"]
+
+        def cli(*args, agent=aid, check=True, child_env=env):
+            p = subprocess.run([*command, "--agent-id", agent, *args], env=child_env, cwd=folder,
+                               capture_output=True, text=True, timeout=140)
+            if check and p.returncode:
+                raise AssertionError("Managed CLI failed: " + p.stderr[:500])
+            return json.loads(p.stdout) if p.returncode == 0 and p.stdout.startswith("{") else p
+
+        def lease(agent):
+            with store.lock:
+                row = store.db.execute(
+                    "SELECT token_id,token_hash FROM agent_codex_tokens WHERE agent_id=?", (agent,)
+                ).fetchone()
+                return tuple(row) if row else None
+
+        def ready(agent):
+            result = cli("status", agent=agent)
+            return result.get("ready") and result["state"] == "idle"
+
+        def transcript_contains(data, text):
+            return text in json.dumps(data.get("input", []))
+
+        def picker(*actions):
+            terminal = Terminal([*command, "--detach", "-s", "read-only"], env, folder)
+            try:
+                for marker, keys in actions:
+                    terminal.expect(marker)
+                    terminal.send(keys)
+                terminal.exit()
+            finally:
+                terminal.close()
+
+        try:
+            until(lambda: server.started, "Fixture Agent Network failed to start")
+            a = cli("--detach", "-s", "read-only", "Alpha fixture start")
+            old_lease = lease(aid)
+            b = cli("--detach", "-s", "read-only", "Beta fixture start", agent=bid)
+            peer_lease = lease(bid)
+            assert old_lease and peer_lease and old_lease != peer_lease
+            assert a["socket"] != b["socket"] and a["thread_id"] != b["thread_id"]
+            until(lambda: ready(aid) and ready(bid), "Initial turns did not finish")
+            assert a["codex_home"] == b["codex_home"] == str(home)
+            assert a["mcp_name"] == b["mcp_name"] == "agent-network-managed-2"
+            assert cli("--detach")["thread_id"] == a["thread_id"] and lease(aid) == old_lease
+            assert any("Existing fixture instructions." in json.dumps(r) and
+                       "Agent Network: follow the skill" in json.dumps(r) and
+                       "Use the configured agent-network-managed-2 MCP" in json.dumps(r)
+                       for r in model.requests)
+            assert any(t.get("name") == "mcp__agent_network_managed_2" and
+                       {"get_messages", "ack_message"} <= {f.get("name") for f in t.get("tools", [])}
+                       for r in model.requests for t in r.get("tools", []))
+            assert any(t.get("name") == "mcp__unrelated"
+                       for r in model.requests for t in r.get("tools", []))
+            assert not any(t.get("name") in ("mcp__agent_network", "mcp__agent_network_managed")
+                           for r in model.requests for t in r.get("tools", []))
+            print("PASS real two-agent App Server, legacy stdio conflict and alias collision, unrelated MCP, instructions", flush=True)
+
+            # Real model fixture receives a wake for only Alpha. No task body
+            # is placed in the queued prompt; ACK remains the model's job.
+            start = len(model.requests)
+            message = store.send(sender["agent"]["agent_id"], sender["token"], aid, "Private fixture body")
+            until(lambda: any(transcript_contains(r, "Agent Network has pending messages")
+                              for r in model.requests[start:]), "PUSH did not create a turn")
+            wakes = [r for r in model.requests[start:]
+                     if transcript_contains(r, "Agent Network has pending messages")]
+            assert wakes and all(transcript_contains(r, "Alpha fixture start") for r in wakes)
+            assert all(not transcript_contains(r, "Private fixture body") for r in wakes)
+            until(lambda: ready(aid), "Wake turn did not finish")
+            assert any(m["message_id"] == message["message_id"] for m in store.inbox(aid, first["token"]))
+            store.acknowledge(aid, first["token"], message["message_id"])
+            print("PASS event-driven PUSH without message body or automatic ACK", flush=True)
+
+            # Actual native TUI on a real PTY, attach with a different env.
+            native_env = {**env, "CODEX_HOME": str(folder / "wrong-home")}
+            terminal = Terminal([*command, "--agent-id", aid, "attach"], native_env, folder, native=True)
+            try:
+                terminal.expect(b"Worked for")
+                start = len(model.requests)
+                terminal.send(b"Native TUI fixture turn")
+                time.sleep(.3)
+                terminal.send(b"\r")
+                def submitted():
+                    terminal.drain()
+                    return any(transcript_contains(r, "Native TUI fixture turn") for r in model.requests[start:])
+                until(submitted, "Native TUI did not submit a turn")
+                until(lambda: ready(aid), "Native TUI turn did not finish")
+                terminal.send(b"\x03")
+                time.sleep(.3)
+                terminal.send(b"\x03")
+                terminal.exit()
+            finally:
+                terminal.close()
+            assert cli("status")["ready"] and lease(aid) == old_lease
+            print("PASS native TUI attach/user turn/detach with preserved CODEX_HOME", flush=True)
+
+            cli("stop")
+            assert not lease(aid) and not Path(a["socket"]).exists()
+            assert cli("status", agent=bid)["ready"]
+            resumed = cli("resume", "--last", "--detach")
+            assert resumed["thread_id"] == a["thread_id"] and lease(aid) != old_lease
+            assert lease(bid) == peer_lease
+            cli("stop", "--force")
+            picker((b"Enter: open", b"r"), (b"previous conversation remains on disk.", b"y\n"),
+                   (b"Press Enter to return", b"\n"), (b"Enter: open", b"\r"))
+            reset = cli("status")
+            assert reset["thread_id"] != a["thread_id"]
+            assert store.codex_binding(aid)["thread_id"] == reset["thread_id"]
+            picker((b"Enter: open", b"n"), (b"Name:", b"Zeta\n"), (b"Role [Developer]:", b"\n"),
+                   (b"Team names, comma separated", b"\n"), (b"Purpose (optional):", b"fixture\n"),
+                   (b"Create Zeta?", b"y\n"))
+            created = store.resolve("Zeta")["agent_id"]
+            assert cli("status", agent=created)["ready"]
+            # Native Codex TUI records completion of its first-launch
+            # accessibility detection in the selected home. Only this
+            # observed upstream preference is allowed to differ.
+            original = tomllib.loads(before.decode())
+            actual = tomllib.loads(config.read_text())
+            if actual.get("tui") == {"screen_reader_detection_done": True}:
+                actual.pop("tui")
+            assert actual == original, "Unexpected persistent configuration change"
+            assert not (folder / "wrong-home").exists()
+            print("PASS fresh token, persistent server binding, picker reset/create, preserved configuration", flush=True)
+        finally:
+            for record in store.codex_agents():
+                cli("stop", "--force", agent=record["agent_id"], check=False)
+            server.should_exit = True
+            thread.join(10)
+            listener.close()
+            model.shutdown()
+            model.server_close()
+            model_thread.join(5)
+
+
+if __name__ == "__main__":
+    main()

@@ -172,7 +172,8 @@ as text, never executed as HTML.
    and one or more team names. The initial membership is applied **atomically
    during creation**. You can remove the default team before submitting.
 3. The dialog displays `agent_id` and the new `token`. Copy both or
-   download `.agent.env` to hand them to Codex, Claude or another client.
+   download `.agent.env` to hand them to unmanaged Codex, Claude or another client.
+   Managed Codex obtains its own runtime credential automatically.
    **Agent ID can be copied anytime** from the inspector. Tokens remain stored
    only as SHA-256 hashes in SQLite: the original cannot be recovered.
    Click **Перевыпустить токен** in the agent inspector, confirm, and copy
@@ -1330,7 +1331,110 @@ Both network endpoint patterns and DOM selectors are **undocumented ChatGPT impl
 
 **Privacy note:** the MVP initialization prompt includes the agent's secret so the ChatGPT model can call MCP tools with it. That secret is then present in the conversation history. Do **not** treat it as a production-grade credential-isolation mechanism. A future version should use authenticated MCP identity independent of model-visible tokens.
 
-## Codex CLI optional wake sidecar
+## Managed Codex CLI (App Server)
+
+For local Ubuntu/macOS use, launch through the existing administrator CLI:
+
+```bash
+agent-network-cli codex
+agent-network-cli codex --agent-id "$AGENT_ID" -m gpt-5.4 -C /path/to/project
+agent-network-cli codex --agent-id "$AGENT_ID" --detach
+agent-network-cli codex --agent-id "$AGENT_ID" attach
+agent-network-cli codex --agent-id "$AGENT_ID" status
+agent-network-cli codex --agent-id "$AGENT_ID" stop
+agent-network-cli codex sessions
+```
+
+The no-ID curses picker lists Codex agents from the server, including
+their current binding and local runtime state. Enter selects, N creates
+an agent (name, role, teams, optional purpose), R resets a stopped
+binding after confirmation, F5 refreshes, Q/Esc cancels. Use explicit
+`--agent-id` (alias `--agent_id`) for noninteractive automation.
+
+One managed supervisor and App Server per agent, protected by a local
+flock and private Unix sockets. Closing the native TUI detaches it;
+`--detach` starts without a TUI. Stop normally requires idle;
+`stop --force` explicitly permits interruption. Server-side thread
+bindings persist in SQLite independently of process restarts. A reset
+retires the previous binding without deleting the transcript, agent,
+inbox, context or TODOs. Do not switch root threads using Codex internal
+new/fork/resume in a managed runtime. `resume --last` means the selected
+agent's own saved thread, never the last global Codex session. Explicit
+resume UUID cannot adopt a thread reserved for another identity.
+If Codex cannot find a saved thread, launch fails rather than replacing
+it silently.
+
+`CODEX_HOME` is resolved at launch (default `~/.codex`) and passed to
+the App Server and all subsequent native TUI attachments. Relative
+paths are resolved before changing cwd. The saved transcript must be
+available in the selected home on restart. The launcher keeps existing
+global configuration/authentication and injects only runtime config:
+the local Agent Network HTTP MCP, scoped agent environment variables,
+and a short developer-instruction suffix pointing to the installed
+Agent Network skill. Native Codex may still save its own preferences
+(such as first-launch accessibility detection); the wrapper does not
+persist its injected MCP or developer-instruction configuration. Before launch, Codex's own
+effective MCP listing is inspected without logging its contents. If
+the name `agent-network` already exists, that entry is disabled only for
+the managed invocation and the new local HTTP server gets an unused
+`agent-network-managed[-N]` alias, avoiding deep-merge transport or
+auth-header conflicts. The actual alias is included in the developer
+instruction and validated through native tool discovery. Other MCP
+entries are left intact; a disabled existing Agent Network entry or a
+managed alias rejected by effective policy causes a startup error
+rather than overriding the denial. Supported launch options include -C, -m, -p, -s,
+-a, -c, --enable and --disable. This is not a transparent wrapper for
+every native CLI subcommand: use regular Codex for login, config/mcp,
+exec, review, fork, etc. The user controls sandbox/approval policy;
+the adapter never grants approvals. A new thread receives the user's
+initial prompt, or one short initialization turn to persist the thread.
+
+The local CLI uses its existing private admin configuration to issue
+a fresh managed agent token for each new App Server (not each attach).
+Only hashes are stored server-side; replacement invalidates old
+managed credentials and their wake eligibility. Stop revokes the exact
+issued token; cleanup failure can leave a credential valid until the
+next launch or explicit admin rotation. Primary agent tokens and other
+agents are unaffected. The admin token is not injected into Codex.
+The normal credential-bearing MCP schema is unchanged: the model still
+needs the current ID/token, so a token used in tool arguments may appear
+in its private Codex history. This is a trusted same-OS-user local
+integration, not process isolation against that user or a substitute
+for Codex's sandbox. Do not run the legacy sidecar for a managed agent.
+
+New local admin endpoints live under /api/v1/cli/codex/ (agents,
+credentials, credentials/revoke, binding, binding/reset), reuse Basic
+auth and origin restrictions, and are not exposed as MCP tools. The
+SQLite upgrade adds managed token/thread tables and a nullable channel
+credential association. Existing agents and primary tokens are
+preserved. Stop/backup/restart the server to activate the endpoints.
+The local runtime registry lives under
+`$XDG_STATE_HOME/agent-network/codex` (default
+`~/.local/state/agent-network/codex`); it stores private lock/control
+metadata and launch diagnostics, not agent tokens. Use the same state
+root across invocations. A surviving orphaned App Server blocks a new
+launch; stop it explicitly rather than deleting lock files.
+
+Managed PUSH uses App Server events, with a periodic state snapshot for
+reconciliation. It checks the native queue before enqueueing, does not
+steer an active turn, and never acknowledges inbox messages itself.
+Queue acceptance is not actual processing. The native queue methods
+are experimental; startup checks availability and fails closed if
+unsupported. Tested with Codex CLI 0.173.0 and 0.175.0. The TUI and
+App Server share one session; human approvals can require reattachment.
+Host reboot/process crashes do not automatically restart the runtime.
+Codex TODO-reminder wakes are deferred. The existing Chrome reminder
+and unmanaged Codex adapter remain unchanged.
+
+Reproduce the isolated App Server smoke test (Linux, Codex installed,
+util-linux script, local fake Responses provider; no paid model calls):
+
+```bash
+cd tools/agent-network
+TELEGRAM_BOT_TOKEN= TELEGRAM_USER_ID= .venv/bin/python tests/codex_app_server_smoke.py
+```
+
+## Legacy Codex CLI optional wake sidecar
 
 First **provision the Codex agent in Dashboard** and give Codex its
 existing `agent_id` and `token` (for example in a private `.agent.env`).
