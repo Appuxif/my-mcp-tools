@@ -47,6 +47,11 @@ update_todo, complete_todo, remove_todo). Незакрытые пункты бл
 и напоминает об открытых пунктах после 5 минут простоя адаптера.
 
 
+История задач: три новых MCP/CLI инструмента (list_tasks, get_task,
+get_task_history), постоянные ID задач и история TODO. Новый скилл
+описывает восстановление после миграции независимо от save_context.
+Перед обновлением сервера необходима резервная копия SQLite.
+
 ## PyCharm MCP (необязательный)
 
 Новые скиллы `pycharm-code-insight` и `pycharm-refactor-verify` описывают

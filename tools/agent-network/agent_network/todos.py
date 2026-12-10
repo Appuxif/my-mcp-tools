@@ -1,4 +1,4 @@
-"""Owner-scoped checklist for the existing current_task, not a task scheduler."""
+"""Owner-scoped active checklist; archive and events live with its task."""
 from __future__ import annotations
 
 import uuid
@@ -24,7 +24,8 @@ class TodosMixin:
 
     def _todo_items(self, agent_id):
         return [self._todo_item(row) for row in self.db.execute(
-            "SELECT * FROM agent_todos WHERE agent_id=? ORDER BY created_at,rowid",
+            "SELECT t.* FROM agent_todos t JOIN agent_tasks a ON a.task_id=t.task_id "
+            "WHERE t.agent_id=? AND a.archived_at IS NULL ORDER BY t.created_at,t.rowid",
             (agent_id,))]
 
     @staticmethod
@@ -35,12 +36,15 @@ class TodosMixin:
     def _todo_view(self, agent_id):
         agent = self._agent(agent_id)
         items = self._todo_items(agent_id)
+        current = self._current_task(agent_id)
         return {"task": agent["current_task"], "task_status": agent["task_status"],
+                "task_id":current["task_id"] if current else None,
                 "items": items, "total": len(items), "done": sum(item["done"] for item in items)}
 
     def _todo(self, agent_id, todo_id):
         row = self.db.execute(
-            "SELECT * FROM agent_todos WHERE agent_id=? AND todo_id=?",
+            "SELECT t.* FROM agent_todos t JOIN agent_tasks a ON a.task_id=t.task_id "
+            "WHERE t.agent_id=? AND t.todo_id=? AND a.archived_at IS NULL",
             (agent_id, todo_id)).fetchone()
         if row is None:
             raise ValueError("TODO not found")
@@ -61,7 +65,8 @@ class TodosMixin:
 
     def _pending_todos(self, agent_id):
         return self.db.execute(
-            "SELECT count(*) FROM agent_todos WHERE agent_id=? AND completed_at IS NULL",
+            "SELECT count(*) FROM agent_todos t JOIN agent_tasks a ON a.task_id=t.task_id "
+            "WHERE t.agent_id=? AND a.archived_at IS NULL AND t.completed_at IS NULL",
             (agent_id,)).fetchone()[0]
 
     def list_todos(self, agent_id, token):
@@ -79,30 +84,42 @@ class TodosMixin:
                 if not isinstance(item, dict) or set(item) - {"title", "description"}:
                     raise ValueError("Each TODO needs title and optional description")
                 values.append(self._todo_text(item.get("title"), item.get("description", "")))
-            self._require_open_task(agent_id)
             with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self._require_open_task(agent_id)
+                task_id = self._current_task(agent_id)["task_id"]
                 existing = self.db.execute(
-                    "SELECT count(*) FROM agent_todos WHERE agent_id=?", (agent_id,)).fetchone()[0]
+                    "SELECT count(*) FROM agent_todos WHERE task_id=?", (task_id,)).fetchone()[0]
                 if existing + len(values) > MAX_TODOS:
                     raise ValueError("At most 64 TODOs per task")
                 stamp = self._conversation_now()
                 ids = [str(uuid.uuid4()) for _ in values]
                 self.db.executemany(
-                    "INSERT INTO agent_todos(todo_id,agent_id,title,description,created_at) VALUES(?,?,?,?,?)",
-                    [(tid,agent_id,title,desc,stamp) for tid,(title,desc) in zip(ids,values)])
-                return {"items": [self._todo_item(self._todo(agent_id,tid)) for tid in ids]}
+                    "INSERT INTO agent_todos(todo_id,agent_id,task_id,title,description,created_at) VALUES(?,?,?,?,?,?)",
+                    [(tid,agent_id,task_id,title,desc,stamp) for tid,(title,desc) in zip(ids,values)])
+                rows = [self._todo(agent_id,tid) for tid in ids]
+                for row in rows:
+                    self._task_event(task_id,"todo_added",{"after":self._todo_item(row)},stamp)
+                self._touch_task_record(task_id,stamp)
+                return {"items": [self._todo_item(row) for row in rows]}
 
     def update_todo(self, agent_id, token, todo_id, title=None, description=None):
         with self.lock:
             self.touch_mcp(agent_id, token)
             with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
                 row = self._todo(agent_id,todo_id)
                 title,description = self._todo_text(
                     row["title"] if title is None else title,
                     row["description"] if description is None else description)
+                if (title,description)==(row["title"],row["description"]):
+                    return self._todo_item(row)
+                stamp = self._conversation_now()
                 self.db.execute("UPDATE agent_todos SET title=?,description=? WHERE todo_id=?",
                                 (title,description,todo_id))
-                return self._todo_item(self._todo(agent_id,todo_id))
+                result = self._todo(agent_id,todo_id)
+                self._record_todo_change(row,result,"todo_updated",stamp)
+                return self._todo_item(result)
 
     def complete_todo(self, agent_id, token, todo_id, done=True):
         with self.lock:
@@ -110,34 +127,37 @@ class TodosMixin:
             if not isinstance(done,bool):
                 raise ValueError("done must be boolean")
             with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
                 row = self._todo(agent_id,todo_id)
                 if not done and row["completed_at"] is not None:
                     self._require_open_task(agent_id)
                 if done != (row["completed_at"] is not None):
+                    stamp = self._conversation_now()
                     self.db.execute("UPDATE agent_todos SET completed_at=? WHERE todo_id=?",
-                                    (self._conversation_now() if done else None,todo_id))
-                return self._todo_item(self._todo(agent_id,todo_id))
+                                    (stamp if done else None,todo_id))
+                    result = self._todo(agent_id,todo_id)
+                    self._record_todo_change(row,result,"todo_completed" if done else "todo_reopened",stamp)
+                    return self._todo_item(result)
+                return self._todo_item(row)
 
     def remove_todo(self, agent_id, token, todo_id):
         with self.lock:
             self.touch_mcp(agent_id, token)
             with self.db:
-                self._todo(agent_id,todo_id)
+                self.db.execute("BEGIN IMMEDIATE")
+                row = self._todo(agent_id,todo_id)
+                stamp = self._conversation_now()
                 self.db.execute("DELETE FROM agent_todos WHERE todo_id=?",(todo_id,))
+                self._task_event(row["task_id"],"todo_removed",
+                                 {"before":self._todo_item(row),"after":None},stamp)
+                self._touch_task_record(row["task_id"],stamp)
                 return {"todo_id":todo_id,"removed":True}
 
-    def _transition_todos(self, agent_id, task, status, rename_current):
-        """Called under Store.lock and the task-update transaction."""
-        old = self._agent(agent_id)
-        pending = self._pending_todos(agent_id)
-        if status == "done" and pending:
-            raise ValueError(f"Cannot complete task: {pending} unfinished TODO(s)")
-        changed = task != old["current_task"]
-        if rename_current:
-            if not task.strip() or not old["current_task"].strip() or old["task_status"] == "done":
-                raise ValueError("Only an unfinished named task can be renamed")
-        elif changed and pending:
-            raise ValueError("Current task has unfinished TODOs; finish/remove them or use rename_current")
-        if not rename_current and (changed or
-                (old["task_status"] == "done" and status != "done")):
-            self.db.execute("DELETE FROM agent_todos WHERE agent_id=?",(agent_id,))
+    def _touch_task_record(self, task_id, stamp):
+        self.db.execute("UPDATE agent_tasks SET updated_at=? WHERE task_id=?",(stamp,task_id))
+
+    def _record_todo_change(self, before, after, event, stamp):
+        task_id = before["task_id"]
+        self._task_event(task_id,event,{"before":self._todo_item(before),
+                                        "after":self._todo_item(after)},stamp)
+        self._touch_task_record(task_id,stamp)
