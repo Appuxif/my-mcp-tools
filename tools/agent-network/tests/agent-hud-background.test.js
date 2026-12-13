@@ -4,12 +4,14 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 const AgentNetworkStatus = require('../extension/agent-status.js');
+const AgentNetworkTheme = require('../extension/ui-theme.js');
 
 const chatA = 'https://chatgpt.com/c/aaa';
 const chatB = 'https://chatgpt.com/c/bbb';
 function createWorker({onHistoryResponse,onStatusResponse,admin=false,legacy=false,ui=false}={}) {
   let onMessage, requests=0;
-  const badgeUpdates=[],uiHints=[];
+  const badgeUpdates=[],uiHints=[],tabMessages=[];
+  let onStorageChanged;
   const data={agentsByChat:{
     [chatA]:{name:'alpha',agentId:'agent-A',role:'coder',active:true,
         token:'AGENT_SECRET',server:'http://127.0.0.1:8787',chatUrl:chatA,ownerTabId:10},
@@ -45,17 +47,20 @@ function createWorker({onHistoryResponse,onStatusResponse,admin=false,legacy=fal
       onRemoved:hook,onUpdated:hook,
       async get(id){return pages[id]},
       async query(){return Object.values(pages)},
-      async sendMessage(){return {state:'idle',network:'idle',activeRequests:0}},
+      async sendMessage(id,message){tabMessages.push({id,message});return {state:'idle',network:'idle',activeRequests:0}},
       async create(){},
     },
     scripting:{async executeScript(){}},
-    storage:{local:{
+    storage:{onChanged:{addListener(fn){onStorageChanged=fn;}},local:{
       async setAccessLevel(){},
       async get(keys) {
         if(Array.isArray(keys)) return Object.fromEntries(keys.filter(key=>key in data).map(key=>[key,data[key]]));
         return {[keys]:structuredClone(data[keys])};
       },
-      async set(update){Object.assign(data,structuredClone(update));},
+      async set(update){
+        const changes=Object.fromEntries(Object.entries(update).map(([key,newValue])=>[key,{oldValue:data[key],newValue}]));
+        Object.assign(data,structuredClone(update));onStorageChanged?.(changes,'local');
+      },
       async remove(key){delete data[key];}
     }}
   };
@@ -64,7 +69,7 @@ function createWorker({onHistoryResponse,onStatusResponse,admin=false,legacy=fal
     chrome.runtime.sendMessage=async msg=>{uiHints.push(msg);};
   }
   const context=vm.createContext({
-    chrome,URL,console,AgentNetworkStatus,
+    chrome,URL,console,AgentNetworkStatus,AgentNetworkTheme,
     WebSocket:class {static OPEN=1},
     AgentNetworkTraffic:{
       TrafficTracker:class{started(){} finished(){} clear(){} snapshot(){return {phase:'idle',activeRequests:0}}},
@@ -136,7 +141,7 @@ function createWorker({onHistoryResponse,onStatusResponse,admin=false,legacy=fal
   async function request(message, sender) {
     return new Promise(resolve=>onMessage(message,sender,resolve));
   }
-  return {request,data,pages,context,badgeUpdates,uiHints,get requests(){return requests}};
+  return {request,data,pages,context,badgeUpdates,uiHints,tabMessages,get requests(){return requests}};
 }
 
 test('per-tab HUD gets only own metadata, not agent credentials or message bodies',async()=>{
@@ -309,4 +314,29 @@ test('V2 badge is tab-scoped, clears unbound navigation and does not apply stale
   assert.equal(moved.badgeUpdates.length,0);
   vm.runInContext('uiHint(10)',bg.context);
   assert.deepEqual(JSON.parse(JSON.stringify(bg.uiHints.at(-1))),{type:'network:ui-invalidate',tabId:10});
+});
+
+
+test('HUD theme bridge reads/writes only workspaceTheme and validates sender and value',async()=>{
+  const bg=createWorker({admin:true});
+  const sender={tab:{id:10,url:chatA},frameId:0,url:chatA};
+  const get=()=>bg.request({type:'network:hud-theme-get',agentId:'agent-A'},sender);
+  assert.equal((await get()).theme,'dark');
+  assert.equal((await bg.request({type:'network:hud-theme-set',agentId:'agent-A',theme:'light'},sender)).ok,true);
+  assert.equal(bg.data.workspaceTheme,'light');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(bg.tabMessages.filter(x=>x.message?.type==='network:theme-changed').map(x=>x.id).sort(),[10,20]);
+  assert.equal((await get()).theme,'light');
+  for(const [who,agentId,theme] of [[sender,'agent-B','dark'],[{...sender,frameId:1},'agent-A','dark'],[sender,'agent-A','invalid'],[{},'agent-A','dark']]){
+    assert.equal((await bg.request({type:'network:hud-theme-set',agentId,theme},who)).ok,false);
+  }
+  assert.equal(bg.data.workspaceTheme,'light');
+  bg.data['agentNetworkHud:agent-A']={mode:'full',x:1,y:2,theme:'system'};
+  const prefs=await bg.request({type:'network:hud-preferences-get',agentId:'agent-A'},sender);
+  assert.equal(prefs.pref.mode,'full');
+  assert.equal(Object.hasOwn(prefs.pref,'theme'),false);
+  await bg.request({type:'network:hud-preferences-set',agentId:'agent-A',pref:{mode:'full',x:1,y:2,theme:'dark'}},sender);
+  assert.equal(bg.data.workspaceTheme,'light');
+  assert.equal(Object.hasOwn(bg.data['agentNetworkHud:agent-A'],'theme'),false);
+  assert.equal(JSON.stringify(await get()).includes('FIXTURE_ADMIN_SECRET'),false);
 });

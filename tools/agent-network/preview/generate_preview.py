@@ -35,7 +35,7 @@ button{font:inherit}#show-preview{background:#343439;color:white;border:1px soli
 <article><strong>Пользователь</strong><p>Проверь реализацию и результаты тестирования.</p></article>
 <article><strong>Ассистент</strong><p>Рабочая ветка подготовлена. Проверяю регрессии, интерфейс и поведение в небольшом окне.</p><p>Плавающая панель справа использует тот же код, который входит в расширение.</p></article>
 <div class="composer">Демонстрационный редактор (не отправляет сообщения)</div></main>
-<script src="../preview/fixture.js"></script><script src="agent-status.js"></script><script src="agent-hud.js"></script><script src="../preview/hud-preview.js"></script>
+<script src="../preview/fixture.js"></script><script src="agent-status.js"></script><script src="ui-theme.js"></script><script src="agent-hud.js"></script><script src="../preview/hud-preview.js"></script>
 </body></html>""")
     (GENERATED / "index.html").write_text("""<!doctype html><html lang="ru">
 <head><meta charset="utf-8"><title>Agent Network UI/UX V2</title><style>

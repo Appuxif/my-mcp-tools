@@ -127,6 +127,29 @@ def smoke(cdp):
     cdp.evaluate("document.getElementById('tab-agents').click();(()=>{const e=document.getElementById('theme');e.value='light';e.dispatchEvent(new Event('change'));})()")
     assert cdp.evaluate("document.documentElement.dataset.theme==='light'")
     cdp.screenshot("11-workspace-light.png")
+    # Check the actual computed theme and native control color-scheme,
+    # not just data attributes. Simulate storage invalidation in open views.
+    theme_cases = [
+        ("popup.html", "document.getElementById('overview-pending')?.textContent==='2'", "document.documentElement", "document.querySelector('#overview')"),
+        ("sidepanel.html", "document.getElementById('agent-list')?.textContent.includes('MCP-Reviewer')", "document.documentElement", "document.querySelector('.agent-card')"),
+        ("queue.html", "document.getElementById('status')?.textContent!=='Загрузка очереди…'", "document.documentElement", "document.querySelector('.panel')"),
+        ("c/hud.html", "globalThis.previewHudRoot?.getElementById('pending')?.textContent==='2'", "document.getElementById('agent-network-hud')", "previewHudRoot.querySelector('.card')"),
+    ]
+    for filename, condition, host, panel in theme_cases:
+        cdp.navigate(filename,condition)
+        for choice, system, expected in [
+            ("dark","light","dark"),("light","dark","light"),
+            ("system","light","light"),("system","dark","dark"),("dark","dark","dark"),
+        ]:
+            cdp.call("Emulation.setEmulatedMedia",features=[{"name":"prefers-color-scheme","value":system}])
+            cdp.evaluate(f"void chrome.storage.local.set({{workspaceTheme:'{choice}'}})")
+            cdp.until(f"({host})?.dataset.theme==='{choice}' && getComputedStyle({host}).colorScheme==='{expected}'")
+            background = "rgb(255, 255, 255)" if expected=="light" else "rgb(25, 35, 50)"
+            assert cdp.evaluate(f"getComputedStyle({panel}).backgroundColor")==background,(filename,choice,system)
+            if filename=="c/hud.html":
+                assert cdp.evaluate("getComputedStyle(previewHudRoot.getElementById('hud-theme')).colorScheme")==expected
+                assert cdp.evaluate("getComputedStyle(previewHudRoot.querySelector('.hud-chat-dialog')).backgroundColor")==background
+        print("PASS theme colors and live invalidation:",filename)
     assert not cdp.exceptions,cdp.exceptions
     print("PASS isolated Chrome: popup hierarchy, command palette, actual HUD tabs, compact/resize/dock, theme/widgets, viewport bounds, workspace chats/history")
 

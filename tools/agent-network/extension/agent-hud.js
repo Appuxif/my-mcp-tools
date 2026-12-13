@@ -19,8 +19,9 @@
   let boundChatUrl = '';
   let mode = 'full';
   let activeTab = 'overview';
-  const defaultLayout=()=>({width:null,height:null,dock:'free',theme:'system',widgets:{counts:true,signals:true},autoCollapse:false});
+  const defaultLayout=()=>({width:null,height:null,dock:'free',widgets:{counts:true,signals:true},autoCollapse:false});
   let layout=defaultLayout();
+  let themeBinding=null,themeChanged=null;
   let scrollPositions={};
   let resizing=null;
   let position = null;
@@ -51,6 +52,7 @@
     host=document.createElement('div');
     host.id='agent-network-hud';
     host.hidden=true;
+    host.dataset.theme='dark';
     host.setAttribute('aria-label','Состояние агента Agent Network');
     shadow=host.attachShadow({mode:'closed'});
     const css=chrome.runtime.getURL('agent-hud.css');
@@ -75,7 +77,7 @@
       '  <div class="layout-actions"><button id="dock-left" type="button">Слева</button><button id="dock-right" type="button">Справа</button><button id="dock-free" type="button">Свободно</button></div>',
       '  <label>Ширина <select id="hud-width"><option value="">Авто</option><option value="320">320 px</option><option value="400">400 px</option><option value="500">500 px</option></select></label>',
       '  <label>Высота <select id="hud-height"><option value="">Авто</option><option value="360">360 px</option><option value="480">480 px</option><option value="640">640 px</option></select></label>',
-      '  <label>Тема <select id="hud-theme"><option value="system">Системная</option><option value="dark">Тёмная</option><option value="light">Светлая</option></select></label>',
+      '  <label>Общая тема <select id="hud-theme"><option value="system">Системная</option><option value="dark">Тёмная</option><option value="light">Светлая</option></select></label>',
       '  <label><input id="widget-counts-toggle" type="checkbox" checked> Счётчики беседы</label>',
       '  <label><input id="widget-signals-toggle" type="checkbox" checked> Диагностика</label>',
       '  <label><input id="auto-collapse-toggle" type="checkbox"> Сворачивать при простое</label>',
@@ -257,7 +259,18 @@
     for(const key of ['width','height'])el('hud-'+key).addEventListener('change',()=>{
       layout[key]=Number(el('hud-'+key).value)||null;applyLayout();void savePreferences();
     });
-    el('hud-theme').addEventListener('change',()=>{layout.theme=el('hud-theme').value;applyLayout();void savePreferences();});
+    const themeRequest=async(type,extra={})=>{
+      const result=await chrome.runtime.sendMessage({type,agentId,...extra});
+      if(!result?.ok)throw Error(result?.error||'Theme unavailable');
+      return result.theme;
+    };
+    themeBinding=AgentNetworkTheme.bind({
+      root:host,control:el('hud-theme'),
+      read:()=>themeRequest('network:hud-theme-get'),
+      write:theme=>themeRequest('network:hud-theme-set',{theme}),
+      subscribe:notify=>{themeChanged=notify;},
+      onError:error=>{el('hud-theme').title='Не удалось применить тему: '+String(error.message||error);},
+    });
     for(const widget of ['counts','signals'])el('widget-'+widget+'-toggle').addEventListener('change',()=>{
       layout.widgets[widget]=el('widget-'+widget+'-toggle').checked;applyLayout();void savePreferences();
     });
@@ -483,7 +496,6 @@
     else applyLayout();
   }
   function applyLayout(){
-    host.dataset.theme=layout.theme;
     host.dataset.dock=layout.dock;
     for(const key of ['width','height']){
       if(layout[key])host.style.setProperty('--hud-'+key,layout[key]+'px');
@@ -499,7 +511,6 @@
       }
       control.value=String(layout[key]||'');
     }
-    el('hud-theme').value=layout.theme;
     for(const widget of ['counts','signals']){
       el('widget-'+widget).hidden=!layout.widgets[widget];
       el('widget-'+widget+'-toggle').checked=layout.widgets[widget];
@@ -635,7 +646,6 @@
       layout={
         width:Number.isFinite(pref.width)?pref.width:null,height:Number.isFinite(pref.height)?pref.height:null,
         dock:['left','right','free'].includes(pref.dock)?pref.dock:'free',
-        theme:['dark','light','system'].includes(pref.theme)?pref.theme:'system',
         widgets:{counts:pref.widgets?.counts!==false,signals:pref.widgets?.signals!==false},
         autoCollapse:pref.autoCollapse===true,
       };
@@ -819,6 +829,7 @@
         return {ok:false, error:'Conversation changed'};
     }
     boundChatUrl = message.chatUrl;
+    void themeBinding?.refresh();
     changeMode('full'); // Explicit Show restores a previously minimized HUD.
     draw({
       name:message.name, role:message.role || '', agentId:message.agentId,
@@ -831,6 +842,10 @@
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, respond) => {
+    if(message?.type==='network:theme-changed'){
+      if(host&&!host.hidden&&agentId&&boundChatUrl===location.href)themeChanged?.();
+      return false;
+    }
     if(message?.type==='network:ui-invalidate'){
       if(host&&!host.hidden){
         if(boundChatUrl!==location.href){closeViewer();host.hidden=true;}
@@ -848,12 +863,12 @@
   function start() {
     // Never show a HUD merely because the page loads or an agent starts.
     setInterval(() => {
-      if (host && !host.hidden) void poll();
+      if (host && !host.hidden&&!document.hidden) {void poll();void themeBinding?.refresh();}
     },POLL_MS);
     window.addEventListener('popstate',() => void poll());
     window.addEventListener('hashchange',() => void poll());
     document.addEventListener('visibilitychange',() => {
-      if(!document.hidden) void poll();
+      if(!document.hidden&&host&&!host.hidden) {void poll();void themeBinding?.refresh();}
     });
     // ChatGPT SPA pushState navigation may not dispatch popstate.
     setInterval(() => {

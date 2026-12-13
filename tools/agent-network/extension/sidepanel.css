@@ -33,7 +33,10 @@ h2{font-size:14px;margin:12px 0 6px}
 .job-step-dot{display:grid;place-items:center;width:23px;height:23px;border-radius:50%;border:1px solid var(--ui-border);background:var(--ui-raised)}
 .job-step-dot.succeeded,.job-running.succeeded{color:var(--ui-accent)}
 .job-step-dot.running,.job-running.running{color:var(--ui-info)}
-.job-step-dot.failed,.job-step-dot.lost,.job-step-dot.timed_out,.job-running.failed,.job-step-line.failed{color:var(--ui-danger)}
+.job-step-dot.failed,.job-step-dot.lost,.job-step-dot.timed_out,.job-running.failed,.job-running.lost,.job-running.timed_out,.job-step-line.failed,.job-step-line.lost,.job-step-line.timed_out{color:var(--ui-danger)}
+.job-step-line{color:var(--ui-info)}
+.job-step-line.failed,.job-step-line.lost,.job-step-line.timed_out{color:var(--ui-danger)}
+.job-step-line.cancelled,.job-step-line.skipped{color:var(--ui-muted)}
 .todo-item.done .todo-title{text-decoration:line-through;color:var(--ui-muted)}
 .todo-description{white-space:pre-wrap}
 dialog{width:min(370px,calc(100vw - 20px));border:1px solid var(--ui-border);border-radius:12px;background:var(--ui-panel);color:var(--ui-text);padding:14px}

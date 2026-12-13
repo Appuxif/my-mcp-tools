@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 const AgentNetworkStatus = require('../extension/agent-status.js');
+const AgentNetworkTheme = require('../extension/ui-theme.js');
 
 const script = fs.readFileSync(path.join(__dirname,'../extension/agent-hud.js'),'utf8');
 
@@ -84,6 +85,8 @@ function createPage(registered=true, {delayInitialStatus=false}={}) {
       getURL(name){return 'chrome-extension://extension-id/'+name;},
       async sendMessage(msg) {
         requests.push(msg);
+        if(msg.type==='network:hud-theme-get')return {ok:true,theme:preferences.workspaceTheme||'dark'};
+        if(msg.type==='network:hud-theme-set'){preferences.workspaceTheme=msg.theme;return {ok:true,theme:msg.theme};}
         if(msg.type==='network:hud-preferences-get')
           return {ok:true,pref:preferences['agentNetworkHud:'+msg.agentId]||{}};
         if(msg.type==='network:hud-preferences-set') {
@@ -136,7 +139,7 @@ function createPage(registered=true, {delayInitialStatus=false}={}) {
     }}
   };
   const context=vm.createContext({
-    console,document,window,chrome,location,AgentNetworkStatus,
+    console,document,window,chrome,location,AgentNetworkStatus,AgentNetworkTheme,
     innerWidth:1440,innerHeight:800,
     setInterval(fn){intervalCallbacks.push(fn);return intervalCallbacks.length;},
   });
@@ -213,7 +216,7 @@ test('HUD stays absent until explicit Show and then renders its metadata',async(
   assert.equal(page.els.get('ui-state').textContent,'Генерация');
   assert.equal(page.els.get('push').textContent,'Генерация');
   assert.equal(page.els.get('task').textContent,'Building avatar editor');
-  assert.deepEqual(Array.from(page.requests.map(r=>r.type)),[
+  assert.deepEqual(Array.from(page.requests.filter(r=>r.type!=='network:hud-theme-get').map(r=>r.type)),[
     'network:hud-preferences-get','network:hud-preferences-set','network:hud-status'
   ]);
   assert.equal(JSON.stringify(page.requests).includes('token'),false);
@@ -270,7 +273,7 @@ test('HUD chat button opens private read-only modal with peer list and message b
   assert.ok(bubbles[1].className.includes('outgoing'));
   assert.equal(bubbles[0].children[1].textContent,'<img onerror=alert(1)>');
   assert.equal(page.els.get('chat-older').hidden,false);
-  assert.deepEqual(Array.from(page.requests.map(r=>r.type)),[
+  assert.deepEqual(Array.from(page.requests.filter(r=>r.type!=='network:hud-theme-get').map(r=>r.type)),[
     'network:hud-preferences-get','network:hud-preferences-set','network:hud-status',
     'network:hud-conversations','network:hud-messages'
   ]);
@@ -496,6 +499,7 @@ test('V2 HUD supports dock, resize, widget preferences, reset and scoped palette
   assert.equal(page.els.get('widget-counts').hidden,true);
   page.change('hud-theme','light');await page.flush();
   assert.equal(page.host.dataset.theme,'light');
+  assert.equal(page.preferences.workspaceTheme,'light');
   page.resizeWithPointer(80,60);await page.flush();
   assert.equal(page.preferences['agentNetworkHud:a'].height,450);
   assert.equal(page.preferences['agentNetworkHud:a'].width,380);
@@ -524,4 +528,27 @@ test('UI invalidation refreshes visible HUD immediately, but cannot reveal hidde
   page.location.href='https://chatgpt.com/c/other';
   await page.notify({type:'network:ui-invalidate'});await page.flush();
   assert.equal(page.host.hidden,true);
+});
+
+
+test('HUD uses global theme, ignores legacy agent theme, and updates without reopening',async()=>{
+  const page=createPage();
+  page.preferences.workspaceTheme='light';
+  page.preferences['agentNetworkHud:a']={mode:'full',x:null,y:null,theme:'dark'};
+  await showHud(page);
+  await page.flush();
+  assert.equal(page.host.dataset.theme,'light');
+  page.click('collapse');await page.flush();
+  page.preferences.workspaceTheme='dark';
+  await page.notify({type:'network:theme-changed'});await page.flush();
+  assert.equal(page.host.dataset.theme,'dark');
+  assert.equal(page.els.get('hud-theme').value,'dark');
+  assert.equal(page.host.dataset.mode,'collapsed');
+  assert.equal(Object.hasOwn(page.preferences['agentNetworkHud:a'],'theme'),false);
+});
+test('theme invalidation cannot create a hidden HUD',async()=>{
+  const page=createPage();
+  await page.notify({type:'network:theme-changed'});await page.flush();
+  assert.ok(!page.host);
+  assert.equal(page.requests.length,0);
 });

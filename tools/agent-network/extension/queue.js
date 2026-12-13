@@ -96,6 +96,7 @@
     return ok;
   }
   document.addEventListener('DOMContentLoaded',async()=>{
+    void AgentNetworkTheme.page(chrome,document.documentElement,null,e=>error(String(e.message||e))).refresh();
     const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
     if(!Number.isInteger(tab?.id)){error('Не удалось определить вкладку');return;}
     tabId=tab.id;

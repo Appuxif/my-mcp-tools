@@ -196,11 +196,7 @@ $('palette-open').addEventListener('click',openPalette);$('palette-close').addEv
 $('palette-search').addEventListener('input',renderPalette);
 AgentNetworkStatus.bindPaletteKeys($('palette-search'),$('palette-list'));
 document.addEventListener('keydown',event=>{if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){event.preventDefault();openPalette();}});
-$('theme').addEventListener('change',()=>{document.documentElement.dataset.theme=$('theme').value;void chrome.storage.local.set({workspaceTheme:$('theme').value});});
-void chrome.storage.local.get('workspaceTheme').then(data=>{
-  const theme=['system','dark','light'].includes(data.workspaceTheme)?data.workspaceTheme:'system';
-  $('theme').value=theme;document.documentElement.dataset.theme=theme;
-}).catch(()=>{});
+void AgentNetworkTheme.page(chrome,document.documentElement,$('theme'),showError).refresh();
 function contextChanged(){
   epoch++;clearPrivate();items=[];context=null;activeTab=null;renderAgents();
   $('hud').disabled=true;$('updated').textContent='Смена контекста…';
@@ -210,10 +206,6 @@ chrome.tabs.onActivated.addListener(({windowId})=>{if(!activeTab||activeTab.wind
 chrome.tabs.onUpdated.addListener((id,changes)=>{if(id===activeTab?.id&&changes.url)contextChanged();});
 chrome.storage.onChanged?.addListener((changes,area)=>{
   if(area!=='local')return;
-  if(changes.workspaceTheme){const value=changes.workspaceTheme.newValue;
-    const theme=['system','dark','light'].includes(value)?value:'system';
-    $('theme').value=theme;document.documentElement.dataset.theme=theme;
-  }
   if(changes.adminTokenByServer||changes.serverByTab||changes.defaultServer){contextChanged();return;}
   const change=changes.agentsByChat;
   if(change&&activeTab?.url){

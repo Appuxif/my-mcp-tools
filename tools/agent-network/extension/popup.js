@@ -313,6 +313,8 @@ async function grantOrigin(server) {
   }
 }
 document.addEventListener('DOMContentLoaded', async () => {
+  if(chrome.storage?.local&&document.documentElement)
+    void AgentNetworkTheme.page(chrome,document.documentElement,$('popup-theme'),error=>show(String(error.message||error))).refresh();
   const [tab] = await chrome.tabs.query({active:true,currentWindow:true});
   tabId = tab?.id;
   if (!tabId) {
@@ -352,20 +354,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.addEventListener('keydown',event=>{
     if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){event.preventDefault();openPalette();}
   });
-  $('popup-theme').addEventListener('change',()=>{
-    const theme=$('popup-theme').value;
-    if(document.documentElement)document.documentElement.dataset.theme=theme;
-    void chrome.storage?.local?.set({workspaceTheme:theme});
-  });
-  chrome.storage?.onChanged?.addListener((changes,area)=>{
-    if(area==='local'&&changes.workspaceTheme){const value=changes.workspaceTheme.newValue;
-      const theme=['system','light','dark'].includes(value)?value:'system';
-      $('popup-theme').value=theme;if(document.documentElement)document.documentElement.dataset.theme=theme;}
-  });
-  if(chrome.storage?.local)void chrome.storage.local.get('workspaceTheme').then(data=>{
-    const theme=['system','dark','light'].includes(data.workspaceTheme)?data.workspaceTheme:'system';
-    $('popup-theme').value=theme;if(document.documentElement)document.documentElement.dataset.theme=theme;
-  }).catch(()=>{});
   $('open-side-panel').addEventListener('click',()=>{
     if(!chrome.sidePanel?.open){show('Side Panel недоступен в этой версии Chrome');return;}
     chrome.sidePanel.open({tabId}).catch(error=>show(String(error.message||error)));

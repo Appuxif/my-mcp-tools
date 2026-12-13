@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru" data-theme="system">
+<html lang="ru" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -118,6 +118,16 @@ dialog::backdrop{background:#0008}
 .job-list,.todo-list,.job-step-summary,.job-step-line,.job-running,.job-running.succeeded,.job-running.failed{color:var(--ui-muted)}
 .job-running.running{color:var(--ui-info)}.job-running.failed,.job-step-line.failed{color:var(--ui-danger)}
 .agent-picker-empty,.todo-item.done .todo-title{color:var(--ui-muted)}
+
+.job-details{border-color:var(--ui-border)}
+.job-card{border-left-color:var(--ui-accent)}
+.job-step-line,.job-running.running{color:var(--ui-info)}
+.job-step-line.failed,.job-step-line.timed_out,.job-step-line.lost,.job-running.failed,.job-running.timed_out,.job-running.lost{color:var(--ui-danger)}
+.job-step-line.cancelled,.job-running.cancelled{color:var(--ui-muted)}
+.job-running.succeeded{color:var(--ui-accent)}
+input[type="checkbox"]{accent-color:var(--ui-accent)}
+input:focus,textarea:focus,select:focus{border-color:var(--ui-accent);box-shadow:none;outline:2px solid var(--ui-accent);outline-offset:1px}
+button:focus-visible{outline-color:var(--ui-accent)}
 </style>
 </head>
 <body>
@@ -258,6 +268,7 @@ dialog::backdrop{background:#0008}
 </details>
 
 <dialog id="popup-palette"><div class="overview-head"><strong>Команды</strong><button id="popup-palette-close" class="ghost" aria-label="Закрыть">×</button></div><label for="popup-palette-search">Поиск команды</label><input id="popup-palette-search" type="search"><div id="popup-palette-list"></div></dialog>
+<script src="ui-theme.js"></script>
 <script src="agent-status.js"></script>
 <script src="popup.js"></script>
 </body>

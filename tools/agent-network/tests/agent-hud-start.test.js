@@ -120,7 +120,7 @@ test('Explicit popup Show injects HUD scripts if the tab has no receiver',async(
   assert.equal(shown.ok,true);
   assert.equal(shown.visible,true);
   const injected=x.events.find(e=>e.kind==='inject');
-  assert.deepEqual(Array.from(injected.files),['agent-status.js','agent-hud.js']);
+  assert.deepEqual(Array.from(injected.files),['agent-status.js','ui-theme.js','agent-hud.js']);
   assert.equal(x.events.filter(e=>e.type==='network:hud-show').length,2);
   const firstShow=x.events.find(e=>e.type==='network:hud-show');
   assert.equal(firstShow.message.name,'Alice');

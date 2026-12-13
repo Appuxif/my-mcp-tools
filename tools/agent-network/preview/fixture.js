@@ -47,6 +47,8 @@
         case 'network:available-agents':result={items:entry?agents:[{...entry,agentId:'demo-dev',kind:'chatgpt',name:'MCP-Dev',role:'Developer'},...agents],synced:true};break;
         case 'network:admin-status':result={configured:true,teams:[team],agentTeams:[team]};break;
         case 'network:schedule-get':result={schedule:{enabled:false,intervalMinutes:15,text:''}};break;
+        case 'network:hud-theme-get':result={theme:storage.workspaceTheme||'dark'};break;
+        case 'network:hud-theme-set':await mock.storage.local.set({workspaceTheme:msg.theme});result={theme:msg.theme};break;
         case 'network:hud-preferences-get':result={pref:prefs[msg.agentId]||{}};break;
         case 'network:hud-preferences-set':prefs[msg.agentId]=structuredClone(msg.pref);result={saved:true};break;
         case 'network:hud-status':result={visible:true,agentId:'demo-dev',name:'MCP-Dev',role:'Developer',chatUrl:local,active:true,connected:true,ui:'idle',updatedAt:Date.now(),status:own,chatSession:status().chatSession};break;
@@ -74,10 +76,10 @@
     if(this.id==='agent-network-hud')globalThis.previewHudRoot=root;
     return root;
   };
-  const storage={};
+  const storage={},storageListeners=[];
   const mock={
     runtime,tabs:{async query(){return [{id:1,windowId:1,url:chatUrl}]},onActivated:hook(),onUpdated:hook(),async create(){}},
-    storage:{local:{async get(key){return {[key]:storage[key]};},async set(value){Object.assign(storage,value);}},onChanged:hook()},
+    storage:{local:{async get(key){return {[key]:storage[key]};},async set(value){const changes={};for(const [key,newValue] of Object.entries(value))changes[key]={oldValue:storage[key],newValue};Object.assign(storage,value);for(const fn of storageListeners)fn(changes,'local');if('workspaceTheme' in value)emit({type:'network:theme-changed'});}},onChanged:{addListener(fn){storageListeners.push(fn);}}},
     permissions:{async contains(){return true;},async request(){return true;}},
     sidePanel:{async open(){location.href=new URL('../preview/generated/sidepanel.html',document.baseURI).href;}}
   };

@@ -1,5 +1,5 @@
 /* MV3 wake adapter: only UI observations + wake signals; never proxies MCP calls. */
-importScripts('network-state.js', 'agent-status.js', 'message-queue.js', 'chat-counts.js');
+importScripts('network-state.js', 'agent-status.js', 'message-queue.js', 'chat-counts.js', 'ui-theme.js');
 const traffic = new AgentNetworkTraffic.TrafficTracker();
 const completionFilter = { urls: ['https://chatgpt.com/backend-api/*'] };
 // Associate a limit response with the conversation at request start. A
@@ -968,7 +968,7 @@ async function hudStatus(sender) {
   }
 }
 
-async function hudPreferences(sender, agentId, pref=null) {
+async function boundHudRecord(sender, agentId) {
   const tabId=sender?.tab?.id;
   const key=chatKey(sender?.tab?.url);
   if(tabId==null || sender?.frameId!==0 || !key)
@@ -978,10 +978,28 @@ async function hudPreferences(sender, agentId, pref=null) {
   if(chatKey(actual?.url)!==key || !record?.agentId ||
      record.agentId!==agentId)
     throw Error('HUD preference identity mismatch');
+  return record;
+}
+
+async function hudTheme(sender,agentId,theme=null) {
+  await boundHudRecord(sender,agentId);
+  await adminStorageProtected;
+  const key=AgentNetworkTheme.KEY;
+  if(theme===null) {
+    return {theme:AgentNetworkTheme.normalize((await chrome.storage.local.get(key))[key])};
+  }
+  if(!AgentNetworkTheme.valid(theme))throw Error('Invalid workspace theme');
+  await chrome.storage.local.set({[key]:theme});
+  return {theme};
+}
+
+async function hudPreferences(sender, agentId, pref=null) {
+  const record=await boundHudRecord(sender,agentId);
   const prefKey='agentNetworkHud:'+record.agentId;
   if(pref===null) {
     const stored=(await chrome.storage.local.get(prefKey))[prefKey] || {};
-    return {pref:stored};
+    const {theme:legacyTheme,...layout}=stored;
+    return {pref:layout};
   }
   if(typeof pref!=='object' || Array.isArray(pref) ||
      !['full','collapsed','icon'].includes(pref.mode) ||
@@ -996,7 +1014,7 @@ async function hudPreferences(sender, agentId, pref=null) {
       next[name]=pref[name];
     }
   }
-  for(const [name,values] of [['dock',['left','right','free']],['theme',['system','light','dark']],
+  for(const [name,values] of [['dock',['left','right','free']],
        ['tab',['overview','chats','jobs','todos']]]){
     if(Object.hasOwn(pref,name)){
       if(!values.includes(pref[name]))throw Error('Invalid HUD preference');
@@ -1222,7 +1240,7 @@ async function revealHud(tabId, record) {
   } catch { /* no HUD receiver - install below */ }
   await chrome.scripting.executeScript({
     target:{tabId:Number(tabId)},
-    files:['agent-status.js','agent-hud.js'],
+    files:['agent-status.js','ui-theme.js','agent-hud.js'],
   });
   const result = await send();
   return result?.ok === true;
@@ -2680,6 +2698,11 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         return {jobs:status?.jobs||[],todos:status?.todos??null,serverNow:status?.serverNow??null,status};
       }
       case 'network:hud-status': return hudStatus(sender);
+      case 'network:hud-theme-get':
+        return hudTheme(sender,message.agentId);
+      case 'network:hud-theme-set':
+        if(!AgentNetworkTheme.valid(message.theme))throw Error('Invalid workspace theme');
+        return hudTheme(sender,message.agentId,message.theme);
       case 'network:hud-preferences-get':
         return hudPreferences(sender,message.agentId);
       case 'network:hud-preferences-set':
@@ -2826,7 +2849,15 @@ chrome.tabs.onUpdated.addListener((tabId,changes) => {
 });
 chrome.tabs.onActivated?.addListener(({tabId})=>uiHint(tabId,true));
 chrome.storage.onChanged?.addListener((changes,area)=>{
-  if(area!=='local'||!changes.agentsByChat)return;
+  if(area!=='local')return;
+  if(Object.hasOwn(changes,'workspaceTheme')){
+    // Invalidate only; recipients fetch the latest value. No storage contents
+    // or credentials cross the trusted-context boundary.
+    void chrome.tabs.query({url:'https://chatgpt.com/*'}).then(tabs=>{
+      for(const tab of tabs)void chrome.tabs.sendMessage(tab.id,{type:'network:theme-changed'}).catch(()=>{});
+    }).catch(()=>{});
+  }
+  if(!changes.agentsByChat)return;
   const before=changes.agentsByChat.oldValue||{},after=changes.agentsByChat.newValue||{};
   const keys=new Set([...Object.keys(before),...Object.keys(after)]);
   const changed=new Set([...keys].filter(key=>{

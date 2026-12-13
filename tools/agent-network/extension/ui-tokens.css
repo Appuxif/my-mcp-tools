@@ -1,6 +1,6 @@
 /* Shared extension theme. The HUD inherits from its isolated host. */
 :root,:host{
-  color-scheme:dark;
+  --ui-scheme:dark;color-scheme:var(--ui-scheme);
   --ui-bg:#111722;--ui-panel:#192332;--ui-raised:#223041;
   --ui-border:#38495d;--ui-text:#eaf1fa;--ui-muted:#a9bbce;
   --ui-accent:#78e0cb;--ui-accent-bg:#20544e;
@@ -8,7 +8,7 @@
   --ui-radius:10px;--ui-space:8px;--ui-font:system-ui,-apple-system,"Segoe UI",sans-serif;
 }
 :root[data-theme="light"],:host([data-theme="light"]){
-  color-scheme:light;
+  --ui-scheme:light;color-scheme:var(--ui-scheme);
   --ui-bg:#f5f7fa;--ui-panel:#fff;--ui-raised:#eaf0f6;
   --ui-border:#aab9c8;--ui-text:#172b3c;--ui-muted:#455a6f;
   --ui-accent:#176858;--ui-accent-bg:#d5eee6;
@@ -16,7 +16,7 @@
 }
 @media(prefers-color-scheme:light){
   :root[data-theme="system"],:host([data-theme="system"]){
-    color-scheme:light;
+    --ui-scheme:light;color-scheme:var(--ui-scheme);
     --ui-bg:#f5f7fa;--ui-panel:#fff;--ui-raised:#eaf0f6;
     --ui-border:#aab9c8;--ui-text:#172b3c;--ui-muted:#455a6f;
     --ui-accent:#176858;--ui-accent-bg:#d5eee6;

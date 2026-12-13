@@ -245,7 +245,7 @@ button:focus-visible { outline: 2px solid #58e1cf; outline-offset: 2px; }
 .todo-description summary{cursor:pointer;font-size:11px}
 
 /* V2 layout: pinned tabs, useful collapsed mode, and larger readable type. */
-:host{font:13px/1.45 var(--ui-font);color:var(--ui-text);color-scheme:inherit}
+:host{font:13px/1.45 var(--ui-font);color:var(--ui-text);color-scheme:var(--ui-scheme,dark)}
 .card{background:var(--ui-panel);border-color:var(--ui-border);backdrop-filter:none}
 .header,.footer,.signals,.message,.task{border-color:var(--ui-border)}
 .name{font-size:14px;color:var(--ui-text)}
@@ -299,3 +299,35 @@ button:focus-visible { outline: 2px solid #58e1cf; outline-offset: 2px; }
 .hud-chat-peer:hover,.hud-chat-peer[aria-current="true"],.hud-chat-message.outgoing{background:var(--ui-accent-bg);color:var(--ui-text);border-color:var(--ui-accent)}
 .hud-chat-subtitle,.hud-chat-peer small,.hud-chat-overline,.hud-chat-empty{color:var(--ui-muted)}
 .hud-chat-message,.hud-chat-message-body{color:var(--ui-text)}
+
+/* All modes and nested dialogs use the same theme, not ChatGPT's color scheme. */
+:host{color-scheme:var(--ui-scheme,dark)}
+.logo,.bubble{background:var(--ui-accent-bg);color:var(--ui-accent);border-color:var(--ui-accent)}
+.bubble-count{background:var(--ui-panel);color:var(--ui-warning);border-color:var(--ui-warning)}
+.dot{background:var(--ui-muted)}
+.dot.online{background:var(--ui-accent)}
+.dot.busy{background:var(--ui-warning)}
+.body:focus-visible,button:focus-visible{outline-color:var(--ui-accent)}
+.arrow{color:var(--ui-accent)}.message.in .arrow{color:var(--ui-info)}
+.chat-session-counts small,.todo-item.done .todo-title{color:var(--ui-muted)}
+.dashboard:hover{background:var(--ui-raised);color:var(--ui-accent)}
+.status-pill.warn,.status-pill.off{background:var(--ui-raised);border-color:var(--ui-border);color:var(--ui-muted)}
+.status-pill.warn{color:var(--ui-warning)}
+.status-pill[data-tone="success"]{color:var(--ui-accent)}
+.status-pill[data-tone="info"]{color:var(--ui-info)}
+.status-pill[data-tone="warning"]{color:var(--ui-warning)}
+.status-pill[data-tone="danger"]{color:var(--ui-danger)}
+.hud-chat-modal,.hud-chat-msg-body{color:var(--ui-text)}
+.hud-chat-msg-head{color:var(--ui-info)}
+.hud-chat-message.outgoing .hud-chat-msg-head{color:var(--ui-accent)}
+.hud-chat-msg-head time,.hud-chat-msg-status,.hud-chat-message.outgoing .hud-chat-msg-status{color:var(--ui-muted)}
+.hud-chat-close:hover{background:var(--ui-accent-bg);color:var(--ui-accent)}
+.hud-chat-sidebar,.hud-chat-thread-head,.jobs-section,.job-details{border-color:var(--ui-border)}
+.hud-chat-side-title{color:var(--ui-muted)}
+.hud-chat-peer:hover,.hud-chat-peer[aria-current="true"]{color:var(--ui-text)}
+.job-list,.todo-list,.job-step-summary,.job-running,.job-step-line.cancelled,.job-running.cancelled{color:var(--ui-muted)}
+.job-step-line,.job-running.running{color:var(--ui-info)}
+.job-step-line.failed,.job-step-line.timed_out,.job-step-line.lost,.job-running.failed,.job-running.timed_out,.job-running.lost{color:var(--ui-danger)}
+.job-running.succeeded{color:var(--ui-accent)}
+.job-card{border-left-color:var(--ui-accent)}
+input[type="checkbox"]{accent-color:var(--ui-accent)}
