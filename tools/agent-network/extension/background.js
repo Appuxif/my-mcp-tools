@@ -596,7 +596,7 @@ async function captureChatCount(tabId,key) {
       ? snapshot:null;
   } catch {return null;}
 }
-async function refreshChatCount(tabId,key) {
+async function refreshChatCount(tabId,key,{requireObservation=false}={}) {
   if(!chatCounts||!key)return null;
   const lockKey=key;
   const previous=chatCountLocks.get(lockKey)||Promise.resolve();
@@ -604,7 +604,10 @@ async function refreshChatCount(tabId,key) {
     const record=(await storage())[key];
     if(!record)return null;
     const snapshot=await captureChatCount(tabId,key);
-    if(!snapshot)return chatCounts.summary(record.chatSession);
+    // HUD reads may return the last persisted summary, but an observer
+    // acknowledgement requires a fresh, countable snapshot at the tail.
+    if(!snapshot?.ready || (snapshot.source==='virtualized' && snapshot.atTail!==true))
+      return requireObservation?null:chatCounts.summary(record.chatSession);
     const observed=chatCounts.observe(record.chatSession,snapshot);
     if(observed===(record.chatSession||null))return chatCounts.summary(observed);
     return updateRecords(records=>{
@@ -630,7 +633,7 @@ async function countChanged(message,sender) {
      chatKey(sender.url)!==key||chatKey(sender.tab.url)!==key)return {counted:false};
   const tab=await chrome.tabs.get(sender.tab.id).catch(()=>null);
   if(chatKey(tab?.url)!==key)return {counted:false};
-  const counted=!!(await refreshChatCount(sender.tab.id,key));
+  const counted=!!(await refreshChatCount(sender.tab.id,key,{requireObservation:true}));
   if(counted)uiHint(sender.tab.id);
   return {counted};
 }

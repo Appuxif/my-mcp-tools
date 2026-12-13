@@ -77,7 +77,7 @@ function networkHarness({
           case 'agent:chat-count-snapshot': {
             if(!countSupport)throw Error('Count unavailable');
             const t=tabs.get(tabId);
-            return {ok:true,url:t.url,ready:!!t.transcript?.length,entries:structuredClone(t.transcript||[])};
+            return {ok:true,url:t.url,ready:!!t.transcript?.length,entries:structuredClone(t.transcript||[]),...(t.virtualized?{source:'virtualized',atTail:t.atTail}:{}),...(t.countUnavailable?{ok:false}:{})};
           }
           case 'agent:probe':
             if(tabs.get(tabId)?.limitAlert)return {ok:true,state:'exhausted',url:tabs.get(tabId).url};
@@ -3180,4 +3180,24 @@ test('runtime migration lost reply is not retried or treated as a new identity',
   const list=await h.popupRequest(10,'network:available-agents');
   assert.equal(list.items[0].kind,'chatgpt');
   assert.equal(h.registrations,0);
+});
+
+
+test('count notification requires a usable fresh tail observation even with a persisted session',async()=>{
+  const h=networkHarness({countSupport:true,urls:[PLAIN],initialTranscripts:{10:oldTranscript}});
+  await h.start(10);
+  const t=h.tabs.get(10);
+  t.virtualized=true;t.atTail=false;t.transcript=newTranscript;
+  assert.equal((await h.countReport(10)).counted,false);
+  assert.equal((await h.popupRequest(10,'network:status')).chatSession.total,0);
+  t.atTail=true;t.countUnavailable=true;
+  assert.equal((await h.countReport(10)).counted,false);
+  assert.equal((await h.popupRequest(10,'network:status')).chatSession.total,0);
+  t.countUnavailable=false;t.transcript=[];
+  assert.equal((await h.countReport(10)).counted,false);
+  t.transcript=newTranscript;
+  assert.equal((await h.countReport(10)).counted,true);
+  assert.equal((await h.popupRequest(10,'network:status')).chatSession.total,2);
+  assert.equal((await h.countReport(10)).counted,true);
+  assert.equal((await h.popupRequest(10,'network:status')).chatSession.total,2);
 });

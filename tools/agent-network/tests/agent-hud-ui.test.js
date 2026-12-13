@@ -194,6 +194,7 @@ function createPage(registered=true, {delayInitialStatus=false,delayRestore=fals
       callbacks.pointerup({pointerId:2});
     },
     setUi(value){response.ui=value;},
+    setChatSession(value){response.chatSession=value;},
     setError(value){response.error=value;},
     async paletteKey(){callbacks['shadow:keydown']?.({key:'k',ctrlKey:true,preventDefault(){},stopPropagation(){}});await flush();},
     clickPeer(index){els.get('chat-peers').children[index].listeners.click();},
@@ -646,4 +647,22 @@ test('Jobs badge counts running parent jobs and executing steps; overview shows 
   assert.equal(page.els.get('current-job-section').hidden,true);
   assert.equal(card.children.length,0);
   assert.match(page.els.get('jobs').textContent,/Finished chain/);
+});
+
+
+test('visible HUD recovers missing baseline and renders updated message counts without reopening',async()=>{
+  const page=createPage();page.setChatSession(null);
+  await showHud(page);
+  assert.equal(page.els.get('chat-total-count').textContent,'—');
+  assert.match(page.els.get('chat-count-note').textContent,/Ожидание/);
+  const host=page.host;
+  page.setChatSession({user:0,assistant:0,total:0,startedAt:100,late:true});
+  await page.notify({type:'network:ui-invalidate'});await page.flush();
+  assert.equal(page.els.get('chat-total-count').textContent,'0');
+  page.setChatSession({user:1,assistant:2,total:3,startedAt:100,late:true});
+  await page.notify({type:'network:ui-invalidate'});await page.flush();
+  assert.equal(page.els.get('chat-user-count').textContent,'1');
+  assert.equal(page.els.get('chat-assistant-count').textContent,'2');
+  assert.equal(page.els.get('chat-total-count').textContent,'3');
+  assert.equal(page.host,host);
 });

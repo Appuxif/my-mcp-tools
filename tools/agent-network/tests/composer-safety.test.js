@@ -8,7 +8,7 @@ const code = fs.readFileSync(path.join(__dirname, '..', 'extension', 'content.js
 
 function chat({
   attached=false,fileSelected=false,attachAfterInsert=false,text='',
-  url='https://chatgpt.com/c/test',alertText='',alertVisible=true,alertAfterInsert='',chatEntries=[],virtualEntries=null,virtualTail=true,virtualLayout='rail',fastClock=false,buttonDisabled=false,clickClears=false,clickThrows=false,modernSubmit=false,outsideSubmit=false,insertTransform=value=>value,authorize=async()=>({ok:true,allowed:true})
+  url='https://chatgpt.com/c/test',alertText='',alertVisible=true,alertAfterInsert='',chatEntries=[],virtualEntries=null,virtualTail=true,virtualLayout='rail',fastClock=false,buttonDisabled=false,clickClears=false,clickThrows=false,modernSubmit=false,outsideSubmit=false,insertTransform=value=>value,authorize=async()=>({ok:true,allowed:true}), countReply=async()=>({ok:true,counted:true})
 }={}) {
   let listener, clicks=0,pagehide,clock=100000,busy=false;
   const docEvents={};
@@ -94,7 +94,7 @@ function chat({
       createRange(){return {selectNodeContents(){}};},
       execCommand(_command,_flag,value){if(attachAfterInsert) tray.childElementCount=1;if(alertAfterInsert)alert.textContent=alertAfterInsert;input.innerText=insertTransform(value);return true;},
     },
-    chrome:{runtime:{onMessage:{addListener(fn){listener=fn;}},sendMessage:msg=>{if(msg.type==='network:conversation-exhausted'){reports.push(msg);return Promise.resolve({ok:true,stopped:true});}if(msg.type==='network:chat-count-changed'){countReports.push(msg);return Promise.resolve({ok:true,counted:true});}return authorize(msg);}}},
+    chrome:{runtime:{onMessage:{addListener(fn){listener=fn;}},sendMessage:msg=>{if(msg.type==='network:conversation-exhausted'){reports.push(msg);return Promise.resolve({ok:true,stopped:true});}if(msg.type==='network:chat-count-changed'){countReports.push(msg);return countReply();}return authorize(msg);}}},
     MutationObserver:class {constructor(fn){observers.push(fn);}observe(){}},
     getSelection(){return selection;},
     HTMLTextAreaElement:class {},
@@ -114,7 +114,7 @@ function chat({
   return {
     run,clicks:()=>clicks,hide:()=>pagehide?.(),reports,
     changeAlert:value=>{alert.textContent=value;for(const fn of observers)fn();},
-    countReports,changeEntries:value=>{chatEntries=value;for(const fn of observers)fn();},
+    countReports,async tickCount(){for(const fn of timers.values())fn();await new Promise(resolve=>setImmediate(resolve));},changeEntries:value=>{chatEntries=value;for(const fn of observers)fn();},
     changeVirtual:(value,tail=true)=>{virtualEntries=value;virtualTail=tail;for(const fn of observers)fn();},
 
     changeText:value=>{input.innerText=value;},
@@ -646,4 +646,31 @@ test('stale retry cannot revoke a different wake and late authorization cannot b
   assert.equal((await late.run(pushMsg)).ok,false);
   assert.equal(late.clicks(),0);
   assert.equal((await late.run(forgetPush)).discarded,true);
+});
+
+
+test('unacknowledged tail metadata retries without a mutation; accepted metadata is deduplicated',async()=>{
+  let attempts=0;
+  const tail=[[accepted('u1'),assistant('a1')]];
+  const page=chat({virtualLayout:'current',virtualEntries:tail,fastClock:true,
+    countReply:async()=>({ok:true,counted:++attempts>=3})});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(page.countReports.length,1);
+  // Unrelated DOM mutations must not create a busy retry loop.
+  page.changeVirtual(tail,true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(page.countReports.length,1);
+  await page.tickCount();
+  assert.equal(page.countReports.length,2);
+  await page.tickCount();
+  assert.equal(page.countReports.length,3);
+  await page.tickCount();
+  assert.equal(page.countReports.length,3);
+  // Scrolling through historical turns must not initialize a counter.
+  page.changeVirtual([[accepted('old'),assistant('old-a')]],false);
+  await page.tickCount();
+  assert.equal(page.countReports.length,3);
+  page.changeVirtual([...tail,[accepted('u2'),assistant('a2')]],true);
+  await page.tickCount();
+  assert.equal(page.countReports.length,4);
 });

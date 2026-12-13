@@ -158,28 +158,32 @@
   // Send only a notification; the worker requests a fresh snapshot, validates
   // the conversation, and serializes persistence with binding operations.
   if(typeof MutationObserver!=='undefined') {
-    let countTimer=null,lastSignature=null,notifying=false;
-    const notify=async()=>{
-      countTimer=null;
+    let countTimer=null,lastSignature=null,lastAttempt=null,notifying=false;
+    const notify=async(retry=false)=>{
       if(notifying)return;
       const snap=chatCountSnapshot();
-      if(!snap.ready)return;
-      const signature=JSON.stringify([snap.url,snap.atTail,snap.entries]);
-      if(signature===lastSignature)return;
+      if(!snap.ready || (snap.source==='virtualized' && !snap.atTail))return;
+      const signature=JSON.stringify([snap.url,snap.source,snap.atTail,snap.entries]);
+      if(signature===lastSignature || (!retry && signature===lastAttempt))return;
+      lastAttempt=signature;
       notifying=true;
       try {
         const result=await chrome.runtime.sendMessage({type:'network:chat-count-changed',url:snap.url});
-        if(result?.ok)lastSignature=signature;
+        // A successful RPC is not proof that a baseline or observation was
+        // persisted. Retry unchanged metadata on the periodic fallback,
+        // rather than on every unrelated DOM mutation.
+        if(result?.ok && result.counted===true)lastSignature=signature;
       } catch {} finally {notifying=false;}
     };
     const observer=new MutationObserver(()=>{
-      if(countTimer===null)countTimer=setTimeout(()=>void notify(),350);
+      if(countTimer===null)countTimer=setTimeout(()=>{countTimer=null;void notify();},350);
     });
     observer.observe(document.documentElement,{subtree:true,childList:true,
       attributes:true,attributeFilter:['data-message-id','data-message-author-role','data-testid',
-        'data-accepted-prompt-id','data-chatgpt-search-message-ids','data-virtualized-turn','data-turn-key']});
+        'data-accepted-prompt-id','data-chatgpt-search-message-ids','data-chatgpt-assistant-response',
+        'data-virtualized-turn','data-turn-key','data-rail-chat-transcript','data-chatgpt-conversation-selection-target']});
     // Periodic fallback for a temporarily suspended worker, or missed mutations.
-    setInterval(()=>void notify(),5000);
+    setInterval(()=>void notify(true),5000);
     void notify();
   }
 
