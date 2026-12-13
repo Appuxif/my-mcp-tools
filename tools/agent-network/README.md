@@ -102,10 +102,9 @@ literal hostnames, **not** URLs or wildcards) in the server environment.
 This does not grant remote admin access or replace authentication/TLS.
 Untrusted hosts receive HTTP 400 and cannot access registration endpoints.
 
-Native MCP exposes **14 agent tools**: the existing 8 messaging,
-status and context tools plus 6 temporary Notes tools
+Native MCP exposes **33 core agent tools**, including seven temporary Notes tools
 (`create_note`, `add_to_note`, `update_subnote`, `remove_from_note`,
-`finalize_note`, and `read_note`). **No MCP agent creation tool exists.**
+`finalize_note`, `read_note`, and `list_notes`). **No MCP agent creation tool exists.**
 An administrator provisions an agent and securely supplies its `agent_id`
 and secret `token` to the client. Agents cannot create alternate
 identities or alter teams. `get_messages` is non-destructive and optional
@@ -130,6 +129,16 @@ not messages and do not require a special code-review workflow on the server.
    sends a notification or triggers PUSH wake. The recipient extracts the
    ID from the message text and calls `read_note` with its own credentials.
    Note reads are non-destructive; message ACKs are independent.
+
+To resume interrupted work, call `list_notes(agent_id, token, status="draft")`.
+The list contains only the caller's live Notes: ID, title, status, creation,
+finalization and expiry timestamps, and subnote count (no descriptions).
+Omit `status` to see both states, or use `"finalized"`. Pages contain 1–50
+items (default 20), newest first with Note ID as tie-breaker; use `next_before`
+as `before` while `has_more` is true. If a cursor expires, restart at the first
+page. Recover the selected content with `read_note`, resume editing a draft,
+and call `finalize_note` when ready. Finalized handoffs remain immutable.
+The local CLI supports `list-notes --status draft` using the existing identity.
 
 TTL is **48 hours after original creation** for both drafts and finalized
 Notes; reading or finalizing never extends it. Expired Notes are unavailable
@@ -159,7 +168,7 @@ authentication, same-origin checks, and no-store headers:
 
 These are **administrator-only** views across all teams, including private
 drafts. They are **not** exposed through agent-scoped MCP; ordinary agents
-still cannot discover Notes or read another agent's draft. Reading the
+can list only their own Notes and cannot discover peers' Notes or read another agent's draft. Reading the
 Dashboard endpoints does not affect presence, acknowledge messages, change
 the Notes, or emit any wake notifications. Untrusted Note text is displayed
 as text, never executed as HTML.
@@ -792,7 +801,7 @@ check Dashboard before retrying. Cancellation is asynchronous.
 
 ### Full agent operations through CLI
 
-The same 32 core operations registered with MCP are available through
+The same 33 core operations registered with MCP are available through
 the local Basic-authenticated endpoints:
 
 - `GET /api/v1/cli/tools`

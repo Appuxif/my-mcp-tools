@@ -142,7 +142,7 @@ class AgentProvisioningTests(unittest.TestCase):
             "list_scheduled_messages","cancel_scheduled_message",
             "update_task","heartbeat","save_context","read_context","read_instructions",
             "create_note","add_to_note","update_subnote",
-            "remove_from_note","finalize_note","read_note",
+            "remove_from_note","finalize_note","read_note","list_notes",
             "list_conversations","get_conversation","create_conversation","invite_members",
             "leave_conversation","get_conversation_history","send_conversation_message",
             "add_todo","list_todos","update_todo","complete_todo","remove_todo",

@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from agent_network.server import Config, create_app
 from agent_network.store import (
-    MAX_NOTE_BYTES, MAX_SUBNOTES, NOTE_TTL_SECONDS, Store,
+    MAX_NOTE_BYTES, MAX_SUBNOTES, NOTE_TTL_SECONDS, Store, InvalidAgentToken,
 )
 
 
@@ -34,6 +34,45 @@ class NoteStoreTests(unittest.TestCase):
     def tearDown(self):
         self.store.close()
         self.tmp.cleanup()
+
+    def test_list_notes_owner_scope_status_pagination_and_expiry(self):
+        ids = [self.store.create_note(*self.auth, f"Own {i}", "private body")["note_id"] for i in range(4)]
+        self.store.add_to_note(*self.auth, ids[2], "Finding", "private child")
+        self.store.finalize_note(*self.auth, ids[2])
+        foreign = self.store.create_note(*self.peer_auth, "Foreign", "private")["note_id"]
+        self.store.finalize_note(*self.peer_auth, foreign)
+        with self.store.lock, self.store.db:
+            stamp = time.time()
+            self.store.db.execute("UPDATE notes SET created_at=? WHERE author_id=?", (stamp, self.a))
+            self.store.db.execute("UPDATE notes SET created_at=? WHERE note_id=?", (stamp-NOTE_TTL_SECONDS-1, ids[0]))
+        expected = sorted(ids[1:], reverse=True)
+        first = self.store.list_notes(*self.auth, limit=2)
+        self.assertEqual([n["note_id"] for n in first["items"]], expected[:2])
+        self.assertTrue(first["has_more"])
+        second = self.store.list_notes(*self.auth, limit=2, before=first["next_before"])
+        self.assertEqual([n["note_id"] for n in second["items"]], expected[2:])
+        self.assertFalse(second["has_more"])
+        self.assertIsNone(second["next_before"])
+        final = self.store.list_notes(*self.auth, status="finalized")["items"]
+        self.assertEqual(len(final), 1)
+        self.assertEqual(final[0]["note_id"], ids[2])
+        self.assertEqual(final[0]["subnote_count"], 1)
+        self.assertEqual(final[0]["expires_at"], stamp+NOTE_TTL_SECONDS)
+        self.assertEqual(set(final[0]), {"note_id", "title", "status", "created_at", "finalized_at", "expires_at", "subnote_count"})
+        self.assertEqual(len(self.store.list_notes(*self.auth, status="draft")["items"]), 2)
+        self.assertEqual(self.store.list_notes(*self.outsider_auth)["items"], [])
+        self.assertEqual([n["note_id"] for n in self.store.list_notes(*self.peer_auth)["items"]], [foreign])
+        for bad in (foreign, ids[0], "missing"):
+            with self.assertRaisesRegex(ValueError, "Invalid Notes cursor"):
+                self.store.list_notes(*self.auth, before=bad)
+        for limit in (0, 51, True):
+            with self.assertRaises(ValueError):
+                self.store.list_notes(*self.auth, limit=limit)
+        with self.assertRaises(ValueError):
+            self.store.list_notes(*self.auth, status="unknown")
+        with self.assertRaises(InvalidAgentToken):
+            self.store.list_notes(self.a, self.developer["token"])
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM messages").fetchone()[0], 0)
 
     def test_draft_edit_finalize_and_explicit_send_only(self):
         created = self.store.create_note(*self.auth, "Review", "Commit 123")
@@ -222,11 +261,11 @@ class NotesMcpTests(unittest.TestCase):
                     "clientInfo": {"name": "notes-test", "version": "1"},
                 }, 1)
                 schemas = rpc("tools/list", {}, 2)["tools"]
-                self.assertEqual(len(schemas), 32)
+                self.assertEqual(len(schemas), 33)
                 names = {tool["name"] for tool in schemas}
                 self.assertTrue({
                     "create_note", "add_to_note", "remove_from_note",
-                    "update_subnote", "finalize_note", "read_note",
+                    "update_subnote", "finalize_note", "read_note", "list_notes",
                 }.issubset(names))
 
                 def tool(name, credentials, seq, **kwargs):
@@ -243,6 +282,9 @@ class NotesMcpTests(unittest.TestCase):
                 note = tool("create_note", auth, 3,
                             title="Review", description="All findings")
                 nid = note["note_id"]
+                listed = tool("list_notes", auth, 30, status="draft")
+                self.assertEqual(listed["items"][0]["note_id"], nid)
+                self.assertEqual(tool("list_notes", target, 31)["items"], [])
                 sub = tool("add_to_note", auth, 4,
                            note_id=nid, title="P1", description="Fix this")
                 tool("update_subnote", auth, 5, note_id=nid,

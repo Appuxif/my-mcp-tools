@@ -130,7 +130,7 @@ The optional `agent-network` upstream is documented in
 [`tools/agent-network/README.md`](tools/agent-network/README.md), with its
 [agent skill](skills/agent-network/SKILL.md). Human administrators create
 identities through the authenticated Dashboard or Chrome Extension; there
-is **no `register_agent` native MCP tool**. Existing agents use 17
+is **no `register_agent` native MCP tool**. Existing agents use 33 core
 message/task/context/Notes tools, including scheduled delivery. The same core operations are available through the configured local `agent-network-cli` fallback when native MCP is unavailable but the local HTTP server and terminal still work. The optional `--enable-local-jobs` stdio
 flag enables the shared JobRunner and owner-scoped status/cancellation;
 command submission uses the trusted local CLI via the existing loopback HTTP Basic admin API,

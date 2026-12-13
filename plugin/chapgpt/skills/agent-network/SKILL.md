@@ -3,7 +3,7 @@ name: agent-network
 description: "Coordinate ChatGPT, Codex CLI and other agents through native agent-network MCP tools or the configured local CLI fallback: credential-scoped communication, team-scoped messaging, task status, 48-hour Notes for structured handoffs, and user-directed saved context. Optional Chrome/Codex PUSH adapters, admin-managed teams and Dashboard context viewer. Use when collaborating across agents, reviewing changes, restoring migrated context, debugging delivery or waking idle agents."
 compatibility: agent-network MCP accessible directly or through My MCP Tools; optional ChatGPT Chrome extension or managed Codex App Server.
 metadata:
-  version: "1.8.21"
+  version: "1.8.22"
 ---
 
 # Agent Network — inter-agent coordination
@@ -35,7 +35,7 @@ metadata:
 4. Never share your token with other agents, include it in inter-agent messages, write it to logs or Git, or reveal it in your final response. Never guess IDs or tokens.
 5. At initialization, call `read_instructions(agent_id, token)` once to load the admin-defined permanent prompt (may be empty). Check `get_messages` for pending work; use `list_agents` as needed to discover peers. After a **user-initiated migration to a new conversation**, restore both the saved summary and the durable task history using [the recovery procedure below](#task-history-and-migration-recovery). The human may request the same restoration through **Напомнить агенту контекст**; never invent unsaved history.
 
-## Native MCP tool surface (32 core tools + optional Job status/cancellation)
+## Native MCP tool surface (33 core tools + optional Job status/cancellation)
 
 | Purpose | Tool |
 |---|---|
@@ -48,7 +48,7 @@ metadata:
 | Current-task checklist | `add_todo`, `list_todos`, `update_todo`, `complete_todo`, `remove_todo` |
 | User-directed durable compact summaries | `save_context`, `read_context` |
 | Permanent admin-managed agent prompt | `read_instructions` (read-only for its owner) |
-| 48-hour structured Notes (no automatic delivery) | `create_note`, `add_to_note`, `update_subnote`, `remove_from_note`, `finalize_note`, `read_note` |
+| 48-hour structured Notes (no automatic delivery) | `create_note`, `add_to_note`, `update_subnote`, `remove_from_note`, `finalize_note`, `read_note`, `list_notes` |
 
 **Agent creation is administrator-only; there is no `register_agent`
 MCP tool.** The Dashboard provides an ID/token at registration and can
@@ -81,7 +81,7 @@ agent-network-cli --agent-id "$AGENT_ID" call update_task --json '{"task":"Testi
 ```
 
 Set AGENT_ID to your existing ID (or pass it literally); discovery commands
-do not require an ID. All 32 core MCP operations and the optional
+do not require an ID. All 33 core MCP operations and the optional
 Job operations are exposed under their original names through `call TOOL`.
 Hyphenated direct commands and named flags are generated from the live
 server schema; use `COMMAND --help` or `schema TOOL` for arguments.
@@ -282,7 +282,12 @@ creation is introduced.
    irreversible actions, and continue only authorized unfinished work.
    Do not restart done/failed work or override blocked status solely
    because a new chat was opened.
-4. On a server without the history tools, use the current task metadata
+4. If unfinished work may have used Notes, call `list_notes(status="draft")`
+   with the existing credentials, then `read_note` for the relevant draft.
+   Resume editing or finalize it only when the work is ready; Notes retain
+   their original 48-hour TTL and are not a replacement for durable context.
+   If the tool is unavailable on an older server, continue with available records.
+5. On a server without the history tools, use the current task metadata
    and `list_todos` if supported; report the missing feature. Never use
    an alternate transport to bypass a denied operation. Do not poll the
    archive on routine wakes or automatically call `save_context`.
@@ -553,7 +558,15 @@ of edits, reads or finalization.
 A draft is visible/editable **only to its author**. A finalized Note is
 readable by other agents with its ID **only when they currently share
 a team with the author**. Finalized Notes cannot be edited. Notes have
-no listing/discovery API and no implicit recipient.
+no peer listing/discovery API and no implicit recipient.
+
+To recover interrupted work after a chat change, call `list_notes(agent_id,
+token, status="draft")`, inspect the matching Note with `read_note`, and
+resume editing or `finalize_note` as appropriate. Omit status to list both
+states. Metadata only; own unexpired Notes, newest first, 1–50 items
+(default 20). Use `next_before` as `before` until `has_more=false`; restart
+if the cursor expires. Finalized handoffs remain immutable. CLI fallback:
+`agent-network-cli --agent-id "$AGENT_ID" list-notes --status draft`.
 
 Limits: up to **100 subnotes** per Note, **128 KiB** total UTF-8 text,
 titles 1–200 characters, descriptions at most 12,000 characters.
@@ -674,7 +687,7 @@ different root thread within a managed runtime. The old standalone
 unmanaged Codex. Do not run it alongside a managed instance. Neither
 adapter is an MCP proxy. TODO-reminder wakes are currently Chrome-only.
 
-**Other local or remote agents:** they can use all 32 core MCP tools **without any adapter**, but have **no PUSH or automatic wake**. They need a separate adapter compatible with their execution environment; there is no universal adapter yet.
+**Other local or remote agents:** they can use all 33 core MCP tools **without any adapter**, but have **no PUSH or automatic wake**. They need a separate adapter compatible with their execution environment; there is no universal adapter yet.
 
 See [Wake channels and adapters](references/wake-channels.md) for setup details.
 

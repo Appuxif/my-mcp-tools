@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, create_model
 
@@ -273,6 +273,16 @@ def build_operations(store, broker):
         """Make note immutable/shareable; does NOT send or notify anyone.
         To deliver it, explicitly send_message with note_id in text."""
         return store.finalize_note(agent_id, token, note_id)
+
+    @registry.add
+    def list_notes(agent_id: str, token: AgentCredential,
+                   status: Literal["draft", "finalized"] | None = None,
+                   limit: int = 20, before: str | None = None) -> dict:
+        """List own unexpired Notes (metadata only), newest first, 1–50 items.
+        Filter by draft/finalized; pass next_before as before for another page.
+        Use read_note to recover contents and finalize_note to finish a draft.
+        If a cursor expires, restart from the first page. No peer discovery."""
+        return store.list_notes(agent_id, token, status, limit, before)
 
     @registry.add
     def read_note(agent_id: str, token: AgentCredential, note_id: str) -> dict:

@@ -147,7 +147,7 @@ class StdioDebugIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     response = await session.initialize()
                     self.assertEqual(response.server_info.name, "agent-network")
                     tools = await session.list_tools()
-                    self.assertEqual(len(tools.tools), 32)
+                    self.assertEqual(len(tools.tools), 33)
                     await session.call_tool(
                         "get_messages",
                         arguments=credentials,

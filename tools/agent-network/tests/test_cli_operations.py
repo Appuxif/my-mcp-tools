@@ -27,7 +27,7 @@ CORE = {
     "list_scheduled_messages", "cancel_scheduled_message", "update_task",
     "heartbeat", "save_context", "read_context", "read_instructions",
     "create_note", "add_to_note", "update_subnote", "remove_from_note",
-    "finalize_note", "read_note",
+    "finalize_note", "read_note", "list_notes",
     "list_conversations", "get_conversation", "create_conversation", "invite_members",
     "leave_conversation", "get_conversation_history", "send_conversation_message",
     "add_todo", "list_todos", "update_todo", "complete_todo", "remove_todo",
@@ -124,7 +124,11 @@ class CliHttpTests(unittest.TestCase):
         note=self.call("create_note",{"title":"Draft","description":"private"}).json()["note_id"]
         self.assertEqual(self.call("read_note",{"note_id":note},agent=self.bid).status_code,400)
         self.assertEqual(self.call("finalize_note",{"note_id":note},agent=self.bid).status_code,400)
+        self.assertEqual(self.call("list_notes",{"status":"draft"}).json()["items"][0]["note_id"],note)
+        self.assertEqual(self.call("list_notes",agent=self.bid).json()["items"],[])
+        self.assertEqual(self.call("list_notes",{"before":note},agent=self.bid).status_code,400)
         self.assertEqual(self.call("finalize_note",{"note_id":note}).status_code,200)
+        self.assertEqual(self.call("list_notes",{"status":"finalized"}).json()["items"][0]["note_id"],note)
         self.assertEqual(self.call("read_note",{"note_id":note},agent=self.bid).status_code,200)
         self.assertEqual(self.call("read_note",{"note_id":note},agent=self.cid).status_code,400)
         self.assertEqual(self.call("save_context",{"context":"private summary"}).status_code,200)
@@ -243,7 +247,7 @@ class CliProcessTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual({t["name"] for t in catalog["tools"]},CORE|JOBS)
                         self.assertEqual({t.name for t in (await session.list_tools()).tools},CORE|{"get_job","cancel_job"})
                         self.assertEqual((await cli("schema","send-message",agent=None))["name"],"send_message")
-                        self.assertEqual(await cli("doctor",agent=None),{"ok":True,"port":port,"tools":36,"jobs_enabled":True})
+                        self.assertEqual(await cli("doctor",agent=None),{"ok":True,"port":port,"tools":37,"jobs_enabled":True})
                         self.assertEqual({x["name"] for x in await cli("list-agents")},{"local-dev","native-review"})
                         self.assertEqual(await cli("heartbeat"),{"ok":True})
                         self.assertEqual((await cli("update-task","--task","CLI work","--status","working"))["task_status"],"working")
@@ -297,7 +301,9 @@ class CliProcessTests(unittest.IsolatedAsyncioTestCase):
                         extra=(await cli("add-to-note","--note-id",note,"--title","Remove me","--description","temporary"))["subnote_id"]
                         await cli("remove-from-note","--note-id",note,"--subnote-id",extra)
                         self.assertEqual((await cli("read-note","--note-id",note))["subnotes"][0]["description"],"resolved")
+                        self.assertEqual((await cli("list-notes","--status","draft"))["items"][0]["note_id"],note)
                         await cli("finalize-note","--note-id",note)
+                        self.assertEqual((await native("list_notes",agent=a,status="finalized"))["items"][0]["note_id"],note)
                         self.assertEqual((await native("read_note",note_id=note))["status"],"finalized")
                         self.assertEqual(await cli("get-messages"),[])  # Notes do not notify.
 

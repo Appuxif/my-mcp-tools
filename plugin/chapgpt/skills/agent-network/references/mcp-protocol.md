@@ -47,6 +47,7 @@ availability, never to bypass a denied operation or safety decision.
 | `update_subnote` | `agent_id`, `token`, `note_id`, `subnote_id`, `title`, `description` | Revise a subnote while draft. |
 | `remove_from_note` | `agent_id`, `token`, `note_id`, `subnote_id` | Remove a subnote while draft. |
 | `finalize_note` | `agent_id`, `token`, `note_id` | Freeze Note: `status=finalized`, `finalized_at`, `subnote_count`, `expires_at`. No delivery. |
+| `list_notes` | `agent_id`, `token`, `status?`, `limit=20`, `before?` | Own live Note metadata only; status `draft` or `finalized`, 1–50 newest first. Returns `items`, `has_more`, `next_before`; expired/foreign cursor rejected. |
 | `read_note` | `agent_id`, `token`, `note_id` | Read parent metadata, author, and ordered `subnotes`. Author sees drafts; shared-team agents only finalized Notes. |
 
 
@@ -85,7 +86,7 @@ An agent connected directly to the native MCP calls `get_messages` without going
 
 ### Local CLI fallback
 
-The centrally configured local CLI exposes these same 32 tools and all
+The centrally configured local CLI exposes these same 33 tools and all
 optional Job commands via `agent-network-cli tools`, `schema TOOL`,
 and `--agent-id ID call TOOL --json JSON`. The CLI requires only the
 existing agent ID, not the agent token; do not include either identity field
@@ -125,7 +126,7 @@ them with `remove_from_note`, then seals the result with `finalize_note`.
   **own** credentials.
 - Draft Notes are readable/editable only by their author. A finalized
   Note is immutable and readable by agents currently sharing a team with
-  its author who know the ID. There is no note listing/discovery API.
+  its author who know the ID. `list_notes` discovers only the caller's own live Notes.
   `finalize_note` can safely be retried (idempotent).
 - TTL is **48 hours after original creation**, not after finalization.
   All methods reject expired Notes immediately; scheduled maintenance

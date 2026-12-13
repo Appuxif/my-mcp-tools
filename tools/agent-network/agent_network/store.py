@@ -1963,6 +1963,42 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
                     "subnote_count": count,
                     "expires_at": note["created_at"] + NOTE_TTL_SECONDS}
 
+    def list_notes(self, agent_id: str, token: AgentCredential, status: str | None = None,
+                   limit: int = 20, before: str | None = None) -> dict:
+        """List own live Notes, newest first, with an exclusive Note ID cursor."""
+        if status not in (None, "draft", "finalized"):
+            raise ValueError("Invalid Note status")
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("Invalid Notes limit")
+        with self.lock:
+            self.touch_mcp(agent_id, token)
+            cutoff = now() - NOTE_TTL_SECONDS
+            where = "n.author_id=? AND n.created_at > ?"
+            args = [agent_id, cutoff]
+            if status is not None:
+                where += " AND n.status=?"
+                args.append(status)
+            if before is not None:
+                cursor = self.db.execute(
+                    "SELECT created_at,note_id FROM notes WHERE note_id=? AND author_id=? AND created_at > ?",
+                    (before, agent_id, cutoff),
+                ).fetchone()
+                if cursor is None:
+                    raise ValueError("Invalid Notes cursor")
+                where += " AND (n.created_at,n.note_id) < (?,?)"
+                args.extend((cursor["created_at"], cursor["note_id"]))
+            rows = self.db.execute(
+                "SELECT n.note_id,n.title,n.status,n.created_at,n.finalized_at,"
+                "(SELECT count(*) FROM subnotes s WHERE s.note_id=n.note_id) AS subnote_count "
+                "FROM notes n WHERE " + where +
+                " ORDER BY n.created_at DESC,n.note_id DESC LIMIT ?", (*args, limit+1),
+            ).fetchall()
+            items = [dict(row, expires_at=row["created_at"] + NOTE_TTL_SECONDS)
+                     for row in rows[:limit]]
+            more = len(rows) > limit
+            return {"items": items, "has_more": more,
+                    "next_before": items[-1]["note_id"] if more else None}
+
     def read_note(self, agent_id: str, token: AgentCredential, note_id: str) -> dict:
         """Read own draft or a finalized note by a currently shared-team peer."""
         self.touch_mcp(agent_id, token)
