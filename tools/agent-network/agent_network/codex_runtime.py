@@ -293,6 +293,11 @@ def developer_instruction(base, skill=SKILL, *, mcp_name="agent-network"):
         "If either variable is missing or authentication fails, report the problem "
         "and stop Agent Network operations; never fall back to another identity. "
         "Keep the credentials private. "
+        "Use native Codex tools for local code access, file edits, terminal commands, "
+        "Git, and tests. Do not use MyMCP for these operations or to bypass native "
+        "sandbox or approval restrictions. Use the configured Agent Network MCP "
+        "for agent coordination; reserve other MCP tools for capabilities not "
+        "provided by native Codex tools. "
         "Load the skill at initialization and on relevant wake events."
     )
     if base is not None and not isinstance(base, str):
