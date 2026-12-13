@@ -263,6 +263,15 @@ class Relay:
     async def error(self, ident, message):
         await self.send_front(json.dumps({"id": ident, "error": {"code": -32000, "message": message}}))
 
+    async def forward(self, raw):
+        # Closing a WebSocket doesn't discard its already buffered frames.
+        # This fence must be immediately before every new upstream send,
+        # including requests whose validation awaited an RPC and native
+        # approval responses. In-flight sends cannot be recalled.
+        if self.proxy.stop.is_set():
+            raise CodexRPCError("Managed session is stopping")
+        await self.back.send(raw)
+
     async def exchange(self, msg):
         ident = msg["id"]
         if ident in self.pending:
@@ -270,7 +279,7 @@ class Relay:
         future = asyncio.get_running_loop().create_future()
         self.pending[ident] = Pending(msg["method"], future=future)
         try:
-            await self.back.send(json.dumps(msg))
+            await self.forward(json.dumps(msg))
             return await future
         finally:
             self.pending.pop(ident, None)
@@ -296,6 +305,8 @@ class Relay:
             return
         attempted = False
         async with self.session.turn_lock:
+            if self.proxy.stop.is_set():
+                return
             self.session.set_switching(True)
             try:
                 async with asyncio.timeout(SWITCH_TIMEOUT):
@@ -351,6 +362,8 @@ class Relay:
 
     async def client(self):
         async for raw in self.front:
+            if self.proxy.stop.is_set():
+                return
             msg = json.loads(raw)
             if not isinstance(msg, dict):
                 raise ValueError("Invalid TUI frame")
@@ -358,14 +371,14 @@ class Relay:
             ident = msg.get("id")
             if not isinstance(method, str):
                 # Native approval/user-input responses pass through unchanged.
-                await self.back.send(raw)
+                await self.forward(raw)
                 continue
             if not is_id(ident):
                 # Only protocol notifications, not request-shaped thread/turn
                 # mutations with a missing ID, can bypass the request guard.
                 if method.startswith(("thread/", "turn/")):
                     raise ValueError("Thread request requires an ID")
-                await self.back.send(raw)
+                await self.forward(raw)
                 continue
             params = msg.get("params") or {}
             if not isinstance(params, dict) or ident in self.pending or len(self.pending) >= MAX_PENDING:
@@ -374,6 +387,8 @@ class Relay:
                 if root_start(params):
                     msg["params"] = params
                     await self.switch(msg)
+                    if self.proxy.stop.is_set():
+                        return
                     continue
                 if not title_start(params):
                     await self.error(ident, "Unsupported thread creation in managed Codex; use /new.")
@@ -404,7 +419,7 @@ class Relay:
                     msg["params"] = params
                     raw = json.dumps(msg)
             self.pending[ident] = Pending(method, params.get("threadId"))
-            await self.back.send(raw)
+            await self.forward(raw)
 
     async def server(self):
         async for raw in self.back:

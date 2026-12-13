@@ -11,6 +11,9 @@ from unittest.mock import AsyncMock, patch
 import uuid
 
 from fastapi.testclient import TestClient
+from websockets.asyncio.client import unix_connect
+from websockets.asyncio.server import unix_serve
+from websockets.exceptions import ConnectionClosed
 
 from agent_network.codex_proxy import (
     TuiProxy, Relay, Pending, SwitchRejected, root_start, title_start, RECOVERY_PROMPT,
@@ -404,3 +407,98 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
         self.relay.back=FakeSocket([msg])
         await self.relay.server()
         self.assertEqual(self.front.sent,[msg])
+
+
+    async def test_real_websocket_buffered_turn_cannot_escape_failed_switch(self):
+        # Real WebSocket front, synthetic App Server. Queue the old-root
+        # turn before the ambiguous CAS, then let Relay.run close normally.
+        queued = asyncio.Event()
+        finished = asyncio.Event()
+        responses = asyncio.Queue()
+        forwarded = []
+
+        class Backend:
+            def __aiter__(inner):
+                return inner
+
+            async def __anext__(inner):
+                return await responses.get()
+
+            async def send(inner, raw):
+                msg = json.loads(raw)
+                forwarded.append(msg)
+                if msg.get("method") == "thread/start":
+                    await queued.wait()
+                    await responses.put(json.dumps(self.new_response))
+
+        async def handle(front):
+            relay = Relay(self.proxy, front, Backend())
+            relay.root_attached = True
+            try:
+                await relay.run()
+            except (ConnectionClosed, CodexRPCError):
+                pass
+            finally:
+                finished.set()
+
+        socket_path = str(self.home / "relay.sock")
+        with patch("agent_network.codex_proxy.switch_binding", side_effect=OSError("lost CAS reply")) as commit:
+            async with unix_serve(handle, socket_path, close_timeout=1):
+                async with unix_connect(socket_path, uri="ws://localhost", proxy=None, close_timeout=1) as client:
+                    await client.send(json.dumps(self.switch_msg))
+                    await client.send(json.dumps({"id": 2, "method": "turn/start",
+                                                  "params": {"threadId": self.old}}))
+                    queued.set()
+                    with self.assertRaises(ConnectionClosed) as closed:
+                        await asyncio.wait_for(client.recv(), 5)
+                    self.assertEqual(closed.exception.rcvd.code, 1011)
+                    await asyncio.wait_for(finished.wait(), 5)
+            commit.assert_called_once()
+        self.assertTrue(self.stop.is_set())
+        self.assertEqual([m["method"] for m in forwarded], ["thread/start"])
+        self.assertEqual(self.session.thread_id, self.old)
+
+    async def test_stop_while_awaiting_descendant_check_cannot_forward(self):
+        async def stopping(tid):
+            self.stop.set()
+            return True
+
+        self.proxy.descendant = stopping
+        self.relay.front = FakeSocket([
+            {"id": 1, "method": "turn/start", "params": {"threadId": self.child}},
+            {"id": 2, "method": "turn/start", "params": {"threadId": self.old}},
+        ])
+        try:
+            await self.relay.client()
+        except CodexRPCError:
+            pass
+        self.assertEqual(self.back.sent, [])
+
+    async def test_stopped_runtime_does_not_drain_approval_or_notification(self):
+        self.stop.set()
+        self.relay.front = FakeSocket([
+            {"id": "approval", "result": {"decision": "accept"}},
+            {"method": "initialized"},
+            {"id": 2, "method": "turn/start", "params": {"threadId": self.old}},
+        ])
+        try:
+            await self.relay.client()
+        except CodexRPCError:
+            pass
+        self.assertEqual(self.back.sent, [])
+
+    async def test_stop_while_refreshing_recovery_cannot_forward(self):
+        self.proxy.recovering = self.old
+        async def stopping():
+            self.stop.set()
+            return "idle"
+
+        self.session.refresh = stopping
+        self.relay.front = FakeSocket([
+            {"id": 1, "method": "turn/start", "params": {"threadId": self.old}},
+        ])
+        try:
+            await self.relay.client()
+        except CodexRPCError:
+            pass
+        self.assertEqual(self.back.sent, [])
