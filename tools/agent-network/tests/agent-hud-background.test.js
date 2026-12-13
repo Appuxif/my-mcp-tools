@@ -340,3 +340,47 @@ test('HUD theme bridge reads/writes only workspaceTheme and validates sender and
   assert.equal(Object.hasOwn(bg.data['agentNetworkHud:agent-A'],'theme'),false);
   assert.equal(JSON.stringify(await get()).includes('FIXTURE_ADMIN_SECRET'),false);
 });
+
+
+test('HUD visibility opt-in restores only the original bound chat, agent and server',async()=>{
+  const bg=createWorker();
+  const sender={tab:{id:10,url:chatA},frameId:0,url:chatA};
+  const other={tab:{id:20,url:chatB},frameId:0,url:chatB};
+  const restore=who=>bg.request({type:'network:hud-restore'},who);
+  const save=(visible,who=sender,agentId='agent-A')=>bg.request({type:'network:hud-visibility-set',agentId,visible},who);
+  assert.equal((await restore(sender)).visible,false);
+  assert.equal((await save(true)).ok,true);
+  const result=await restore(sender);
+  assert.equal(result.visible,true);
+  assert.equal(result.agentId,'agent-A');
+  assert.equal(result.chatUrl,chatA);
+  assert.equal(JSON.stringify(result).includes('SECRET'),false);
+  assert.equal((await restore(other)).visible,false);
+  assert.equal((await restore({...sender,frameId:1})).visible,false);
+  assert.equal((await save(true,other)).ok,false);
+  assert.equal((await save('true')).ok,false);
+  assert.equal((await save(false)).ok,true);
+  assert.equal((await restore(sender)).visible,false);
+  await save(true);
+  bg.data.agentsByChat[chatA].server='https://example.test';
+  assert.equal((await restore(sender)).visible,false);
+  bg.data.agentsByChat[chatA].server='http://127.0.0.1:8787';
+  bg.pages[10].url=chatB;
+  assert.equal((await restore(sender)).visible,false);
+  bg.pages[10].url=chatA;
+  delete bg.data.agentsByChat[chatA];
+  assert.equal((await restore(sender)).visible,false);
+});
+
+test('visibility writes are serialized and independent from layout persistence',async()=>{
+  const bg=createWorker();
+  const sender={tab:{id:10,url:chatA},frameId:0,url:chatA};
+  const request=(type,extra={})=>bg.request({type,agentId:'agent-A',...extra},sender);
+  const a=request('network:hud-visibility-set',{visible:true});
+  const b=request('network:hud-visibility-set',{visible:false});
+  await request('network:hud-preferences-set',{pref:{mode:'collapsed',x:1,y:2}});
+  await Promise.all([a,b]);
+  assert.equal((await request('network:hud-restore')).visible,false);
+  assert.equal((await request('network:hud-preferences-get')).pref.mode,'collapsed');
+  assert.equal(bg.data['agentNetworkHudVisibility:agent-A'].visible,false);
+});

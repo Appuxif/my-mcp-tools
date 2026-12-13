@@ -29,6 +29,7 @@
   let polling = false;
   let refreshRequested = false;
   let revealGeneration = 0;
+  let observedRoute = location.href;
   let current = null;
   let viewerOpen = false;
   let viewerGeneration = 0;
@@ -69,7 +70,7 @@
       '    <div class="actions">',
       '      <button type="button" id="hud-settings" class="icon-button" aria-label="Настройки панели" aria-expanded="false" title="Настройки панели">⚙</button>',
       '      <button type="button" id="collapse" class="icon-button" aria-label="Свернуть" title="Свернуть">−</button>',
-      '      <button type="button" id="hide" class="icon-button" aria-label="Скрыть в значок" title="Скрыть в значок">×</button>',
+      '      <button type="button" id="hide" class="icon-button" aria-label="Скрыть панель" title="Скрыть панель">×</button>',
       '    </div>',
       '  </div>',
       '<div id="compact-summary" class="compact-summary"><span id="compact-state">—</span> · <span id="compact-pending">—</span> входящих · <span id="compact-jobs">—</span> Jobs <span id="compact-todos"></span></div>',
@@ -87,7 +88,7 @@
       '<div id="hud-tabs" class="ui-tabs hud-tabs" role="tablist" aria-label="Разделы панели">',
       '<button id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview" tabindex="0">Обзор</button>',
       '<button id="tab-chats" role="tab" aria-selected="false" aria-controls="panel-chats" tabindex="-1">Чаты</button>',
-      '<button id="tab-jobs" role="tab" aria-selected="false" aria-controls="panel-jobs" tabindex="-1">Jobs</button>',
+      '<button id="tab-jobs" role="tab" aria-selected="false" aria-controls="panel-jobs" tabindex="-1">Jobs <span id="jobs-tab-count" class="jobs-tab-count" aria-hidden="true" hidden></span></button>',
       '<button id="tab-todos" role="tab" aria-selected="false" aria-controls="panel-todos" tabindex="-1">TODO</button>',
       '</div>',
       '<div id="hud-body" class="body" tabindex="0" role="region" aria-label="Состояние и задачи агента">',
@@ -119,6 +120,10 @@
       '      <div class="signal">Статус <strong id="task-state">—</strong></div>',
       '      <div class="signal">Wake <strong id="wake">—</strong></div>',
       '    </div>',
+      '    <section id="current-job-section" class="jobs-section" hidden>',
+      '      <div class="section-label current-job-heading"><span>АКТИВНАЯ JOB</span><button id="current-job-open" type="button" class="current-job-link">Все Jobs</button></div>',
+      '      <div id="current-job" class="job-list"></div>',
+      '    </section>',
       '    <div id="alert" class="alert" hidden></div>',
       '</div>',
       '<div id="panel-chats" role="tabpanel" aria-labelledby="tab-chats" hidden>',
@@ -153,10 +158,6 @@
       '      <button id="resize-handle" type="button" class="resize-handle" aria-label="Изменить размер панели стрелками" title="Потяните или используйте стрелки">◢</button>',
       '  </div>',
       '</section>',
-      '<button type="button" id="restore" class="bubble" aria-label="Показать Agent Network"',
-      '  title="Развернуть панель агента">◈',
-      '  <span id="bubble-count" class="bubble-count" hidden></span>',
-      '</button>',
       '<div id="chat-modal" class="hud-chat-modal" hidden>',
       '  <div id="chat-shade" class="hud-chat-shade"></div>',
       '  <section class="hud-chat-dialog" role="dialog" aria-modal="true" aria-labelledby="chat-title">',
@@ -190,8 +191,8 @@
     document.body.appendChild(host);
     el('collapse').addEventListener('click', () =>
       changeMode(mode === 'collapsed' ? 'full' : 'collapsed'));
-    el('hide').addEventListener('click', () => changeMode('icon'));
-    el('restore').addEventListener('click', () => changeMode('full'));
+    el('hide').addEventListener('click', hideHud);
+    el('current-job-open').addEventListener('click',()=>changeTab('jobs'));
     el('dashboard').addEventListener('click',async () => {
       try { await chrome.runtime.sendMessage({type:'network:hud-open-dashboard'}); }
       catch { text('updated','Не удалось открыть'); }
@@ -561,10 +562,8 @@
       host.style.removeProperty('--hud-top');
       return;
     }
-    const preferredWidth=mode === 'icon' ? 45 :
-      mode === 'collapsed' ? 270 : layout.width||(innerWidth<=600 ? 270 : 300);
-    const width=mode === 'icon' ? preferredWidth :
-      Math.min(preferredWidth,Math.max(0,innerWidth-16));
+    const preferredWidth=mode === 'collapsed' ? 270 : layout.width||(innerWidth<=600 ? 270 : 300);
+    const width=Math.min(preferredWidth,Math.max(0,innerWidth-16));
     // Leave room for the header, footer and usable scroll area in full mode.
     // These values match the CSS defaults for undragged placement.
     const minVisible=mode === 'full' ? 280 : 54;
@@ -633,7 +632,7 @@
   }
   async function loadPreferences(id) {
     position=null;layout=defaultLayout();scrollPositions={};current=null;
-    applyLayout();changeTab('overview',false);
+    applyLayout();changeTab('overview',false);changeMode('full',false);
     try {
       const response=await chrome.runtime.sendMessage({
         type:'network:hud-preferences-get',agentId:id,
@@ -651,7 +650,7 @@
       };
       applyLayout();
       changeTab(pref.tab||'overview',false);
-      changeMode(['full','collapsed','icon'].includes(pref.mode) ? pref.mode : 'full',false);
+      changeMode(['full','collapsed'].includes(pref.mode) ? pref.mode : 'full',false);
     } catch { /* preference is optional */ }
   }
   async function savePreferences() {
@@ -698,7 +697,19 @@
     el('overview-todo-progress').value=model.progress?.done||0;
     el('overview-todo-progress').hidden=!model.progress?.total;
     text('tab-chats','Чаты'+(model.pending?' ('+model.pending+')':''));
-    text('tab-jobs','Jobs'+(model.runningJobs?' ('+model.runningJobs+')':''));
+    const activity=AgentNetworkStatus.jobActivity(status?.jobs);
+    const countLabel=activity.total>99?'99+':String(activity.total);
+    const description='Jobs: '+activity.jobs+' · выполняется шагов: '+activity.runningSteps+
+      ' · ожидает шагов: '+activity.queuedSteps+(data.error?' · данные устарели':'');
+    const jobsBadge=el('jobs-tab-count');
+    jobsBadge.hidden=!activity.total;
+    jobsBadge.textContent=countLabel;
+    el('tab-jobs').title=description;
+    el('tab-jobs').setAttribute('aria-label',description);
+    const activeCount=AgentNetworkStatus.renderCurrentJob(el('current-job'),status?.jobs,
+      status?.serverNow??Date.now()/1000,document,!!data.error);
+    el('current-job-section').hidden=!activeCount;
+    text('current-job-open',activeCount>1?'Все Jobs ('+activeCount+')':'Все Jobs');
     text('tab-todos','TODO'+(model.progress?.total?' '+model.progress.done+'/'+model.progress.total:''));
     text('role',status?.role || data.role || '');
     const ui=data.active ? data.ui || 'unknown' : 'stopped';
@@ -710,10 +721,6 @@
     el('dot').className='dot'+(data.connected ?
       ui === 'busy' ? ' busy' : ' online' : '');
     text('pending',status ? status.pending : '—');
-    const unread=Number(status?.pending || 0);
-    const counter=el('bubble-count');
-    counter.textContent=unread>99 ? '99+' : String(unread);
-    counter.hidden=!unread;
     text('sent',status ?
       (status.sentCountIsLowerBound ? '≥' : '')+status.sent24h : '—');
     const session=data.chatSession;
@@ -755,8 +762,8 @@
   }
 
   async function poll() {
-    // A registered agent doesn't imply permission to display an overlay.
-    // Only an explicit popup Show action creates/unhides the HUD.
+    // A registered agent alone never authorizes display. Only an explicit
+    // Show or an authorized restoration of its saved visibility does.
     if(!host || host.hidden) return;
     if(polling) {
       refreshRequested = true;
@@ -781,11 +788,10 @@
       create();
       if(!host) return;
       if(response.agentId!==agentId) {
-        closeViewer();
-        agentId=response.agentId;
-        position=null;
-        mode='full';
-        await loadPreferences(agentId);
+        // Same URL can be rebound to another identity. Never carry a visible
+        // HUD or its preferences across that boundary.
+        suspendHud();
+        return;
       }
       if(requestedGeneration!==revealGeneration || agentId!==response.agentId)return;
       if(location.href!==response.chatUrl) {
@@ -811,34 +817,78 @@
     }
   }
 
-  async function showOnStart(message) {
+  function suspendHud() {
+    ++revealGeneration;
+    if(!host)return;
+    host.hidden=true;
+    closeViewer();
+    current=null;
+    dragging=null;resizing=null;
+  }
+
+  async function persistVisibility(visible,id=agentId) {
+    if(!id)return false;
+    try {
+      const result=await chrome.runtime.sendMessage({
+        type:'network:hud-visibility-set',agentId:id,visible,
+      });
+      return result?.ok===true;
+    } catch {return false;}
+  }
+  function hideHud() {
+    const id=agentId;
+    suspendHud();
+    // Clear the durable opt-in immediately; later polls cannot reopen it.
+    void persistVisibility(false,id);
+  }
+
+  async function showOnStart(message,restoring=false) {
     if (!message?.agentId || !message?.name ||
         message.chatUrl !== location.href || !location.pathname.includes('/c/'))
       return {ok:false, error:'Wrong conversation or missing agent identity'};
-    // Immediate placeholder: it does not depend on the HUD API succeeding or
-    // on a periodic refresh. No agent secret is sent to the content script.
     const generation = ++revealGeneration;
+    observedRoute=location.href;
     create();
     if (!host) return {ok:false, error:'Page is not ready'};
-    if (agentId !== message.agentId) {
+    if (agentId !== message.agentId || restoring) {
       closeViewer();
       agentId = message.agentId;
       position = null;
+      mode='full';
       await loadPreferences(agentId);
       if (generation !== revealGeneration || location.href !== message.chatUrl)
         return {ok:false, error:'Conversation changed'};
     }
     boundChatUrl = message.chatUrl;
     void themeBinding?.refresh();
-    changeMode('full'); // Explicit Show restores a previously minimized HUD.
+    // Restore collapsed/full mode on reload; manual Show always expands.
+    if(!restoring)changeMode('full');
     draw({
       name:message.name, role:message.role || '', agentId:message.agentId,
       active:true, connected:false, ui:'unknown',
       status:null, loading:true, updatedAt:Date.now(),
     });
     host.hidden=false;
+    if(!restoring)void persistVisibility(true);
     void poll();
     return {ok:true};
+  }
+
+  async function restoreHud() {
+    if(document.readyState!=='complete'||!location.pathname.includes('/c/')||(host&&!host.hidden))return;
+    const generation=revealGeneration,url=location.href;
+    try {
+      const response=await chrome.runtime.sendMessage({type:'network:hud-restore'});
+      if(generation!==revealGeneration||url!==location.href||!response?.ok||!response.visible)return;
+      await showOnStart(response,true);
+    } catch { /* no saved visibility, or extension unavailable */ }
+  }
+
+  function routeChanged() {
+    if(location.href===observedRoute)return;
+    observedRoute=location.href;
+    suspendHud();
+    void restoreHud();
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, respond) => {
@@ -848,7 +898,7 @@
     }
     if(message?.type==='network:ui-invalidate'){
       if(host&&!host.hidden){
-        if(boundChatUrl!==location.href){closeViewer();host.hidden=true;}
+        if(boundChatUrl!==location.href)routeChanged();
         else void poll();
       }
       return false;
@@ -861,22 +911,19 @@
   });
 
   function start() {
-    // Never show a HUD merely because the page loads or an agent starts.
+    // Only restore an explicit saved opt-in, after the document finishes loading.
+    if(document.readyState==='complete')void restoreHud();
+    else window.addEventListener('load',()=>void restoreHud(),{once:true});
     setInterval(() => {
       if (host && !host.hidden&&!document.hidden) {void poll();void themeBinding?.refresh();}
     },POLL_MS);
-    window.addEventListener('popstate',() => void poll());
-    window.addEventListener('hashchange',() => void poll());
+    window.addEventListener('popstate',routeChanged);
+    window.addEventListener('hashchange',routeChanged);
     document.addEventListener('visibilitychange',() => {
       if(!document.hidden&&host&&!host.hidden) {void poll();void themeBinding?.refresh();}
     });
     // ChatGPT SPA pushState navigation may not dispatch popstate.
-    setInterval(() => {
-      if(host && boundChatUrl && location.href!==boundChatUrl) {
-        closeViewer();
-        host.hidden=true;
-      }
-    },1000);
+    setInterval(routeChanged,1000);
   }
   if(document.readyState === 'loading')
     document.addEventListener('DOMContentLoaded',start,{once:true});

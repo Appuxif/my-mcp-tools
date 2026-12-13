@@ -926,7 +926,7 @@ no files, native Telegram group chats, Telegram-side history database or new tea
 
 ## ChatGPT extension
 
-Version **0.10.1** synchronizes the global extension theme across all surfaces. Version **0.10.0** adds UI/UX V2: overview-first popup, tabbed configurable HUD, native Chrome Side Panel, event-driven metadata refresh, toolbar badge and keyboard commands. Version **0.9.12** adds operator-confirmed bidirectional ChatGPT/Codex runtime migration. Version **0.9.11** keeps the floating HUD within the viewport, with a scrollable body and always-visible header/footer controls. Version **0.9.10** adds current-task TODO lists and local idle reminders. Version **0.9.9** shows group conversations, member counts and group delivery activity in the HUD. Version **0.9.8.1** replaces the native agent-name datalist with a visible scrollable picker, shows the catalog count and preserves selection of stopped agents for migration. Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
+Version **0.10.2** remembers explicitly opened HUDs, closes the HUD completely with ×, and shows active Job badges and an Overview job card. Version **0.10.1** synchronizes the global extension theme across all surfaces. Version **0.10.0** adds UI/UX V2: overview-first popup, tabbed configurable HUD, native Chrome Side Panel, event-driven metadata refresh, toolbar badge and keyboard commands. Version **0.9.12** adds operator-confirmed bidirectional ChatGPT/Codex runtime migration. Version **0.9.11** keeps the floating HUD within the viewport, with a scrollable body and always-visible header/footer controls. Version **0.9.10** adds current-task TODO lists and local idle reminders. Version **0.9.9** shows group conversations, member counts and group delivery activity in the HUD. Version **0.9.8.1** replaces the native agent-name datalist with a visible scrollable picker, shows the catalog count and preserves selection of stopped agents for migration. Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
 
 ### UI/UX V2 — popup, floating HUD and Workspace
 
@@ -935,8 +935,11 @@ Version **0.10.1** synchronizes the global extension theme across all surfaces. 
   server, scheduling, administration and diagnostics are collapsible.
   The unbound-chat catalog supports filtering by name, role, platform and
   team. Existing binding/migration confirmations remain unchanged.
-- The floating HUD is still opt-in. Its Overview, Chats, Jobs and TODO
-  tabs preserve scroll positions. Compact mode retains the state,
+- The floating HUD is still opt-in; its saved visibility is scoped to the
+  bound conversation, agent and server. Its Overview, Chats, Jobs and TODO
+  tabs preserve scroll positions. Overview includes the newest running Job and its chain progress. The Jobs
+  badge counts running parent jobs plus executing steps (queued steps appear
+  in the tooltip). Compact mode retains the state,
   incoming count, Jobs and TODO summary. The gear opens layout settings:
   resize by dragging the corner or using keyboard arrows/size presets,
   snap near the screen edges, pin left/right or return to free placement,
@@ -1342,18 +1345,20 @@ to prevent duplicate bindings across concurrent local Start operations.
 
 ### Floating per-conversation HUD (Chrome extension v0.6.0)
 
-The floating status card is now **opt-in**. Pressing **Start** registers
-the agent without sending a ChatGPT prompt, and **does not show**
-any overlay. The card is also hidden by default when a registered chat is
-opened, restored or duplicated in another browser tab.
+The floating status card is **opt-in**. Pressing **Start** registers the
+agent without sending a ChatGPT prompt, and does not show an overlay.
+An explicit Show persists visibility for the bound conversation, agent
+and server. Subsequent page reloads restore the card after full load,
+including its collapsed/full mode and selected tab. Navigating to an
+unrelated conversation does not carry the card or its private data over.
 
 To display the status card, open the extension popup in the desired chat
-and click **◈ Показать плавающее окно**. This button becomes enabled when
-the conversation has a registered agent. If the required content scripts are
-not yet installed in that tab, the extension injects them on demand.
-Pressing Show again expands a minimized card. Use the card's **×** button
-to minimize it to a small ◈ badge; after reloading the page it remains absent
-until the Show button is pressed again.
+and click **◈ Показать плавающее окно**. If the required content scripts
+are not installed in the tab, the extension injects them on demand.
+Pressing Show again expands a collapsed card. The card's **×** button
+completely hides it and clears the saved visibility; the minus button
+collapses it. Existing pre-0.10.2 layout preferences do not imply an
+opt-in, so use Show once after upgrading.
 
 The card displays only the data of the agent identified by the current
 **conversation ID**, never an arbitrary tab's identity:
@@ -1367,15 +1372,16 @@ The card displays only the data of the agent identified by the current
 - Last MCP activity, task status and most recent wake attempt.
 
 While the card is visible, it refreshes about every **12 seconds**. It
-does **not** poll or create page elements in the background when hidden.
+does **not** poll status or create page elements in the background when hidden;
+a lightweight visibility lookup runs on page load and conversation navigation.
 The HUD uses the per-agent authenticated `GET /api/v1/agents/hud` endpoint,
 not the administrator dashboard. Private credentials remain inside the
 extension worker; message bodies are not included in the status response.
 
-You can **drag** the header, **collapse** it to a compact title bar or
-**minimize** it to an icon with a pending-message badge. The icon can be
-clicked to restore the visible card during the same page session. Position
-and layout preference are stored per agent. The **↗ Dashboard** button
+You can **drag** the header or **collapse** it to a compact title bar.
+Position and layout preferences are stored per agent. The Overview shows
+the newest running job; the Jobs tab retains the detailed list and recent
+completed chains. Its badge counts running jobs plus executing subjobs. The **↗ Dashboard** button
 opens the server dashboard.
 
 ### Private conversation viewer in each ChatGPT tab

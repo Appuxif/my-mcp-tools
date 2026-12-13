@@ -175,3 +175,14 @@ test('V2 presentation distinguishes runtime, task, job, draft and unavailable da
   assert.equal(model({active:true,ui:'unknown'}).pending,null);
   assert.deepEqual(model({status:{todos:[{done:true},{done:false}]}}).progress,{done:1,total:2});
 });
+
+
+test('jobActivity counts running jobs and running subjobs, not queued or terminal work',()=>{
+  const {jobActivity}=require('../extension/agent-status.js');
+  assert.deepEqual(jobActivity(undefined),{jobs:0,runningSteps:0,queuedSteps:0,total:0});
+  assert.deepEqual(jobActivity([
+    {status:'running',steps:[{status:'running'},{status:'queued'},{status:'failed'}]},
+    {status:'running'},
+    {status:'failed',steps:[{status:'running'}]},
+  ]),{jobs:2,runningSteps:1,queuedSteps:1,total:3});
+});

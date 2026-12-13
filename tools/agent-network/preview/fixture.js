@@ -30,7 +30,11 @@
   const history=[{message_id:'demo-1',sender_id:'demo-dev',sender_name:'MCP-Dev',created_at:now-180,status:'acknowledged',body:'Первый вариант интерфейса готов. Проверяю состояния и регрессии.'},
     {message_id:'demo-2',sender_id:'demo-review',sender_name:'MCP-Reviewer',created_at:now-90,status:'pending',body:'Проверь управление клавиатурой, размеры окна и сохранение положения.'},
     {message_id:'demo-3',sender_id:'demo-dev',sender_name:'MCP-Dev',created_at:now-45,status:'pending',body:'Добавляю проверки. Все данные здесь синтетические.'}];
-  const prefs={},listeners=[];
+  // Persist synthetic layout and visibility only inside the isolated preview tab.
+  const savedKey='agent-network-preview-hud';
+  const saved=JSON.parse(sessionStorage.getItem(savedKey)||'{}');
+  const prefs=saved.prefs||{},listeners=[];
+  const persist=()=>sessionStorage.setItem(savedKey,JSON.stringify(saved));
   const hook=()=>({addListener(){}});
   const local=location.href;
   const status=()=>({server:'http://127.0.0.1:8787',entry,connected:!!entry?.active,
@@ -50,7 +54,11 @@
         case 'network:hud-theme-get':result={theme:storage.workspaceTheme||'dark'};break;
         case 'network:hud-theme-set':await mock.storage.local.set({workspaceTheme:msg.theme});result={theme:msg.theme};break;
         case 'network:hud-preferences-get':result={pref:prefs[msg.agentId]||{}};break;
-        case 'network:hud-preferences-set':prefs[msg.agentId]=structuredClone(msg.pref);result={saved:true};break;
+        case 'network:hud-preferences-set':prefs[msg.agentId]=structuredClone(msg.pref);saved.prefs=prefs;persist();result={saved:true};break;
+        case 'network:hud-restore':result=saved.visible===true
+          ? {visible:true,agentId:'demo-dev',name:'MCP-Dev',role:'Developer',chatUrl:local}
+          : {visible:false};break;
+        case 'network:hud-visibility-set':saved.visible=msg.visible;persist();result={saved:true};break;
         case 'network:hud-status':result={visible:true,agentId:'demo-dev',name:'MCP-Dev',role:'Developer',chatUrl:local,active:true,connected:true,ui:'idle',updatedAt:Date.now(),status:own,chatSession:status().chatSession};break;
         case 'network:workspace':result={server:status().server,admin:true,historyAvailable:true,ownId:'demo-dev',
           items:[{agentId:'demo-dev',name:'MCP-Dev',role:'Developer',kind:'chatgpt',teams:[team],chatUrl,local:true,active:true,connected:true,ui:'idle',taskKnown:true,runningJobs:1,status:own},...agents]};break;
@@ -61,7 +69,7 @@
         case 'network:start':if(entry)entry.active=true;result={created:false};break;
         case 'network:copy-bootstrap':result={text:'Демонстрационные инструкции. Токен отсутствует.'};break;
         case 'network:workspace-hud':case 'network:show-hud':
-          location.href=new URL('../preview/generated/c/hud.html',document.baseURI).href;result={visible:true};break;
+          saved.visible=true;persist();location.href=new URL('../preview/generated/c/hud.html',document.baseURI).href;result={visible:true};break;
         case 'queue:status':result={queue:{enabled:false,items:[]},url:chatUrl,canEnable:false};break;
         default:result={demo:true,reason:'Демонстрационный режим. Операция не выполнялась.'};
       }
@@ -85,5 +93,6 @@
   };
   Object.assign(globalThis.chrome||{},mock);
   if(!globalThis.chrome)globalThis.chrome=mock;
+  globalThis.previewHudHasChoice=Object.hasOwn(saved,'visible');
   globalThis.previewReveal=()=>emit({type:'network:hud-show',agentId:'demo-dev',name:'MCP-Dev',role:'Developer',chatUrl:local});
 })();

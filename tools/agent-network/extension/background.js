@@ -981,6 +981,42 @@ async function boundHudRecord(sender, agentId) {
   return record;
 }
 
+// Visibility is a separate operator choice, not a side effect of saving
+// position, size or active tab. Bind it to the conversation and server as well
+// as the agent so a migrated or rebound chat does not unexpectedly open.
+let hudVisibilityWrites=Promise.resolve();
+const hudVisibilityKey=id=>'agentNetworkHudVisibility:'+id;
+async function hudRestore(sender) {
+  const tabId=sender?.tab?.id,key=chatKey(sender?.tab?.url);
+  if(tabId==null||sender.frameId!==0||!key)return {visible:false};
+  await hudVisibilityWrites;
+  const record=(await storage())[key];
+  if(!record?.agentId||!record.token)return {visible:false};
+  const prefKey=hudVisibilityKey(record.agentId);
+  const saved=(await chrome.storage.local.get(prefKey))[prefKey];
+  if(saved?.visible!==true||saved.chat!==key||saved.server!==(record.server||''))
+    return {visible:false};
+  const actual=await chrome.tabs.get(tabId).catch(()=>null);
+  const latest=(await storage())[key];
+  if(chatKey(actual?.url)!==key||latest?.agentId!==record.agentId||
+     latest?.server!==record.server||latest?.token!==record.token)
+    return {visible:false};
+  return {visible:true,agentId:record.agentId,name:record.name,role:record.role,chatUrl:sender.tab.url};
+}
+function hudSetVisibility(sender,agentId,visible) {
+  if(typeof visible!=='boolean')throw Error('Invalid HUD visibility');
+  const operation=hudVisibilityWrites.then(async()=>{
+    const record=await boundHudRecord(sender,agentId);
+    const key=chatKey(sender.tab.url);
+    await chrome.storage.local.set({[hudVisibilityKey(agentId)]:{
+      visible,chat:key,server:record.server||'',
+    }});
+    return {saved:true};
+  });
+  hudVisibilityWrites=operation.catch(()=>{});
+  return operation;
+}
+
 async function hudTheme(sender,agentId,theme=null) {
   await boundHudRecord(sender,agentId);
   await adminStorageProtected;
@@ -1002,7 +1038,7 @@ async function hudPreferences(sender, agentId, pref=null) {
     return {pref:layout};
   }
   if(typeof pref!=='object' || Array.isArray(pref) ||
-     !['full','collapsed','icon'].includes(pref.mode) ||
+     !['full','collapsed'].includes(pref.mode) ||
      ![pref.x,pref.y].every(n=>n===null ||
        (typeof n==='number' && Number.isFinite(n) && Math.abs(n)<1e6)))
     throw Error('Invalid HUD preferences');
@@ -2698,6 +2734,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         return {jobs:status?.jobs||[],todos:status?.todos??null,serverNow:status?.serverNow??null,status};
       }
       case 'network:hud-status': return hudStatus(sender);
+      case 'network:hud-restore': return hudRestore(sender);
+      case 'network:hud-visibility-set': return hudSetVisibility(sender,message.agentId,message.visible);
       case 'network:hud-theme-get':
         return hudTheme(sender,message.agentId);
       case 'network:hud-theme-set':

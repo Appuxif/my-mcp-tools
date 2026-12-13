@@ -2472,11 +2472,11 @@ test('HUD preference bridge requires a bound sender identity',async()=>{
   await h.start(10);
   const agentId=h.data.agentsByChat[PLAIN].agentId;
   const saved=await h.request(10,'network:hud-preferences-set',{
-    agentId,pref:{mode:'icon',x:160,y:50}
+    agentId,pref:{mode:'collapsed',x:160,y:50}
   });
   assert.equal(saved.ok,true);
   const loaded=await h.request(10,'network:hud-preferences-get',{agentId});
-  assert.equal(loaded.pref.mode,'icon');
+  assert.equal(loaded.pref.mode,'collapsed');
   assert.equal(loaded.pref.x,160);
   assert.equal((await h.request(10,'network:hud-preferences-get',{
     agentId:'another'

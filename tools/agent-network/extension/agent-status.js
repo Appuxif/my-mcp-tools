@@ -132,6 +132,18 @@
   function activeJobs(jobs) {
     return Array.isArray(jobs)?jobs.filter(job=>job?.status==='running'):[];
   }
+  // Count actually running work, not completed or merely queued steps.
+  // A running chain is counted as a job and its executing steps as subjobs.
+  function jobActivity(jobs) {
+    const active=activeJobs(jobs);
+    let runningSteps=0,queuedSteps=0;
+    for(const job of active) {
+      const steps=Array.isArray(job.steps)?job.steps:[];
+      runningSteps+=steps.filter(step=>step?.status==='running').length;
+      queuedSteps+=steps.filter(step=>step?.status==='queued').length;
+    }
+    return {jobs:active.length,runningSteps,queuedSteps,total:active.length+runningSteps};
+  }
   const jobLabels={running:'Выполняется',succeeded:'Завершено',failed:'Ошибка',
     cancelled:'Отменено',timed_out:'Таймаут',lost:'Связь потеряна',queued:'В очереди',skipped:'Пропущено'};
   function visibleJobs(jobs) {
@@ -205,6 +217,44 @@
       }
     }
     if(Number.isFinite(scroll))container.scrollTop=scroll;
+    return active.length;
+  }
+
+  function renderCurrentJob(container,jobs,now,doc,stale=false) {
+    // Prefer the newest running job; other running jobs stay one click away.
+    const active=activeJobs(jobs);
+    const job=newest(active,'createdAt');
+    const timing=job?jobTiming(job,now):null;
+    const signature=JSON.stringify([job,timing,stale]);
+    if(container.dataset?.currentJobSignature===signature)return active.length;
+    if(container.dataset)container.dataset.currentJobSignature=signature;
+    container.replaceChildren();
+    if(!job)return 0;
+    const add=(parent,tag,cls,value)=>{
+      const node=doc.createElement(tag);
+      node.className=cls;node.textContent=value;parent.append(node);return node;
+    };
+    const card=add(container,'div','job-card current-job-card','');
+    add(card,'div','job-name',String(job.name||'Команда'));
+    add(card,'div','job-running running',stale?'Последние известные данные':'Выполняется · '+timing.elapsed);
+    if(Array.isArray(job.steps)&&job.steps.length){
+      const c=stepProgress(job.steps);
+      const done=c.succeeded+c.failed+c.skipped+c.cancelled;
+      add(card,'div','job-step-summary',done+'/'+c.total+' шагов · '+c.running+' выполняется · '+c.queued+' в очереди');
+      const progress=add(card,'progress','ui-progress','');
+      progress.max=c.total;progress.value=done;
+      progress.setAttribute('aria-label','Прогресс текущей Job');
+      const dots=add(card,'div','job-step-dots','');
+      for(const step of job.steps){
+        const status=Object.hasOwn(jobLabels,step.status)?step.status:'unknown';
+        const description=step.position+'. '+(step.name||'Шаг')+' — '+(jobLabels[status]||'Неизвестно');
+        const dot=add(dots,'span','job-step-dot '+status,String(step.position));
+        dot.title=description;dot.setAttribute('aria-label',description);
+      }
+      for(const step of job.steps.filter(step=>step.status==='running'))
+        add(card,'div','job-step-line running',step.position+'. '+(step.name||'Шаг'));
+      if(c.failed)add(card,'div','job-step-line failed',c.failed+' ошибок');
+    }
     return active.length;
   }
 
@@ -296,7 +346,7 @@
     });
   }
 
-  const api = {bindPaletteKeys,presentation,renderTodos,summarize, ago, latestInteraction, jobTiming, activeJobs, visibleJobs, stepProgress, renderActiveJobs};
+  const api = {jobActivity,renderCurrentJob,bindPaletteKeys,presentation,renderTodos,summarize, ago, latestInteraction, jobTiming, activeJobs, visibleJobs, stepProgress, renderActiveJobs};
   globalThis.AgentNetworkStatus = api;
   if (typeof module !== 'undefined') module.exports = api;
 })();

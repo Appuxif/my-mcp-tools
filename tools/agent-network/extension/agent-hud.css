@@ -100,22 +100,10 @@ button:focus-visible { outline: 2px solid #58e1cf; outline-offset: 2px; }
 .alert { margin-top: 8px; padding: 7px 8px; border: 1px solid #73513a;
   border-radius: 6px; color: #f4d0a7; background: #382920; font-size: 10px; }
 .alert[hidden] { display: none; }
-.bubble {
-  display: none; position: relative; align-items: center; justify-content: center;
-  width: 45px; height: 45px; border: 1px solid #397c80;
-  background: #133641; border-radius: 14px; box-shadow: 0 12px 30px #0008;
-  font: bold 25px system-ui; color: #77ede0;
-}
-.bubble-count { position: absolute; right: -6px; top: -6px; min-width: 19px;
-  padding: 2px 4px; border: 1px solid #a7753e; border-radius: 12px;
-  background: #55351d; color: #ffe1ad; font: bold 10px system-ui; text-align: center; }
-.bubble-count[hidden] { display: none; }
-:host([data-mode="collapsed"]), :host([data-mode="icon"]) { --hud-min-visible: 54px; }
+:host([data-mode="collapsed"]) { --hud-min-visible: 54px; }
 :host([data-mode="collapsed"]) .body, :host([data-mode="collapsed"]) .footer { display: none; }
 :host([data-mode="collapsed"]) .card { width: 225px; }
 :host([data-mode="collapsed"]) .header { border-bottom: 0; }
-:host([data-mode="icon"]) .card { display: none; }
-:host([data-mode="icon"]) .bubble { display: flex; }
 :host([hidden]) { display: none !important; }
 @media (max-width: 600px) {
   :host { --hud-default-top: 70px; right: 8px; }
@@ -268,7 +256,7 @@ button:focus-visible { outline: 2px solid #58e1cf; outline-offset: 2px; }
 .wide{width:100%;margin-top:8px}
 .compact-summary{display:none;padding:8px 10px;color:var(--ui-muted);font-size:12px;border-top:1px solid var(--ui-border)}
 :host([data-mode="collapsed"]) .compact-summary{display:block}
-:host([data-mode="collapsed"]) .hud-tabs,:host([data-mode="icon"]) .hud-tabs{display:none}
+:host([data-mode="collapsed"]) .hud-tabs{display:none}
 :host([data-mode="collapsed"]) .card{width:270px}
 :host{--hud-width:300px;--hud-height:auto}
 :host([data-mode="full"]) .card{width:var(--hud-width);height:var(--hud-height)}
@@ -302,8 +290,7 @@ button:focus-visible { outline: 2px solid #58e1cf; outline-offset: 2px; }
 
 /* All modes and nested dialogs use the same theme, not ChatGPT's color scheme. */
 :host{color-scheme:var(--ui-scheme,dark)}
-.logo,.bubble{background:var(--ui-accent-bg);color:var(--ui-accent);border-color:var(--ui-accent)}
-.bubble-count{background:var(--ui-panel);color:var(--ui-warning);border-color:var(--ui-warning)}
+.logo{background:var(--ui-accent-bg);color:var(--ui-accent);border-color:var(--ui-accent)}
 .dot{background:var(--ui-muted)}
 .dot.online{background:var(--ui-accent)}
 .dot.busy{background:var(--ui-warning)}
@@ -331,3 +318,16 @@ button:focus-visible { outline: 2px solid #58e1cf; outline-offset: 2px; }
 .job-running.succeeded{color:var(--ui-accent)}
 .job-card{border-left-color:var(--ui-accent)}
 input[type="checkbox"]{accent-color:var(--ui-accent)}
+
+/* Running work is visible even when the Jobs tab is not selected. */
+#tab-jobs{display:flex;align-items:center;justify-content:center;gap:4px}
+.jobs-tab-count{display:inline-flex;align-items:center;justify-content:center;
+  min-width:17px;height:17px;padding:0 4px;border-radius:999px;
+  background:var(--ui-accent-bg);color:var(--ui-accent);border:1px solid var(--ui-accent);
+  font-size:10px;font-weight:750;font-variant-numeric:tabular-nums;line-height:1;flex:none}
+.current-job-heading{display:flex;justify-content:space-between;align-items:center;gap:8px;letter-spacing:.06em}
+.current-job-link{font-size:11px;line-height:1.3;letter-spacing:0;border:0;background:transparent;
+  color:var(--ui-accent);padding:5px 3px;text-decoration:underline;text-underline-offset:2px}
+.current-job-card .job-step-summary{font-size:11px}
+.current-job-card .ui-progress{display:block;margin:7px 0}
+.current-job-card .job-step-dot{width:19px;height:19px}

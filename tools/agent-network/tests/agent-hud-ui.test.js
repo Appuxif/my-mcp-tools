@@ -8,13 +8,14 @@ const AgentNetworkTheme = require('../extension/ui-theme.js');
 
 const script = fs.readFileSync(path.join(__dirname,'../extension/agent-hud.js'),'utf8');
 
-function createPage(registered=true, {delayInitialStatus=false}={}) {
+function createPage(registered=true, {delayInitialStatus=false,delayRestore=false,initialPreferences={},readyState="complete"}={}) {
   const chatUrl='https://chatgpt.com/c/aaa';
   const callbacks={};
   const intervalCallbacks=[];
   const requests=[];
   const hudMessages=[];
-  const preferences={};
+  const preferences=structuredClone(initialPreferences);
+  let releaseRestore;
   let isRegistered=registered;
   let resolveInitialStatus=null;
   let initialStatusSeen=false;
@@ -74,7 +75,7 @@ function createPage(registered=true, {delayInitialStatus=false}={}) {
   };
   const location={href:chatUrl,pathname:'/c/aaa'};
   const document={
-    readyState:'complete',body:{appendChild(el){appended=el;}},
+    readyState,body:{appendChild(el){appended=el;}},
     createElement:(tag)=>newElement(tag),
     addEventListener(name,fn){callbacks[name]=fn;}
   };
@@ -85,6 +86,17 @@ function createPage(registered=true, {delayInitialStatus=false}={}) {
       getURL(name){return 'chrome-extension://extension-id/'+name;},
       async sendMessage(msg) {
         requests.push(msg);
+        if(msg.type==='network:hud-restore'){
+          const saved=preferences.visibility;
+          const result=isRegistered&&saved===true&&location.href===chatUrl
+            ? {ok:true,visible:true,agentId:'a',name:'Chopper-Developer',role:'Developer',chatUrl}
+            : {ok:true,visible:false};
+          if(delayRestore)return new Promise(resolve=>{releaseRestore=()=>resolve(result);});
+          return result;
+        }
+        if(msg.type==='network:hud-visibility-set'){
+          preferences.visibility=msg.visible;return {ok:true,saved:true};
+        }
         if(msg.type==='network:hud-theme-get')return {ok:true,theme:preferences.workspaceTheme||'dark'};
         if(msg.type==='network:hud-theme-set'){preferences.workspaceTheme=msg.theme;return {ok:true,theme:msg.theme};}
         if(msg.type==='network:hud-preferences-get')
@@ -148,6 +160,9 @@ function createPage(registered=true, {delayInitialStatus=false}={}) {
   return {
     flush,els,preferences,requests,location,intervalCallbacks,
     setRegistered(value){isRegistered=value;},
+    finishLoad(){document.readyState='complete';callbacks.load?.();},
+    releaseRestore(){assert.ok(releaseRestore);releaseRestore();},
+
     resize(width,height){context.innerWidth=width;context.innerHeight=height;callbacks.resize?.();},
     dragTo(x,y){
       els.get('drag-handle').listeners.pointerdown({button:0,target:{closest:()=>null},pointerId:1,clientX:1000,clientY:96,preventDefault(){}});
@@ -200,7 +215,7 @@ test('HUD stays absent until explicit Show and then renders its metadata',async(
   const page=createPage();
   await page.flush();
   assert.equal(page.host,null);
-  assert.equal(page.requests.length,0,'registered chat must not poll automatically');
+  assert.deepEqual(page.requests.map(r=>r.type),['network:hud-restore'],'registered chat must not poll status automatically');
   await showHud(page);
   assert.ok(page.host);
   assert.equal(page.host.hidden,false);
@@ -216,30 +231,30 @@ test('HUD stays absent until explicit Show and then renders its metadata',async(
   assert.equal(page.els.get('ui-state').textContent,'Генерация');
   assert.equal(page.els.get('push').textContent,'Генерация');
   assert.equal(page.els.get('task').textContent,'Building avatar editor');
-  assert.deepEqual(Array.from(page.requests.filter(r=>r.type!=='network:hud-theme-get').map(r=>r.type)),[
+  assert.deepEqual(Array.from(page.requests.filter(r=>!['network:hud-theme-get','network:hud-restore','network:hud-visibility-set'].includes(r.type)).map(r=>r.type)),[
     'network:hud-preferences-get','network:hud-preferences-set','network:hud-status'
   ]);
   assert.equal(JSON.stringify(page.requests).includes('token'),false);
 });
 
-test('HUD can collapse, hide to unread badge and restore without extension popup',async()=>{
+test('HUD can collapse, completely hide, stop polling, and reopen explicitly',async()=>{
   const page=createPage();
-  await page.flush();
   await showHud(page);
-  page.click('collapse');
-  await page.flush();
+  page.click('collapse');await page.flush();
   assert.equal(page.host.dataset.mode,'collapsed');
-  page.click('hide');
-  await page.flush();
-  assert.equal(page.host.dataset.mode,'icon');
-  assert.equal(page.els.get('bubble-count').textContent,'3');
-  assert.equal(page.els.get('bubble-count').hidden,false);
-  page.click('restore');
-  await page.flush();
+  page.click('hide');await page.flush();
+  assert.equal(page.host.hidden,true);
+  assert.equal(page.preferences.visibility,false);
+  assert.equal(page.els.has('restore'),false);
+  const before=page.requests.length;
+  for(const callback of page.intervalCallbacks)callback();
+  await page.notify({type:'network:ui-invalidate'});await page.flush();
+  assert.equal(page.requests.length,before);
+  await showHud(page);
   assert.equal(page.host.dataset.mode,'full');
-  assert.equal(page.preferences['agentNetworkHud:a'].mode,'full');
-  page.click('dashboard');
-  await page.flush();
+  assert.equal(page.host.hidden,false);
+  assert.equal(page.preferences.visibility,true);
+  page.click('dashboard');await page.flush();
   assert.equal(page.requests.at(-1).type,'network:hud-open-dashboard');
 });
 
@@ -273,7 +288,7 @@ test('HUD chat button opens private read-only modal with peer list and message b
   assert.ok(bubbles[1].className.includes('outgoing'));
   assert.equal(bubbles[0].children[1].textContent,'<img onerror=alert(1)>');
   assert.equal(page.els.get('chat-older').hidden,false);
-  assert.deepEqual(Array.from(page.requests.filter(r=>r.type!=='network:hud-theme-get').map(r=>r.type)),[
+  assert.deepEqual(Array.from(page.requests.filter(r=>!['network:hud-theme-get','network:hud-restore','network:hud-visibility-set'].includes(r.type)).map(r=>r.type)),[
     'network:hud-preferences-get','network:hud-preferences-set','network:hud-status',
     'network:hud-conversations','network:hud-messages'
   ]);
@@ -327,10 +342,10 @@ test('Explicit Show displays HUD without waiting for the 12-second polling timer
   assert.equal(page.els.get('pending').textContent,'3');
 });
 
-test('Explicit Show reopens a HUD previously hidden to its icon',async()=>{
+test('Explicit Show reopens a completely hidden HUD',async()=>{
   const page=createPage();await page.flush();await showHud(page);
   page.click('hide');await page.flush();
-  assert.equal(page.host.dataset.mode,'icon');
+  assert.equal(page.host.hidden,true);
   const response=await page.notify({
     type:'network:hud-show',agentId:'a',name:'Chopper-Developer',
     role:'Developer',chatUrl:'https://chatgpt.com/c/aaa'
@@ -550,5 +565,85 @@ test('theme invalidation cannot create a hidden HUD',async()=>{
   const page=createPage();
   await page.notify({type:'network:theme-changed'});await page.flush();
   assert.ok(!page.host);
-  assert.equal(page.requests.length,0);
+  assert.deepEqual(page.requests.map(r=>r.type),['network:hud-restore']);
+});
+
+
+test('open HUD and selected tab restore after full load, preserving collapsed mode',async()=>{
+  const page=createPage();
+  await showHud(page);
+  page.click('tab-jobs');page.click('collapse');await page.flush();
+  const reloaded=createPage(true,{initialPreferences:page.preferences,readyState:'interactive'});
+  await reloaded.flush();
+  assert.equal(reloaded.host,null);
+  assert.equal(reloaded.requests.length,0);
+  reloaded.finishLoad();await reloaded.flush();
+  assert.equal(reloaded.host.hidden,false);
+  assert.equal(reloaded.host.dataset.mode,'collapsed');
+  assert.equal(reloaded.els.get('panel-jobs').hidden,false);
+  assert.equal(reloaded.requests.filter(r=>r.type==='network:hud-visibility-set').length,0);
+  reloaded.click('hide');await reloaded.flush();
+  const closed=createPage(true,{initialPreferences:reloaded.preferences});
+  await closed.flush();
+  assert.equal(closed.host,null);
+  assert.deepEqual(closed.requests.map(r=>r.type),['network:hud-restore']);
+});
+test('late poll cannot reopen a closed HUD or restore its private data',async()=>{
+  const page=createPage(true,{delayInitialStatus:true});
+  await showHud(page);
+  page.click('hide');await page.flush();
+  page.releaseInitialStatus({ok:true,visible:true,agentId:'a',chatUrl:page.location.href});
+  await page.flush();
+  assert.equal(page.host.hidden,true);
+  assert.equal(page.preferences.visibility,false);
+});
+test('late initial restore cannot undo a newer manual close',async()=>{
+  const page=createPage(true,{delayRestore:true,initialPreferences:{visibility:true}});
+  await page.flush();
+  await showHud(page);page.click('hide');await page.flush();
+  page.releaseRestore();await page.flush();
+  assert.equal(page.host.hidden,true);
+  assert.equal(page.preferences.visibility,false);
+});
+test('SPA navigation hides old HUD, restores only the opted-in conversation',async()=>{
+  const page=createPage();await showHud(page);
+  page.location.href='https://chatgpt.com/c/other';
+  page.location.pathname='/c/other';
+  for(const cb of page.intervalCallbacks)cb();
+  await page.flush();assert.equal(page.host.hidden,true);
+  page.location.href='https://chatgpt.com/c/aaa';
+  page.location.pathname='/c/aaa';
+  for(const cb of page.intervalCallbacks)cb();
+  await page.flush();assert.equal(page.host.hidden,false);
+});
+test('Jobs badge counts running parent jobs and executing steps; overview shows only current work',async()=>{
+  const page=createPage();await showHud(page);
+  page.setJobs([
+    {name:'Old running',status:'running',createdAt:90},
+    {name:'Current chain',status:'running',createdAt:100,steps:[
+      {position:1,name:'Build',status:'succeeded'},
+      {position:2,name:'Tests',status:'running'},
+      {position:3,name:'Review',status:'queued'},
+    ]},
+    {name:'Finished chain',status:'succeeded',steps:[{position:1,status:'succeeded'}]},
+  ]);
+  await page.notify({type:'network:ui-invalidate'});await page.flush();
+  const badge=page.els.get('jobs-tab-count');
+  assert.equal(badge.textContent,'3');assert.equal(badge.hidden,false);
+  assert.match(page.els.get('tab-jobs').title,/ожидает шагов: 1/);
+  const card=page.els.get('current-job');
+  assert.equal(page.els.get('current-job-section').hidden,false);
+  assert.match(card.textContent,/Current chain/);
+  assert.match(card.textContent,/1\/3 шагов/);
+  assert.match(card.textContent,/1 мин 15 сек/);
+  assert.doesNotMatch(card.textContent,/Finished chain|Old running/);
+  assert.equal(page.els.get('current-job-open').textContent,'Все Jobs (2)');
+  page.click('current-job-open');await page.flush();
+  assert.equal(page.els.get('panel-jobs').hidden,false);
+  page.setJobs([{name:'Finished chain',status:'succeeded',steps:[{position:1,status:'succeeded'}]}]);
+  await page.notify({type:'network:ui-invalidate'});await page.flush();
+  assert.equal(badge.hidden,true);
+  assert.equal(page.els.get('current-job-section').hidden,true);
+  assert.equal(card.children.length,0);
+  assert.match(page.els.get('jobs').textContent,/Finished chain/);
 });
