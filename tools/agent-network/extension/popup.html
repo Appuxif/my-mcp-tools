@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="ru">
+<html lang="ru" data-theme="system">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Agent Network</title>
+<link rel="stylesheet" href="ui-tokens.css">
 <style>
 :root{font:13px/1.5 system-ui,sans-serif;color:#e8f1ff;background:#0c1421}
 *{box-sizing:border-box}
@@ -81,17 +82,68 @@ small.hint{display:block;color:#8096af;font-size:10px;margin:9px 0 0;line-height
 .todo-item.done .todo-title{color:#91a6b9;text-decoration:line-through}
 .todo-description{margin-top:4px;color:#a7bdd2;white-space:pre-wrap;overflow-wrap:anywhere}
 .todo-description summary{cursor:pointer;font-size:11px}
+
+/* V2: primary work above configuration, compact readable type. */
+:root{color:var(--ui-text);background:var(--ui-bg);font:13px/1.5 var(--ui-font)}
+body{width:390px;max-width:100%;padding:12px}
+.head{margin-bottom:12px}.head small{font-size:11px;color:var(--ui-muted)}
+.section{background:var(--ui-panel);border-color:var(--ui-border);padding:12px;margin-bottom:8px;border-radius:var(--ui-radius)}
+.section-title{font-size:12px;letter-spacing:.05em;color:var(--ui-muted)}
+label,small.hint,.admin-line{font-size:12px;color:var(--ui-muted)}
+input,textarea,select{background:var(--ui-bg);color:var(--ui-text);border-color:var(--ui-border)}
+button{min-height:34px;font-size:12px}
+button.primary{background:var(--ui-accent-bg);color:var(--ui-accent);border-color:var(--ui-accent)}
+button.secondary,button.ghost{background:var(--ui-raised);color:var(--ui-text);border-color:var(--ui-border)}
+details.section>summary{cursor:pointer;color:var(--ui-text);font-weight:650;font-size:13px;padding:3px 0}
+details.section[open]>summary{margin-bottom:10px}
+.overview-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+#overview-name{font-size:17px;overflow-wrap:anywhere}
+#overview-task{font-size:13px;overflow-wrap:anywhere;margin:8px 0}
+#overview-reason{font-size:12px;color:var(--ui-muted)}
+#status{font-size:12px;min-height:0;background:var(--ui-bg);border-color:var(--ui-border);color:var(--ui-text)}
+.agent-picker,.agent-choice,.job-card,.todo-item{background:var(--ui-bg);color:var(--ui-text);border-color:var(--ui-border)}
+.agent-choice[aria-pressed="true"]{background:var(--ui-accent-bg);border-color:var(--ui-accent)}
+.agent-choice-name,.job-name,.job-value,.todo-title{color:var(--ui-text)}
+.agent-choice small,.job-label,.todo-description,.todo-count{color:var(--ui-muted);font-size:12px}
+.quick-link{display:block;text-align:center;background:var(--ui-raised);border:1px solid var(--ui-border);border-radius:8px;color:var(--ui-text);padding:8px;text-decoration:none;font-weight:600}
+.quick-links{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:10px}
+
+.head>div{flex:1}.head button{white-space:nowrap}
+#action-feedback{padding:0 3px 7px;overflow-wrap:anywhere}
+#popup-palette{width:min(340px,calc(100vw - 18px));background:var(--ui-panel);border:1px solid var(--ui-border);color:var(--ui-text);border-radius:12px;padding:12px}
+#popup-palette-list{display:grid;gap:5px;margin-top:8px}#popup-palette-list button{text-align:left}
+dialog::backdrop{background:#0008}
+.transfer-review,.team-chip{background:var(--ui-accent-bg);border-color:var(--ui-accent);color:var(--ui-text)}
+.transfer-review strong,.transfer-review p,.transfer-review code{color:var(--ui-text)}
+.job-list,.todo-list,.job-step-summary,.job-step-line,.job-running,.job-running.succeeded,.job-running.failed{color:var(--ui-muted)}
+.job-running.running{color:var(--ui-info)}.job-running.failed,.job-step-line.failed{color:var(--ui-danger)}
+.agent-picker-empty,.todo-item.done .todo-title{color:var(--ui-muted)}
 </style>
 </head>
 <body>
-<div class="head"><img class="logo" src="icons/icon48.png" alt="" width="34" height="34"><div><h1>Agent Network</h1><small>WAKE ADAPTER · CHATGPT</small></div></div>
+<div class="head"><img class="logo" src="icons/icon48.png" alt="" width="34" height="34"><div><h1>Agent Network</h1><small>WAKE ADAPTER · CHATGPT</small></div><button id="popup-palette-open" class="ghost" type="button" title="Ctrl+K" aria-label="Команды">⌘ K</button></div>
 
-<div class="agent-actions" style="margin:0 0 13px">
-  <a href="queue.html" style="flex:1;text-align:center;background:#1d3149;border:1px solid #345472;border-radius:7px;color:#cee1f4;padding:10px;text-decoration:none;font-weight:600">Отложенные сообщения →</a>
+<section class="section" id="overview" aria-label="Состояние агента">
+  <div class="overview-head"><strong id="overview-name">Agent Network</strong><span id="overview-state" class="ui-state" data-tone="neutral" role="status">Загрузка…</span></div>
+  <div id="overview-reason">Проверяю текущий чат</div>
+  <div id="overview-bound" hidden>
+    <div id="overview-task">—</div>
+    <label for="overview-progress" id="overview-progress-label">TODO</label>
+    <progress id="overview-progress" class="ui-progress" max="1" value="0"></progress>
+    <div class="ui-metrics">
+      <div class="ui-metric"><strong id="overview-pending">—</strong><small>Входящие</small></div>
+      <div class="ui-metric"><strong id="overview-jobs">—</strong><small>Jobs</small></div>
+      <div class="ui-metric"><strong id="overview-messages">—</strong><small>В чате</small></div>
+    </div>
+  </div>
+  <div class="agent-actions"><button class="primary" id="start">Старт</button><button class="secondary" id="stop">Стоп</button><button class="primary" id="show-hud" disabled>HUD</button></div>
+</section>
+<div id="action-feedback" role="status" class="ui-muted"></div>
+<div class="quick-links">
+  <a class="quick-link" href="queue.html">Отложенные сообщения</a>
+  <button class="secondary" id="open-side-panel" type="button">Рабочая панель ↗</button>
 </div>
-
-<section class="section">
-<div class="section-title">СЕРВЕР</div>
+<details class="section" id="server-settings"><summary>Сервер и Dashboard</summary>
 <label for="server">Адрес Agent Network</label>
 <input id="server" type="url" spellcheck="false" placeholder="http://127.0.0.1:8787">
 <div class="server-actions">
@@ -99,12 +151,12 @@ small.hint{display:block;color:#8096af;font-size:10px;margin:9px 0 0;line-height
 <button class="ghost" id="open-dashboard">↗ Панель состояния</button>
 </div>
 <small class="hint">При смене сервера сначала остановите агента. Для удалённого адреса нужен доступный HTTPS endpoint.</small>
-</section>
+</details>
 
-<section class="section">
-<div class="section-title">АГЕНТ · ЭТОТ ЧАТ</div>
+<details class="section" id="agent-settings" open><summary>Агент · привязка и профиль</summary>
 <div class="agent-actions"><label for="name" style="flex:1">Имя</label><button class="ghost" id="refresh-agents" type="button">↻ Обновить список</button></div>
 <input id="name" maxlength="167" autocomplete="off" placeholder="Введи имя или выбери агента ниже">
+<label for="agent-filter" id="agent-filter-label">Фильтр каталога</label><input id="agent-filter" type="search" placeholder="Имя, роль, платформа, команда">
 <div id="known-agents" class="agent-picker" aria-label="Сохранённые агенты" hidden></div>
 <small id="catalog-info" class="hint"></small>
 <small id="agent-source" class="hint">Можно выбрать агента сервера для привязки или локального агента для переноса.</small>
@@ -126,7 +178,7 @@ small.hint{display:block;color:#8096af;font-size:10px;margin:9px 0 0;line-height
 <label for="role">Роль</label><input id="role" maxlength="120" placeholder="Frontend developer">
 <label for="purpose">Назначение</label><input id="purpose" maxlength="1000" placeholder="Работа над интерфейсом">
 <label for="description">Описание и возможности</label><textarea id="description" maxlength="2000" placeholder="Что агент умеет и за что отвечает"></textarea>
-<div class="agent-actions"><button class="primary" id="start">Старт</button><button class="secondary" id="stop">Стоп</button><button class="ghost" id="unlink" disabled>Отвязать</button></div>
+<div class="agent-actions"><button class="secondary" id="save-profile" hidden>Применить профиль</button><button class="ghost" id="unlink" disabled>Отвязать</button></div>
 <div class="agent-actions"><button class="secondary" id="repeat-bootstrap" disabled
   title="Отправить агенту идентичность и инструкции MCP">↻ Отправить инструкции агенту</button>
   <button class="secondary" id="copy-bootstrap" type="button" disabled
@@ -141,22 +193,19 @@ small.hint{display:block;color:#8096af;font-size:10px;margin:9px 0 0;line-height
     <button class="secondary" id="cancel-migration">Отмена</button>
   </div>
 </div>
-<div class="agent-actions"><button class="ghost" id="show-hud" disabled>◈ Показать плавающее окно</button></div>
-<small class="hint">Привязка и перенос не прерывают генерацию ответа и не отправляют сообщений. Если у пустой страницы ещё нет ID беседы, расширение дождётся первого сообщения пользователя, затем покажет точный URL для подтверждения привязки — без служебной переписки. Инструкции можно отправить или скопировать кнопкой; первый PUSH тоже представит агента. Скопированный текст содержит приватный токен. Плавающее окно открывается только этой кнопкой.</small>
-</section>
 
-<section class="section" id="todo-section" hidden>
-  <div class="section-title">TODO · ТЕКУЩАЯ ЗАДАЧА</div>
+<small class="hint">Привязка и перенос не прерывают генерацию ответа и не отправляют сообщений. Если у пустой страницы ещё нет ID беседы, расширение дождётся первого сообщения пользователя, затем покажет точный URL для подтверждения привязки — без служебной переписки. Инструкции можно отправить или скопировать кнопкой; первый PUSH тоже представит агента. Скопированный текст содержит приватный токен. Плавающее окно открывается только этой кнопкой.</small>
+</details>
+
+<details class="section" id="todo-section" hidden><summary>Текущая задача · TODO</summary>
   <div id="todo-list" class="todo-list" role="status">Загрузка…</div>
   <small class="hint">Напоминания после 5 минут простоя активного агента.</small>
-</section>
-<section class="section" id="jobs-section" hidden>
-  <div class="section-title">JOBS · АКТИВНЫЕ И ПОСЛЕДНИЕ ЦЕПОЧКИ</div>
+</details>
+<details class="section" id="jobs-section" hidden><summary>Jobs · активные и последние</summary>
   <div id="jobs-list" class="job-list" role="status">Загрузка…</div>
   <div class="agent-actions"><button class="secondary" id="jobs-refresh" type="button">↻ Обновить Jobs</button></div>
-</section>
-<section class="section" id="schedule-section" hidden>
-  <div class="section-title">РАСПИСАНИЕ · ЭТОТ АГЕНТ</div>
+</details>
+<details class="section" id="schedule-section" hidden><summary>Расписание</summary>
   <label class="schedule-toggle"><input type="checkbox" id="schedule-enabled">
     Включить периодическое пробуждение</label>
   <label for="schedule-interval">Повторять</label>
@@ -177,10 +226,9 @@ small.hint{display:block;color:#8096af;font-size:10px;margin:9px 0 0;line-height
   <small class="hint">Работает, пока открыт Chrome и чат агента. Пропускает занятой чат
   и черновики, повторяет попытку в следующем интервале.
   «Стоп» агента приостанавливает отправку.</small>
-</section>
+</details>
 
-<section class="section" id="admin-section">
-  <div class="section-title">КОМАНДЫ · УПРАВЛЕНИЕ АДМИНИСТРАТОРОМ</div>
+<details class="section" id="admin-section"><summary>Администрирование · команды</summary>
   <small class="hint">Создание нового агента и назначение команд требуют admin-token сервера. Существующий агент продолжит работать со своим токеном. Токен хранится только в расширении, отдельно для каждого сервера.</small>
   <label for="admin-token">Admin token (один раз для сервера)</label>
   <input id="admin-token" type="password" autocomplete="off" spellcheck="false"
@@ -202,10 +250,14 @@ small.hint{display:block;color:#8096af;font-size:10px;margin:9px 0 0;line-height
     <button class="primary" id="team-save" disabled>Сохранить команды</button>
   </div>
   <small class="hint">Можно выбрать несколько команд. Для удаления нажми × рядом с названием и сохрани. Агент должен состоять минимум в одной команде.</small>
-</section>
+</details>
 
-<div id="status" role="status">Проверяю состояние…</div>
+<details class="section"><summary>Внешний вид</summary><label for="popup-theme">Тема</label><select id="popup-theme"><option value="system">Системная</option><option value="dark">Тёмная</option><option value="light">Светлая</option></select><small class="hint">Глобальные сочетания: Alt+Shift+H — HUD, Alt+Shift+U — боковая панель. Можно перенастроить в chrome://extensions/shortcuts.</small></details>
+<details class="section" id="diagnostics"><summary>Диагностика</summary><div id="status">Проверяю состояние…</div>
 <small class="hint">Пробуждение передаёт только сигнал. Агент получает и подтверждает сообщения через MCP. Приватный токен сохраняется в браузере и попадает в первоначальный промпт чата.</small>
+</details>
+
+<dialog id="popup-palette"><div class="overview-head"><strong>Команды</strong><button id="popup-palette-close" class="ghost" aria-label="Закрыть">×</button></div><label for="popup-palette-search">Поиск команды</label><input id="popup-palette-search" type="search"><div id="popup-palette-list"></div></dialog>
 <script src="agent-status.js"></script>
 <script src="popup.js"></script>
 </body>

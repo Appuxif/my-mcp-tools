@@ -18,6 +18,11 @@
   let agentId = null;
   let boundChatUrl = '';
   let mode = 'full';
+  let activeTab = 'overview';
+  const defaultLayout=()=>({width:null,height:null,dock:'free',theme:'system',widgets:{counts:true,signals:true},autoCollapse:false});
+  let layout=defaultLayout();
+  let scrollPositions={};
+  let resizing=null;
   let position = null;
   let dragging = null;
   let polling = false;
@@ -50,6 +55,7 @@
     shadow=host.attachShadow({mode:'closed'});
     const css=chrome.runtime.getURL('agent-hud.css');
     shadow.innerHTML=[
+      '<link rel="stylesheet" href="'+chrome.runtime.getURL('ui-tokens.css')+'">',
       '<link rel="stylesheet" href="'+css+'">',
       '<section class="card" aria-label="Agent Network">',
       '  <div id="drag-handle" class="header">',
@@ -59,19 +65,44 @@
       '      <div id="name" class="name">Агент</div>',
       '    </div>',
       '    <div class="actions">',
+      '      <button type="button" id="hud-settings" class="icon-button" aria-label="Настройки панели" aria-expanded="false" title="Настройки панели">⚙</button>',
       '      <button type="button" id="collapse" class="icon-button" aria-label="Свернуть" title="Свернуть">−</button>',
       '      <button type="button" id="hide" class="icon-button" aria-label="Скрыть в значок" title="Скрыть в значок">×</button>',
       '    </div>',
       '  </div>',
-      '  <div id="hud-body" class="body" tabindex="0" role="region" aria-label="Состояние и задачи агента">',
+      '<div id="compact-summary" class="compact-summary"><span id="compact-state">—</span> · <span id="compact-pending">—</span> входящих · <span id="compact-jobs">—</span> Jobs <span id="compact-todos"></span></div>',
+      '<div id="layout-settings" class="layout-settings" hidden>',
+      '  <div class="layout-actions"><button id="dock-left" type="button">Слева</button><button id="dock-right" type="button">Справа</button><button id="dock-free" type="button">Свободно</button></div>',
+      '  <label>Ширина <select id="hud-width"><option value="">Авто</option><option value="320">320 px</option><option value="400">400 px</option><option value="500">500 px</option></select></label>',
+      '  <label>Высота <select id="hud-height"><option value="">Авто</option><option value="360">360 px</option><option value="480">480 px</option><option value="640">640 px</option></select></label>',
+      '  <label>Тема <select id="hud-theme"><option value="system">Системная</option><option value="dark">Тёмная</option><option value="light">Светлая</option></select></label>',
+      '  <label><input id="widget-counts-toggle" type="checkbox" checked> Счётчики беседы</label>',
+      '  <label><input id="widget-signals-toggle" type="checkbox" checked> Диагностика</label>',
+      '  <label><input id="auto-collapse-toggle" type="checkbox"> Сворачивать при простое</label>',
+      '  <div class="layout-actions"><button id="hud-reset" type="button">Сбросить положение</button><button id="hud-palette" type="button">Команды</button></div>',
+      '</div>',
+      '<div id="hud-command" class="layout-settings" hidden><label for="hud-command-search">Найти команду</label><input id="hud-command-search" type="search"><div id="hud-command-results"></div><button id="hud-command-close" type="button">Закрыть</button></div>',
+      '<div id="hud-tabs" class="ui-tabs hud-tabs" role="tablist" aria-label="Разделы панели">',
+      '<button id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview" tabindex="0">Обзор</button>',
+      '<button id="tab-chats" role="tab" aria-selected="false" aria-controls="panel-chats" tabindex="-1">Чаты</button>',
+      '<button id="tab-jobs" role="tab" aria-selected="false" aria-controls="panel-jobs" tabindex="-1">Jobs</button>',
+      '<button id="tab-todos" role="tab" aria-selected="false" aria-controls="panel-todos" tabindex="-1">TODO</button>',
+      '</div>',
+      '<div id="hud-body" class="body" tabindex="0" role="region" aria-label="Состояние и задачи агента">',
+      '<div id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">',
       '    <div class="statusline">',
       '      <span id="ui-state" class="status-pill">Подключаюсь</span>',
       '      <span id="role" class="role"></span>',
       '    </div>',
+      '<div id="state-reason" class="ui-muted"></div>',
+      '    <div class="task"><span class="task-label">Задача</span>',
+      '      <span id="task" class="task-text">—</span></div>',
+      '<div class="task-progress"><span id="overview-todo-label">TODO · —</span><progress id="overview-todo-progress" class="ui-progress" max="1" value="0" aria-label="Прогресс TODO"></progress></div>',
       '    <div class="stats">',
       '      <div class="stat"><strong id="pending">—</strong><small>Входящая очередь</small></div>',
       '      <div class="stat"><strong id="sent">—</strong><small>Отправлено за 24 ч</small></div>',
       '    </div>',
+      '<div id="widget-counts">',
       '    <div class="section-label">ТЕКУЩАЯ БЕСЕДА CHATGPT</div>',
       '    <div class="chat-session-counts">',
       '      <div><strong id="chat-user-count">—</strong><small>Пользователь</small></div>',
@@ -79,6 +110,16 @@
       '      <div><strong id="chat-total-count">—</strong><small>Всего</small></div>',
       '    </div>',
       '    <div id="chat-count-note" class="chat-count-note">Ожидание метаданных конца беседы</div>',
+      '</div>',
+      '    <div id="widget-signals" class="signals">',
+      '      <div class="signal">MCP <strong id="mcp">—</strong></div>',
+      '      <div class="signal">PUSH <strong id="push">—</strong></div>',
+      '      <div class="signal">Статус <strong id="task-state">—</strong></div>',
+      '      <div class="signal">Wake <strong id="wake">—</strong></div>',
+      '    </div>',
+      '    <div id="alert" class="alert" hidden></div>',
+      '</div>',
+      '<div id="panel-chats" role="tabpanel" aria-labelledby="tab-chats" hidden>',
       '    <div class="section-label">ПОСЛЕДНИЕ СООБЩЕНИЯ</div>',
       '    <div class="message out"><span class="arrow">↗</span>',
       '      <span id="last-out" class="message-name">Нет сообщений</span>',
@@ -88,26 +129,26 @@
       '      <span id="last-in" class="message-name">Нет сообщений</span>',
       '      <span id="last-in-time" class="message-meta"></span>',
       '    </div>',
-      '    <div class="task"><span class="task-label">Задача</span>',
-      '      <span id="task" class="task-text">—</span></div>',
+      '<button type="button" id="open-chat-viewer" class="dashboard wide">Открыть историю переписок</button>',
+      '</div>',
+      '<div id="panel-todos" role="tabpanel" aria-labelledby="tab-todos" hidden>',
       '    <div id="todo-row" class="jobs-section" hidden><div class="section-label">TODO · ТЕКУЩАЯ ЗАДАЧА</div>',
       '      <div id="todos" class="todo-list"></div></div>',
+      '<div id="todos-empty" class="ui-muted" hidden>Нет TODO</div>',
+      '</div>',
+      '<div id="panel-jobs" role="tabpanel" aria-labelledby="tab-jobs" hidden>',
       '    <div id="jobs-row" class="jobs-section" hidden><div class="section-label">JOBS · АКТИВНЫЕ И ПОСЛЕДНИЕ ЦЕПОЧКИ</div>',
       '      <div id="jobs" class="job-list"></div></div>',
-      '    <div class="signals">',
-      '      <div class="signal">MCP <strong id="mcp">—</strong></div>',
-      '      <div class="signal">PUSH <strong id="push">—</strong></div>',
-      '      <div class="signal">Статус <strong id="task-state">—</strong></div>',
-      '      <div class="signal">Wake <strong id="wake">—</strong></div>',
-      '    </div>',
-      '    <div id="alert" class="alert" hidden></div>',
-      '  </div>',
+      '<div id="jobs-empty" class="ui-muted" hidden>Нет активных Jobs</div>',
+      '</div>',
+      '</div>',
       '  <div class="footer">',
       '      <div class="footer-buttons">',
       '        <button type="button" id="messages" class="dashboard" title="Переписка этого агента">✉ Чаты</button>',
       '        <button type="button" id="dashboard" class="dashboard">↗ Дашборд</button>',
       '      </div>',
       '      <span id="updated" class="timestamp">Загрузка…</span>',
+      '      <button id="resize-handle" type="button" class="resize-handle" aria-label="Изменить размер панели стрелками" title="Потяните или используйте стрелки">◢</button>',
       '  </div>',
       '</section>',
       '<button type="button" id="restore" class="bubble" aria-label="Показать Agent Network"',
@@ -154,6 +195,18 @@
       catch { text('updated','Не удалось открыть'); }
     });
     el('messages').addEventListener('click', () => void openViewer());
+    el('open-chat-viewer').addEventListener('click', () => void openViewer());
+    for(const tab of ['overview','chats','jobs','todos']){
+      el('tab-'+tab).addEventListener('click',()=>changeTab(tab));
+      el('tab-'+tab).addEventListener('keydown',event=>{
+        const tabs=['overview','chats','jobs','todos'];
+        const index=tabs.indexOf(tab);
+        const next=event.key==='ArrowRight'?tabs[(index+1)%tabs.length]:
+          event.key==='ArrowLeft'?tabs[(index+tabs.length-1)%tabs.length]:
+          event.key==='Home'?tabs[0]:event.key==='End'?tabs[tabs.length-1]:null;
+        if(next){event.preventDefault();event.stopPropagation();changeTab(next);el('tab-'+next).focus();}
+      });
+    }
     el('chat-close').addEventListener('click', closeViewer);
     el('chat-shade').addEventListener('click', closeViewer);
     el('chat-refresh').addEventListener('click', () => {
@@ -165,14 +218,21 @@
           el('chat-scroll').scrollTop <= 90) void loadViewerPage();
     });
     shadow.addEventListener('keydown', event => {
-      if (!viewerOpen) return;
+      if (!viewerOpen) {
+        if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){
+          event.preventDefault();event.stopPropagation();openPalette();
+        }else if(event.key==='Escape'&&!el('hud-command').hidden){
+          event.preventDefault();event.stopPropagation();closePalette();
+        }
+        return;
+      }
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
         closeViewer();
       } else if (event.key === 'Tab') {
         // Keep focus within the modal, not in ChatGPT's composer.
-        const elements = [...el('chat-modal').querySelectorAll('button:not([disabled]):not([hidden])')];
+        const elements = [...el('chat-modal').querySelectorAll('button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),[tabindex="0"]')].filter(node=>!node.closest('[hidden]'));
         if (!elements.length) return;
         const first = elements[0], last = elements[elements.length - 1];
         if (event.shiftKey && shadow.activeElement === first) {
@@ -184,9 +244,60 @@
         }
       }
     });
+    el('hud-settings').addEventListener('click',()=>{
+      const panel=el('layout-settings');
+      panel.hidden=!panel.hidden;
+      el('hud-settings').setAttribute('aria-expanded',String(!panel.hidden));
+      if(!panel.hidden)el('hud-width').focus();
+    });
+    for(const dock of ['left','right','free'])el('dock-'+dock).addEventListener('click',()=>{
+      layout.dock=dock;if(dock==='free')position=null;
+      applyLayout();void savePreferences();
+    });
+    for(const key of ['width','height'])el('hud-'+key).addEventListener('change',()=>{
+      layout[key]=Number(el('hud-'+key).value)||null;applyLayout();void savePreferences();
+    });
+    el('hud-theme').addEventListener('change',()=>{layout.theme=el('hud-theme').value;applyLayout();void savePreferences();});
+    for(const widget of ['counts','signals'])el('widget-'+widget+'-toggle').addEventListener('change',()=>{
+      layout.widgets[widget]=el('widget-'+widget+'-toggle').checked;applyLayout();void savePreferences();
+    });
+    el('auto-collapse-toggle').addEventListener('change',()=>{
+      layout.autoCollapse=el('auto-collapse-toggle').checked;void savePreferences();
+    });
+    el('hud-reset').addEventListener('click',()=>{
+      layout={...layout,width:null,height:null,dock:'free'};position=null;applyLayout();void savePreferences();
+    });
+    el('hud-palette').addEventListener('click',openPalette);
+    el('hud-command-close').addEventListener('click',closePalette);
+    el('hud-command-search').addEventListener('input',renderPalette);
+    AgentNetworkStatus.bindPaletteKeys(el('hud-command-search'),el('hud-command-results'));
+    el('resize-handle').addEventListener('pointerdown',event=>{
+      if(event.button!==0||mode!=='full')return;
+      const rect=host.getBoundingClientRect();
+      resizing={id:event.pointerId,x:event.clientX,y:event.clientY,width:rect.width,height:rect.height,left:rect.left,top:rect.top};
+      if(layout.dock==='free')position={x:rect.left,y:rect.top};
+      event.preventDefault();el('resize-handle').setPointerCapture?.(event.pointerId);
+    });
+    el('resize-handle').addEventListener('keydown',event=>{
+      if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(event.key))return;
+      const rect=host.getBoundingClientRect();
+      setSize(rect.width+(event.key==='ArrowRight'?20:event.key==='ArrowLeft'?-20:0),
+        rect.height+(event.key==='ArrowDown'?20:event.key==='ArrowUp'?-20:0));
+      event.preventDefault();event.stopPropagation();void savePreferences();
+    });
     el('drag-handle').addEventListener('pointerdown',startDrag);
-    window.addEventListener('pointermove',moveDrag);
-    window.addEventListener('pointerup',endDrag);
+    window.addEventListener('pointermove',event=>{
+      if(resizing?.id===event.pointerId){
+        const dx=event.clientX-resizing.x;
+        setSize(resizing.width+(layout.dock==='right'?-dx:dx),resizing.height+event.clientY-resizing.y,true);
+      }else moveDrag(event);
+    });
+    const finishPointer=event=>{
+      if(resizing?.id===event.pointerId){resizing=null;applyLayout();void savePreferences();}
+      else endDrag(event);
+    };
+    window.addEventListener('pointerup',finishPointer);
+    window.addEventListener('pointercancel',finishPointer);
     window.addEventListener('resize',clampPosition);
   }
 
@@ -365,8 +476,72 @@
     }
   }
 
+  function setSize(width,height,preview=false){
+    layout.width=Math.round(Math.min(800,Math.max(260,width)));
+    layout.height=Math.round(Math.min(1000,Math.max(280,height)));
+    if(preview){host.style.setProperty('--hud-width',layout.width+'px');host.style.setProperty('--hud-height',layout.height+'px');clampPosition();}
+    else applyLayout();
+  }
+  function applyLayout(){
+    host.dataset.theme=layout.theme;
+    host.dataset.dock=layout.dock;
+    for(const key of ['width','height']){
+      if(layout[key])host.style.setProperty('--hud-'+key,layout[key]+'px');
+      else host.style.removeProperty('--hud-'+key);
+      const control=el('hud-'+key);
+      if(control.options){
+        const custom=[...control.options].find(option=>option.dataset.custom==='true');
+        if(custom)custom.remove();
+        if(layout[key]&&![...control.options].some(option=>Number(option.value)===layout[key])){
+          const option=document.createElement('option');option.value=String(layout[key]);
+          option.textContent=layout[key]+' px';option.dataset.custom='true';control.append(option);
+        }
+      }
+      control.value=String(layout[key]||'');
+    }
+    el('hud-theme').value=layout.theme;
+    for(const widget of ['counts','signals']){
+      el('widget-'+widget).hidden=!layout.widgets[widget];
+      el('widget-'+widget+'-toggle').checked=layout.widgets[widget];
+    }
+    el('auto-collapse-toggle').checked=layout.autoCollapse;
+    for(const dock of ['left','right','free'])
+      el('dock-'+dock).setAttribute('aria-pressed',String(layout.dock===dock));
+    clampPosition();
+  }
+  function openPalette(){
+    if(mode!=='full')changeMode('full');
+    el('hud-command').hidden=false;el('hud-command-search').value='';
+    renderPalette();el('hud-command-search').focus();
+  }
+  function closePalette(){
+    el('hud-command').hidden=true;el('hud-settings').focus();
+  }
+  function renderPalette(){
+    const commands=[
+      ['Обзор',()=>changeTab('overview')],['Чаты',()=>changeTab('chats')],
+      ['Jobs',()=>changeTab('jobs')],['TODO',()=>changeTab('todos')],
+      ['Свернуть',()=>changeMode('collapsed')],['В историю переписок',()=>void openViewer()],
+      ['Закрепить слева',()=>{layout.dock='left';applyLayout();void savePreferences();}],
+      ['Закрепить справа',()=>{layout.dock='right';applyLayout();void savePreferences();}],
+      ['Сбросить положение',()=>{layout.dock='free';position=null;layout.width=null;layout.height=null;applyLayout();void savePreferences();}]
+    ];
+    const query=el('hud-command-search').value.toLocaleLowerCase();
+    const target=el('hud-command-results');target.replaceChildren();
+    for(const [label,action] of commands.filter(c=>c[0].toLocaleLowerCase().includes(query))){
+      const button=document.createElement('button');button.type='button';button.textContent=label;
+      button.addEventListener('click',()=>{closePalette();action();});target.append(button);
+    }
+  }
+
   function clampPosition() {
     if(!host) return;
+    if(layout.dock!=='free'){
+      host.style.left=layout.dock==='left'?'8px':'auto';
+      host.style.right=layout.dock==='right'?'8px':'auto';
+      host.style.setProperty('--hud-top','8px');
+      return;
+    }
     if(!position) {
       // Default placement is responsive CSS; remove stale inline coordinates
       // when a different agent has no saved drag position.
@@ -376,7 +551,7 @@
       return;
     }
     const preferredWidth=mode === 'icon' ? 45 :
-      mode === 'collapsed' ? 225 : innerWidth<=600 ? 270 : 300;
+      mode === 'collapsed' ? 270 : layout.width||(innerWidth<=600 ? 270 : 300);
     const width=mode === 'icon' ? preferredWidth :
       Math.min(preferredWidth,Math.max(0,innerWidth-16));
     // Leave room for the header, footer and usable scroll area in full mode.
@@ -393,6 +568,7 @@
   function startDrag(event) {
     if(event.button !== 0 || event.target.closest('button')) return;
     const rect=host.getBoundingClientRect();
+    layout.dock='free';host.dataset.dock='free';
     dragging={
       pointer:event.pointerId, clientX:event.clientX,clientY:event.clientY,
       left:rect.left,top:rect.top
@@ -405,17 +581,39 @@
       x:dragging.left+event.clientX-dragging.clientX,
       y:dragging.top+event.clientY-dragging.clientY
     };
+    dragging.rawX=position.x;
     clampPosition();
   }
   function endDrag(event) {
     if(!dragging || event.pointerId !== dragging.pointer) return;
+    const x=dragging.rawX;
     dragging=null;
+    const width=mode==='collapsed'?270:layout.width||(innerWidth<=600?270:300);
+    if(Number.isFinite(x)&&Math.abs(x-4)<=16)layout.dock='left';
+    else if(Number.isFinite(x)&&Math.abs(x-(innerWidth-Math.min(width,innerWidth-16)-4))<=16)
+      layout.dock='right';
+    applyLayout();
     void savePreferences();
+  }
+
+  function changeTab(value,save=true){
+    if(!['overview','chats','jobs','todos'].includes(value))value='overview';
+    if(value!==activeTab)scrollPositions[activeTab]=el('hud-body').scrollTop||0;
+    activeTab=value;
+    for(const tab of ['overview','chats','jobs','todos']){
+      const selected=tab===value;
+      el('panel-'+tab).hidden=!selected;
+      el('tab-'+tab).setAttribute('aria-selected',String(selected));
+      el('tab-'+tab).tabIndex=selected?0:-1;
+    }
+    el('hud-body').scrollTop=scrollPositions[value]||0;
+    if(save)void savePreferences();
   }
 
   function changeMode(value,save=true) {
     mode=value;
     host.dataset.mode=value;
+    if(value!=='full'){el('layout-settings').hidden=true;el('hud-command').hidden=true;el('hud-settings').setAttribute('aria-expanded','false');}
     text('collapse',value === 'collapsed' ? '▢' : '−');
     el('collapse').title=value === 'collapsed' ? 'Развернуть' : 'Свернуть';
     el('collapse').setAttribute('aria-label',el('collapse').title);
@@ -423,6 +621,8 @@
     if(save) void savePreferences();
   }
   async function loadPreferences(id) {
+    position=null;layout=defaultLayout();scrollPositions={};current=null;
+    applyLayout();changeTab('overview',false);
     try {
       const response=await chrome.runtime.sendMessage({
         type:'network:hud-preferences-get',agentId:id,
@@ -432,6 +632,15 @@
       if(id!==agentId) return;
       position=Number.isFinite(pref.x) && Number.isFinite(pref.y)
         ? {x:pref.x,y:pref.y} : null;
+      layout={
+        width:Number.isFinite(pref.width)?pref.width:null,height:Number.isFinite(pref.height)?pref.height:null,
+        dock:['left','right','free'].includes(pref.dock)?pref.dock:'free',
+        theme:['dark','light','system'].includes(pref.theme)?pref.theme:'system',
+        widgets:{counts:pref.widgets?.counts!==false,signals:pref.widgets?.signals!==false},
+        autoCollapse:pref.autoCollapse===true,
+      };
+      applyLayout();
+      changeTab(pref.tab||'overview',false);
       changeMode(['full','collapsed','icon'].includes(pref.mode) ? pref.mode : 'full',false);
     } catch { /* preference is optional */ }
   }
@@ -440,7 +649,7 @@
     try {
       await chrome.runtime.sendMessage({
         type:'network:hud-preferences-set',agentId,
-        pref:{mode,x:position?.x ?? null,y:position?.y ?? null},
+        pref:{mode,x:position?.x ?? null,y:position?.y ?? null,tab:activeTab,...layout},
       });
     } catch { /* preference is optional */ }
   }
@@ -459,14 +668,33 @@
   function draw(data) {
     const body=el('hud-body');
     const scrollTop=body.scrollTop;
+    const previous=current;
     current=data;
+    if(layout.autoCollapse && previous?.ui==='busy' && data.ui==='idle' &&
+       mode==='full' && !viewerOpen && el('layout-settings').hidden && el('hud-command').hidden &&
+       !shadow.activeElement && data.status?.taskStatus!=='working' &&
+       !AgentNetworkStatus.activeJobs(data.status?.jobs).length && data.status?.pending===0)
+      changeMode('collapsed');
     text('name',data.name || 'Agent Network',data.name || '');
     const status=data.status;
+    const model=AgentNetworkStatus.presentation(data);
+    text('state-reason',model.reason+' · '+model.connection);
+    text('compact-state',model.label);
+    text('compact-pending',model.pending??'—');
+    text('compact-jobs',status?model.runningJobs:'—');
+    text('compact-todos',model.progress?' · TODO '+model.progress.done+'/'+model.progress.total:'');
+    text('overview-todo-label',model.progress?'TODO '+model.progress.done+'/'+model.progress.total:'TODO · нет данных');
+    el('overview-todo-progress').max=model.progress?.total||1;
+    el('overview-todo-progress').value=model.progress?.done||0;
+    el('overview-todo-progress').hidden=!model.progress?.total;
+    text('tab-chats','Чаты'+(model.pending?' ('+model.pending+')':''));
+    text('tab-jobs','Jobs'+(model.runningJobs?' ('+model.runningJobs+')':''));
+    text('tab-todos','TODO'+(model.progress?.total?' '+model.progress.done+'/'+model.progress.total:''));
     text('role',status?.role || data.role || '');
     const ui=data.active ? data.ui || 'unknown' : 'stopped';
     const badge=el('ui-state');
-    badge.textContent= data.loading ? 'Подключаюсь…' : !data.active ? 'Остановлен' :
-      data.error ? 'Нет связи' : labels[ui] || labels.unknown;
+    badge.textContent=model.label;
+    badge.setAttribute('data-tone',model.tone);
     badge.className='status-pill'+(!data.active || data.error ? ' off' :
       ui === 'busy' || ui === 'draft' ? ' warn' : '');
     el('dot').className='dot'+(data.connected ?
@@ -494,9 +722,13 @@
     text('task-state',status ? labels[status.taskStatus] || status.taskStatus : '—');
     AgentNetworkStatus.renderTodos(el('todos'),status?.todos,document);
     el('todo-row').hidden=!status?.todos?.length;
+    el('todos-empty').hidden=!!status?.todos?.length;
+    text('todos-empty',Array.isArray(status?.todos)?'Нет TODO':'TODO недоступны');
     const count=AgentNetworkStatus.renderActiveJobs(el('jobs'),status?.jobs,
       status?.serverNow??Date.now()/1000,document);
     el('jobs-row').hidden=!count;
+    el('jobs-empty').hidden=!!count;
+    text('jobs-empty',status?'Нет активных Jobs':'Jobs недоступны');
     const push=el('push');
     push.textContent=data.connected
       ? (labels[status?.adapter?.state] || status?.adapter?.state || 'Online')
@@ -508,7 +740,7 @@
     alert.hidden=!!data.loading || (!data.error && !!status);
     if(!alert.hidden) alert.textContent=data.error
       ? 'Сервер недоступен' : 'Агент не найден на сервере. Проверьте регистрацию.';
-    text('updated',data.updatedAt ? 'Обновлено '+ago(data.updatedAt/1000) : 'Загрузка…');
+    text('updated',data.updatedAt ? (data.error?'Устарело · ':'Обновлено ')+ago(data.updatedAt/1000) : 'Загрузка…');
     if(Number.isFinite(scrollTop))body.scrollTop=scrollTop;
   }
 
@@ -545,18 +777,20 @@
         mode='full';
         await loadPreferences(agentId);
       }
+      if(requestedGeneration!==revealGeneration || agentId!==response.agentId)return;
       if(location.href!==response.chatUrl) {
         closeViewer();
         host.hidden=true;
         return;
       }
       boundChatUrl=response.chatUrl;
-      draw(response);
+      if(response.authRejected)closeViewer();
+      draw(response.error && !response.authRejected && current?.agentId===response.agentId && current.status
+        ? {...response,status:current.status,updatedAt:current.updatedAt}:response);
       host.hidden=false;
     } catch {
-      if(host && current) {
-        draw({...current,error:'Network unavailable',status:null,
-              connected:false,updatedAt:Date.now()});
+      if(host && current && requestedGeneration===revealGeneration && boundChatUrl===location.href) {
+        draw({...current,error:'Network unavailable',connected:false});
       }
     } finally {
       polling=false;
@@ -597,6 +831,13 @@
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, respond) => {
+    if(message?.type==='network:ui-invalidate'){
+      if(host&&!host.hidden){
+        if(boundChatUrl!==location.href){closeViewer();host.hidden=true;}
+        else void poll();
+      }
+      return false;
+    }
     if (message?.type !== 'network:hud-show') return false;
     void showOnStart(message)
       .then(respond)

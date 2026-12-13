@@ -161,3 +161,17 @@ test('group HUD activity counts each outgoing post once and merges latest direct
   assert.equal(data.lastInbound.peer,'💬 Review');
   assert.deepEqual(data.recent.map(x=>x.direction),['in','out']);
 });
+
+test('V2 presentation distinguishes runtime, task, job, draft and unavailable data',()=>{
+  const model=AgentNetworkStatus.presentation;
+  assert.equal(model({active:true,connected:true,ui:'busy',status:{taskStatus:'blocked',jobs:[{status:'running'}]}}).label,'Генерация');
+  assert.equal(model({active:true,ui:'draft',status:{jobs:[{status:'running'}]}}).label,'Черновик');
+  assert.equal(model({active:true,ui:'idle',status:{runningJobs:2}}).label,'Выполняет Job');
+  assert.equal(model({active:true,ui:'idle',status:{taskStatus:'blocked'}}).label,'Ожидает');
+  assert.equal(model({active:false,stopReason:'conversation_too_large',ui:'idle'}).tone,'danger');
+  assert.equal(model({active:true,error:'offline',status:{pending:4}}).pending,4);
+  assert.equal(model({active:true,error:'offline',ui:'idle'}).tone,'warning');
+  assert.equal(model({active:false,ui:'busy'}).label,'Остановлен');
+  assert.equal(model({active:true,ui:'unknown'}).pending,null);
+  assert.deepEqual(model({status:{todos:[{done:true},{done:false}]}}).progress,{done:1,total:2});
+});

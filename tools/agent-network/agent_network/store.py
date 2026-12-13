@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .mcp_debug import is_secret_field, redact
 from .jobs import JobsMixin, SCHEMA as JOB_SCHEMA
+from .ui_revision import init_ui_revisions
 from .conversations import ConversationsMixin
 from .todos import TodosMixin
 from .tasks import TasksMixin
@@ -338,6 +339,7 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
         self._init_conversations()
         self._init_todos()
         self._init_tasks()
+        init_ui_revisions(self)
         # Enable incremental compaction on new and existing file-backed DBs.
         # Existing databases need a one-time VACUUM to change auto_vacuum mode.
         if path != ":memory:":

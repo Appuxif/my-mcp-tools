@@ -8,7 +8,31 @@ let confirmedPreview=null;
 let adminReady=false;
 let selectedTeams=[];
 let availableTeams=[];
-const show = text => { $('status').textContent = text; };
+const show = text => { $('status').textContent = text; $('action-feedback').textContent = String(text).split('\n')[0]; };
+let overviewData=null,overviewStatus=null,overviewIdentity;
+function drawOverview(){
+  const entry=overviewData?.entry;
+  const model=AgentNetworkStatus.presentation({active:entry?.active,connected:overviewData?.connected,ui:overviewData?.ui?.state,stopReason:entry?.stopReason,status:overviewStatus,error:overviewData?.error});
+  $('overview-name').textContent=entry?.name||'Чат не привязан';
+  $('overview-state').textContent=entry?model.label:'Не привязан';
+  $('overview-state').setAttribute?.('data-tone',entry?model.tone:'neutral');
+  $('overview-reason').textContent=entry?model.reason+' · '+model.connection:'Выбери или создай агента';
+  $('overview-bound').hidden=!entry;
+  $('start').hidden=!!entry?.active&&!!overviewData?.connected;
+  $('start').textContent=!entry?'Привязать':entry.active?'Переподключить':'Продолжить';
+  $('stop').hidden=!entry?.active;
+  $('save-profile').hidden=!entry;
+  $('agent-filter').hidden=!!entry;$('agent-filter-label').hidden=!!entry;
+  $('overview-task').textContent=overviewStatus?.task||'Нет активной задачи';
+  $('overview-pending').textContent=model.pending??'—';
+  $('overview-jobs').textContent=overviewStatus?model.runningJobs:'—';
+  $('overview-messages').textContent=overviewData?.chatSession?.total??'—';
+  $('overview-progress-label').textContent=model.progress?'TODO '+model.progress.done+'/'+model.progress.total:'TODO · нет данных';
+  $('overview-progress').max=model.progress?.total||1;
+  $('overview-progress').value=model.progress?.done||0;
+  $('overview-progress').hidden=!model.progress?.total;
+}
+
 const nameKey = name => name.trim().toLocaleLowerCase();
 // Selection values must be unique even if stale local records share a name.
 const agentOption = agent => knownAgents.filter(a=>a.name===agent.name).length>1
@@ -102,6 +126,7 @@ function updateOptions(items) {
     option.type='button';
     option.className='agent-choice';
     option.value=agentOption(agent);
+    option.searchText=[agent.name,agent.role,agent.kind,(agent.teams||[]).map(t=>t.name).join(' ')].join(' ').toLocaleLowerCase();
     option.ariaPressed=String(option.value===$('name').value.trim());
     const title=document.createElement('span');
     title.className='agent-choice-name';
@@ -118,12 +143,19 @@ function updateOptions(items) {
     });
     data.append(option);
   }
+  filterAgents();
   if(!knownAgents.length) {
     const empty=document.createElement('div');
     empty.className='agent-picker-empty';
     empty.textContent='Нет доступных агентов. Обнови список или проверь подключение к серверу.';
     data.append(empty);
   }
+}
+
+function filterAgents(){
+  const q=String($('agent-filter').value||'').trim().toLocaleLowerCase();
+  for(const option of $('known-agents').children)if(option.value)
+    option.hidden=!!q&&!String(option.searchText||'').includes(q);
 }
 
 async function request(type, extra = {}) {
@@ -143,12 +175,13 @@ async function refreshJobs() {
   try {
     const r=await request('network:jobs');
     if(generation!==jobsRequest||ownAgent?.agentId!==aid)return;
+    overviewStatus=r.status||{todos:r.todos,jobs:r.jobs};drawOverview();
     AgentNetworkStatus.renderTodos($('todo-list'),r.todos,document);
     const list=$('jobs-list');
     const count=AgentNetworkStatus.renderActiveJobs(list,r.jobs,
       r.serverNow??Date.now()/1000,document);
     if(!count)list.textContent='Нет активных Jobs или недавних цепочек';
-  }catch{if(generation===jobsRequest&&ownAgent?.agentId===aid){$('jobs-list').textContent='Статус Jobs недоступен';AgentNetworkStatus.renderTodos($('todo-list'),null,document);}}
+  }catch{if(generation===jobsRequest&&ownAgent?.agentId===aid){overviewData={...overviewData,error:'Статус недоступен'};drawOverview();if(!overviewStatus){$('jobs-list').textContent='Статус Jobs недоступен';AgentNetworkStatus.renderTodos($('todo-list'),null,document);}}}
   finally{jobsRefreshing--;}
 }
 async function refreshSchedule() {
@@ -191,6 +224,10 @@ async function refresh() {
     $('agent-token-row').hidden = !s.entry;
     $('agent-id').value = s.entry?.agentId || '';
     ownAgent=s.entry||null;
+    const identity=ownAgent?.agentId||null;
+    if(identity!==overviewIdentity){overviewIdentity=identity;overviewStatus=null;$('agent-settings').open=!ownAgent;}
+    if(s.pendingTransfer||s.deferredBinding)$('agent-settings').open=true;
+    overviewData=s;drawOverview();
     const list=await request('network:available-agents');
     if(list.removedCurrent) return refresh(); // DB deletion invalidated this chat's old binding.
     updateOptions(list.items);
@@ -283,7 +320,78 @@ document.addEventListener('DOMContentLoaded', async () => {
     return;
   }
   $('jobs-refresh').addEventListener('click',refreshJobs);
-  setInterval(()=>{if(ownAgent?.agentId&&!jobsRefreshing)void refreshJobs();},5000);
+  $('agent-filter').addEventListener('input',filterAgents);
+  $('save-profile').addEventListener('click',()=>$('start').click());
+  const palette=$('popup-palette');
+  const commands=[
+    ['Показать HUD','show-hud'],['Открыть рабочую панель','open-side-panel'],
+    ['Открыть Dashboard','open-dashboard'],['Настройки агента','agent-settings'],
+    ['Расписание','schedule-section'],['Сервер','server-settings'],['Обновить каталог','refresh-agents']
+  ];
+  const renderPalette=()=>{
+    const q=String($('popup-palette-search').value||'').toLocaleLowerCase();
+    const list=$('popup-palette-list');list.replaceChildren();
+    for(const [label,id] of commands.filter(([label])=>label.toLocaleLowerCase().includes(q))){
+      const b=document.createElement('button');b.type='button';b.className='secondary';b.textContent=label;
+      b.disabled=!!$(id).disabled||($(id).hidden&&id==='schedule-section');
+      b.addEventListener('click',()=>{palette.close();const target=$(id);
+        if(id.endsWith('-settings')||id==='schedule-section'){target.open=true;target.querySelector?.('summary')?.focus();}
+        else target.click();});
+      list.append(b);
+    }
+  };
+  const openPalette=()=>{
+    if(!palette.showModal)return;
+    if(!palette.open)palette.showModal();
+    $('popup-palette-search').value='';renderPalette();$('popup-palette-search').focus();
+  };
+  $('popup-palette-open').addEventListener('click',openPalette);
+  $('popup-palette-close').addEventListener('click',()=>palette.close());
+  $('popup-palette-search').addEventListener('input',renderPalette);
+  AgentNetworkStatus.bindPaletteKeys($('popup-palette-search'),$('popup-palette-list'));
+  document.addEventListener('keydown',event=>{
+    if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){event.preventDefault();openPalette();}
+  });
+  $('popup-theme').addEventListener('change',()=>{
+    const theme=$('popup-theme').value;
+    if(document.documentElement)document.documentElement.dataset.theme=theme;
+    void chrome.storage?.local?.set({workspaceTheme:theme});
+  });
+  chrome.storage?.onChanged?.addListener((changes,area)=>{
+    if(area==='local'&&changes.workspaceTheme){const value=changes.workspaceTheme.newValue;
+      const theme=['system','light','dark'].includes(value)?value:'system';
+      $('popup-theme').value=theme;if(document.documentElement)document.documentElement.dataset.theme=theme;}
+  });
+  if(chrome.storage?.local)void chrome.storage.local.get('workspaceTheme').then(data=>{
+    const theme=['system','dark','light'].includes(data.workspaceTheme)?data.workspaceTheme:'system';
+    $('popup-theme').value=theme;if(document.documentElement)document.documentElement.dataset.theme=theme;
+  }).catch(()=>{});
+  $('open-side-panel').addEventListener('click',()=>{
+    if(!chrome.sidePanel?.open){show('Side Panel недоступен в этой версии Chrome');return;}
+    chrome.sidePanel.open({tabId}).catch(error=>show(String(error.message||error)));
+  });
+  let updating=false,again=false;
+  async function refreshLive(){
+    if(document.hidden)return;
+    if(updating){again=true;return;}
+    updating=true;
+    try{
+      const s=await request('network:status');
+      if(s.entry?.agentId!==ownAgent?.agentId||s.entry?.active!==ownAgent?.active||
+         s.deferredBinding?.state!==overviewData?.deferredBinding?.state||
+         s.deferredBinding?.targetUrl!==overviewData?.deferredBinding?.targetUrl||
+         s.pendingTransfer?.toChatUrl!==overviewData?.pendingTransfer?.toChatUrl){
+        await refresh();return;
+      }
+      overviewData=s;drawOverview();
+      if(ownAgent?.agentId&&!jobsRefreshing)await refreshJobs();
+    }catch{overviewData={...overviewData,error:'Статус недоступен'};drawOverview();}
+    finally{updating=false;if(again){again=false;void refreshLive();}}
+  }
+  chrome.runtime.onMessage?.addListener(message=>{
+    if(message?.type==='network:ui-invalidate'&&message.tabId===tabId)void refreshLive();
+  });
+  setInterval(()=>void refreshLive(),12000);
   $('refresh-agents').addEventListener('click',async()=>{
     $('refresh-agents').disabled=true;
     try { await refresh(); }
@@ -492,7 +600,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const preview=await request('network:migration-preview',{
           name:candidate.name,agentId:candidate.agentId,
         });
-        confirmedPreview=preview;
+        confirmedPreview=preview;$('agent-settings').open=true;
         $('migration-description').textContent=
           'Перенести '+preview.name+' из '+preview.fromChatUrl+
           ' в этот чат? Старый чат перестанет получать PUSH-сообщения.'+

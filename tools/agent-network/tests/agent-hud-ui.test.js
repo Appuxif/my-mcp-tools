@@ -169,6 +169,15 @@ function createPage(registered=true, {delayInitialStatus=false}={}) {
     },
     get host(){return appended;},
     click(id){els.get(id).listeners.click();},
+    change(id,value){const e=els.get(id);if(typeof value==='boolean')e.checked=value;else e.value=value;e.listeners.change();},
+    resizeWithPointer(dx,dy){
+      els.get('resize-handle').listeners.pointerdown({button:0,pointerId:2,clientX:1300,clientY:486,preventDefault(){}});
+      callbacks.pointermove({pointerId:2,clientX:1300+dx,clientY:486+dy});
+      callbacks.pointerup({pointerId:2});
+    },
+    setUi(value){response.ui=value;},
+    setError(value){response.error=value;},
+    async paletteKey(){callbacks['shadow:keydown']?.({key:'k',ctrlKey:true,preventDefault(){},stopPropagation(){}});await flush();},
     clickPeer(index){els.get('chat-peers').children[index].listeners.click();},
     scrollToTop(){els.get('chat-scroll').scrollTop=0;els.get('chat-scroll').listeners.scroll();},
     async pressKey(key){callbacks['shadow:keydown']?.({key,preventDefault(){},stopPropagation(){},shiftKey:false});await flush();}
@@ -456,4 +465,63 @@ test('HUD keeps the current body scroll offset during metadata refresh',async()=
   page.setTodos([{todo_id:'todo-1',title:'Next task',done:false}]);
   page.intervalCallbacks[0]();await page.flush();
   assert.equal(page.els.get('hud-body').scrollTop,175);
+});
+
+
+test('V2 HUD tabs preserve scroll position and save selected tab',async()=>{
+  const page=createPage();await showHud(page);
+  page.els.get('hud-body').scrollTop=85;
+  page.click('tab-jobs');await page.flush();
+  assert.equal(page.els.get('panel-jobs').hidden,false);
+  assert.equal(page.els.get('panel-overview').hidden,true);
+  assert.equal(page.els.get('tab-jobs').attributes['aria-selected'],'true');
+  assert.equal(page.preferences['agentNetworkHud:a'].tab,'jobs');
+  page.els.get('hud-body').scrollTop=40;
+  page.click('tab-overview');await page.flush();
+  assert.equal(page.els.get('hud-body').scrollTop,85);
+  page.click('tab-jobs');await page.flush();
+  assert.equal(page.els.get('hud-body').scrollTop,40);
+});
+
+test('V2 HUD supports dock, resize, widget preferences, reset and scoped palette',async()=>{
+  const page=createPage();await showHud(page);
+  page.click('hud-settings');
+  assert.equal(page.els.get('layout-settings').hidden,false);
+  page.click('dock-left');await page.flush();
+  assert.equal(page.host.dataset.dock,'left');
+  assert.equal(page.host.style.left,'8px');
+  page.change('hud-width','400');await page.flush();
+  assert.equal(page.host.style['--hud-width'],'400px');
+  page.change('widget-counts-toggle',false);await page.flush();
+  assert.equal(page.els.get('widget-counts').hidden,true);
+  page.change('hud-theme','light');await page.flush();
+  assert.equal(page.host.dataset.theme,'light');
+  page.resizeWithPointer(80,60);await page.flush();
+  assert.equal(page.preferences['agentNetworkHud:a'].height,450);
+  assert.equal(page.preferences['agentNetworkHud:a'].width,380);
+  assert.equal(page.preferences['agentNetworkHud:a'].widgets.counts,false);
+  await page.paletteKey();
+  assert.equal(page.els.get('hud-command').hidden,false);
+  assert.ok(page.els.get('hud-command-results').children.some(b=>b.textContent==='Jobs'));
+  page.els.get('hud-command-results').children.find(b=>b.textContent==='Jobs').listeners.click();
+  assert.equal(page.els.get('panel-jobs').hidden,false);
+  page.click('hud-reset');await page.flush();
+  assert.equal(page.host.dataset.dock,'free');
+  assert.equal(page.preferences['agentNetworkHud:a'].width,null);
+  assert.equal(page.preferences['agentNetworkHud:a'].widgets.counts,false);
+});
+
+test('UI invalidation refreshes visible HUD immediately, but cannot reveal hidden HUD',async()=>{
+  const page=createPage();
+  await page.notify({type:'network:ui-invalidate'});await page.flush();
+  assert.ok(!page.host);
+  await showHud(page);
+  const count=page.requests.filter(r=>r.type==='network:hud-status').length;
+  page.setUi('idle');
+  await page.notify({type:'network:ui-invalidate'});await page.flush();
+  assert.equal(page.requests.filter(r=>r.type==='network:hud-status').length,count+1);
+  assert.notEqual(page.els.get('ui-state').textContent,'Генерация');
+  page.location.href='https://chatgpt.com/c/other';
+  await page.notify({type:'network:ui-invalidate'});await page.flush();
+  assert.equal(page.host.hidden,true);
 });

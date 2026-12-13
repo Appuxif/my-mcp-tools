@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ru" data-theme="system">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Network · Workspace</title>
+<link rel="stylesheet" href="ui-tokens.css"><link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+<header class="workspace-header">
+  <div class="brand"><img src="icons/icon48.png" width="28" height="28" alt=""><div><strong>Agent Network</strong><div class="ui-muted">Рабочая панель</div></div></div>
+  <button id="palette-open" title="Ctrl+K" aria-label="Команды (Ctrl+K)">⌘ K</button>
+  <button id="refresh" aria-label="Обновить" title="Обновить">↻</button>
+</header>
+<div class="workspace-context">
+  <span id="server" class="ui-muted">Сервер —</span>
+  <span id="updated" class="ui-muted" role="status">Загрузка…</span>
+</div>
+<div class="ui-tabs" role="tablist" aria-label="Рабочая область">
+  <button id="tab-agents" role="tab" aria-selected="true" aria-controls="panel-agents">Агенты</button>
+  <button id="tab-chats" role="tab" aria-selected="false" aria-controls="panel-chats" tabindex="-1">Чаты</button>
+  <button id="tab-jobs" role="tab" aria-selected="false" aria-controls="panel-jobs" tabindex="-1">Jobs</button>
+  <button id="tab-history" role="tab" aria-selected="false" aria-controls="panel-history" tabindex="-1">Задачи</button>
+</div>
+<main>
+  <div id="panel-agents" role="tabpanel" aria-labelledby="tab-agents">
+    <label for="agent-search">Поиск агента</label><input id="agent-search" type="search" placeholder="Имя, роль, платформа, команда">
+    <div class="filter-row"><label for="kind-filter">Платформа</label><select id="kind-filter"><option value="">Все</option><option value="chatgpt">ChatGPT</option><option value="codex">Codex</option><option value="telegram">Telegram</option><option value="other">Другие</option></select></div>
+    <div id="agent-list" class="workspace-list"></div>
+  </div>
+  <div id="panel-chats" role="tabpanel" aria-labelledby="tab-chats" hidden>
+    <div class="ui-muted" id="chat-owner">Переписки текущего привязанного агента · 24 ч</div>
+    <label for="peer-select">Собеседник / группа</label><select id="peer-select"><option value="">Выбери диалог</option></select>
+    <button id="chat-older" hidden>Предыдущие сообщения</button>
+    <div id="chat-list" role="log" aria-live="off" class="workspace-list"></div>
+    <p class="ui-muted" id="chat-info">Просмотр не меняет ACK.</p>
+  </div>
+  <div id="panel-jobs" role="tabpanel" aria-labelledby="tab-jobs" hidden>
+    <p class="ui-muted" id="jobs-owner">Jobs текущего привязанного агента</p>
+    <div id="jobs-list" class="job-list"></div>
+    <h2>TODO</h2><div id="todo-list" class="todo-list"></div>
+  </div>
+  <div id="panel-history" role="tabpanel" aria-labelledby="tab-history" hidden>
+    <label for="history-agent">Агент</label><select id="history-agent"></select>
+    <div id="history-list" class="workspace-list"></div>
+    <p class="ui-muted">Последние 20 задач. История доступна при локальной авторизации администратора.</p>
+  </div>
+</main>
+<footer class="workspace-footer">
+  <button id="dashboard">Dashboard ↗</button>
+  <button id="hud">HUD текущего чата</button>
+  <label class="ui-muted" for="theme">Тема</label><select id="theme"><option value="system">Система</option><option value="dark">Тёмная</option><option value="light">Светлая</option></select>
+</footer>
+<dialog id="palette"><div class="dialog-head"><strong>Команды</strong><button id="palette-close" aria-label="Закрыть">×</button></div><label for="palette-search">Найти действие</label><input id="palette-search" type="search" autocomplete="off"><div id="palette-list" class="workspace-list"></div></dialog>
+<script src="agent-status.js"></script><script src="sidepanel.js"></script>
+</body></html>

@@ -1,0 +1,42 @@
+/* Shared extension theme. The HUD inherits from its isolated host. */
+:root,:host{
+  color-scheme:dark;
+  --ui-bg:#111722;--ui-panel:#192332;--ui-raised:#223041;
+  --ui-border:#38495d;--ui-text:#eaf1fa;--ui-muted:#a9bbce;
+  --ui-accent:#78e0cb;--ui-accent-bg:#20544e;
+  --ui-warning:#ffd18a;--ui-danger:#ffb0b8;--ui-info:#a4c9ff;
+  --ui-radius:10px;--ui-space:8px;--ui-font:system-ui,-apple-system,"Segoe UI",sans-serif;
+}
+:root[data-theme="light"],:host([data-theme="light"]){
+  color-scheme:light;
+  --ui-bg:#f5f7fa;--ui-panel:#fff;--ui-raised:#eaf0f6;
+  --ui-border:#aab9c8;--ui-text:#172b3c;--ui-muted:#455a6f;
+  --ui-accent:#176858;--ui-accent-bg:#d5eee6;
+  --ui-warning:#815000;--ui-danger:#9d2035;--ui-info:#245a9a;
+}
+@media(prefers-color-scheme:light){
+  :root[data-theme="system"],:host([data-theme="system"]){
+    color-scheme:light;
+    --ui-bg:#f5f7fa;--ui-panel:#fff;--ui-raised:#eaf0f6;
+    --ui-border:#aab9c8;--ui-text:#172b3c;--ui-muted:#455a6f;
+    --ui-accent:#176858;--ui-accent-bg:#d5eee6;
+    --ui-warning:#815000;--ui-danger:#9d2035;--ui-info:#245a9a;
+  }
+}
+.ui-muted{color:var(--ui-muted);font-size:12px}
+.ui-state{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:650;color:var(--ui-muted)}
+.ui-state::before{content:"";display:inline-block;flex:none;width:8px;height:8px;border-radius:50%;background:currentColor}
+.ui-state[data-tone="success"]{color:var(--ui-accent)}
+.ui-state[data-tone="info"]{color:var(--ui-info)}
+.ui-state[data-tone="warning"]{color:var(--ui-warning)}
+.ui-state[data-tone="danger"]{color:var(--ui-danger)}
+.ui-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.ui-metric{min-width:0;background:var(--ui-raised);border-radius:8px;padding:8px;text-align:center}
+.ui-metric strong{display:block;color:var(--ui-text);font-size:20px;font-variant-numeric:tabular-nums}
+.ui-metric small{font-size:11px;color:var(--ui-muted)}
+.ui-progress{width:100%;height:7px;accent-color:var(--ui-accent)}
+.ui-tabs{display:flex;gap:4px;flex-wrap:wrap;padding:4px;border:1px solid var(--ui-border);border-radius:8px;background:var(--ui-bg)}
+.ui-tabs button{flex:1;min-width:0;min-height:32px;padding:5px 7px;background:transparent;border:1px solid transparent;color:var(--ui-muted);border-radius:6px;font-size:12px}
+.ui-tabs button[aria-selected="true"]{background:var(--ui-raised);color:var(--ui-text);border-color:var(--ui-border);font-weight:700}
+.ui-tabs button:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}
+[hidden]{display:none!important}

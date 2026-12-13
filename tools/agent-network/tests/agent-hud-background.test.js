@@ -7,14 +7,16 @@ const AgentNetworkStatus = require('../extension/agent-status.js');
 
 const chatA = 'https://chatgpt.com/c/aaa';
 const chatB = 'https://chatgpt.com/c/bbb';
-function createWorker({onHistoryResponse}={}) {
+function createWorker({onHistoryResponse,onStatusResponse,admin=false,legacy=false,ui=false}={}) {
   let onMessage, requests=0;
+  const badgeUpdates=[],uiHints=[];
   const data={agentsByChat:{
     [chatA]:{name:'alpha',agentId:'agent-A',role:'coder',active:true,
         token:'AGENT_SECRET',server:'http://127.0.0.1:8787',chatUrl:chatA,ownerTabId:10},
     [chatB]:{name:'beta',agentId:'agent-B',role:'reviewer',active:true,
         token:'SECOND_SECRET',server:'http://127.0.0.1:8787',chatUrl:chatB,ownerTabId:20}
   }};
+  if(admin)data.adminTokenByServer={'http://127.0.0.1:8787':'FIXTURE_ADMIN_SECRET'};
   const pages = {
     10:{id:10,url:chatA},
     20:{id:20,url:chatB}
@@ -38,7 +40,7 @@ function createWorker({onHistoryResponse}={}) {
   const chrome={
     webRequest:{onBeforeRequest:hook,onCompleted:hook,onErrorOccurred:hook},
     alarms:{create(){},onAlarm:hook},
-    runtime:{onStartup:hook,onInstalled:hook,onMessage:{addListener(fn){onMessage=fn;}}},
+    runtime:{getURL(name){return 'chrome-extension://fixture/'+name},onStartup:hook,onInstalled:hook,onMessage:{addListener(fn){onMessage=fn;}}},
     tabs:{
       onRemoved:hook,onUpdated:hook,
       async get(id){return pages[id]},
@@ -57,6 +59,10 @@ function createWorker({onHistoryResponse}={}) {
       async remove(key){delete data[key];}
     }}
   };
+  if(ui){
+    chrome.action={async setBadgeText(v){badgeUpdates.push(v)},async setBadgeBackgroundColor(){},async setTitle(v){badgeUpdates.push(v)}};
+    chrome.runtime.sendMessage=async msg=>{uiHints.push(msg);};
+  }
   const context=vm.createContext({
     chrome,URL,console,AgentNetworkStatus,
     WebSocket:class {static OPEN=1},
@@ -68,6 +74,22 @@ function createWorker({onHistoryResponse}={}) {
     fetch:async (url,options)=>{
       requests++;
       const parsed=new URL(url);
+      if(parsed.pathname.startsWith('/api/v1/admin/')){
+        assert.equal(options.headers['X-Agent-Network-Admin-Token'],'FIXTURE_ADMIN_SECRET');
+        if(parsed.pathname==='/api/v1/admin/ui-overview'){
+          if(legacy)return {ok:false,status:404,async json(){return {detail:'Not Found'}}};
+          return {ok:true,async json(){return {items:[
+            {agent_id:'agent-A',name:'alpha',role:'coder',kind:'chatgpt',teams:[],task:'Develop',task_status:'working',todo_done:1,todo_total:2,running_jobs:1,chat_url:chatA},
+            {agent_id:'agent-B',name:'beta',role:'reviewer',kind:'codex',teams:[],task:'Review',task_status:'blocked',todo_done:2,todo_total:3,running_jobs:0},
+          ]}}};
+        }
+        if(parsed.pathname==='/api/v1/admin/agents')return {ok:true,async json(){return {items:[
+          {agent_id:'agent-A',name:'alpha',role:'coder',kind:'chatgpt',teams:[]},
+          {agent_id:'agent-B',name:'beta',role:'reviewer',kind:'codex',teams:[]},
+        ]}}};
+        if(parsed.pathname==='/api/v1/admin/ui-tasks/agent-B')return {ok:true,async json(){return {agent_id:'agent-B',items:[{task:'Review',task_status:'blocked'}]}}};
+        throw Error('Unexpected admin request');
+      }
       const id=options.headers['X-Agent-Id'];
       assert.equal(options.headers['X-Agent-Token'],
         id==='agent-A'?'AGENT_SECRET':'SECOND_SECRET');
@@ -105,7 +127,7 @@ function createWorker({onHistoryResponse}={}) {
         edges:snapshot.edges.filter(e=>e.source===id||e.target===id),
         recent:snapshot.recent.filter(m=>m.sender_id===id||m.recipient_id===id)
       };
-      return {ok:true,async json(){return view}};
+      return {ok:true,async json(){if(onStatusResponse)await onStatusResponse(pages,data);return view}};
     },
     AbortSignal, Date, Promise, setInterval(){return 1}, clearInterval(){},
   });
@@ -114,7 +136,7 @@ function createWorker({onHistoryResponse}={}) {
   async function request(message, sender) {
     return new Promise(resolve=>onMessage(message,sender,resolve));
   }
-  return {request,data,pages,get requests(){return requests}};
+  return {request,data,pages,context,badgeUpdates,uiHints,get requests(){return requests}};
 }
 
 test('per-tab HUD gets only own metadata, not agent credentials or message bodies',async()=>{
@@ -221,4 +243,70 @@ test('history fetched under a replaced credential is not returned to the HUD',as
   assert.equal(result.ok,false);
   assert.match(result.error,/credentials were replaced/);
   assert.equal(JSON.stringify(result).includes('SCOPED_PRIVATE_CHAT'),false);
+});
+
+
+test('V2 workspace is extension-page only and uses the current scoped chat',async()=>{
+  const bg=createWorker();
+  const panel={url:'chrome-extension://fixture/sidepanel.html'};
+  const page={tab:{id:10,url:chatA},frameId:0,url:chatA};
+  for(const sender of [page,{url:'chrome-extension://fixture/popup.html'},{}]){
+    const denied=await bg.request({type:'network:workspace',tabId:10},sender);
+    assert.equal(denied.ok,false);
+  }
+  const overview=await bg.request({type:'network:workspace',tabId:10},panel);
+  assert.equal(overview.ok,true,overview.error);
+  assert.equal(overview.admin,false);
+  assert.equal(overview.ownId,'agent-A');
+  assert.equal(overview.items.find(a=>a.agentId==='agent-A').status.pending,2);
+  assert.equal(overview.items.find(a=>a.agentId==='agent-B').status,undefined);
+  assert.equal(JSON.stringify(overview).includes('AGENT_SECRET'),false);
+  const wrong=await bg.request({type:'network:workspace-messages',tabId:10,expectedAgent:'agent-B',peerId:'agent-B'},panel);
+  assert.equal(wrong.ok,false);
+  const list=await bg.request({type:'network:workspace-conversations',tabId:10,expectedAgent:'agent-A'},panel);
+  assert.equal(list.ok,true,list.error);
+  const history=await bg.request({type:'network:workspace-messages',tabId:10,expectedAgent:'agent-A',peerId:'agent-B'},panel);
+  assert.equal(history.ok,true,history.error);
+  assert.equal(history.agent_id,'agent-A');
+  const tasks=await bg.request({type:'network:workspace-tasks',tabId:10,agentId:'agent-A',expectedServer:'http://127.0.0.1:8787'},panel);
+  assert.equal(tasks.ok,false);
+});
+
+
+test('V2 workspace admin catalogue has no credentials and supports older server fallback',async()=>{
+  const panel={url:'chrome-extension://fixture/sidepanel.html'};
+  for(const legacy of [false,true]){
+    const bg=createWorker({admin:true,legacy});
+    const result=await bg.request({type:'network:workspace',tabId:10},panel);
+    assert.equal(result.ok,true,result.error);
+    assert.equal(result.admin,true);
+    assert.equal(result.historyAvailable,!legacy);
+    const beta=result.items.find(a=>a.agentId==='agent-B');
+    assert.equal(beta.kind,'codex');
+    assert.equal(beta.local,undefined);
+    assert.equal(beta.chatUrl,null);
+    assert.equal(JSON.stringify(result).includes('FIXTURE_ADMIN_SECRET'),false);
+    assert.equal(JSON.stringify(result).includes('SECOND_SECRET'),false);
+    if(!legacy){
+      assert.equal(beta.status.task,'Review');
+      const history=await bg.request({type:'network:workspace-tasks',tabId:10,agentId:'agent-B',expectedServer:'http://127.0.0.1:8787'},panel);
+      assert.equal(history.ok,true,history.error);
+      assert.equal(history.items[0].task,'Review');
+    }
+  }
+});
+
+test('V2 badge is tab-scoped, clears unbound navigation and does not apply stale snapshots',async()=>{
+  const bg=createWorker({ui:true});
+  await vm.runInContext('updateBadge(10)',bg.context);
+  assert.ok(bg.badgeUpdates.some(x=>x.tabId===10&&x.text==='2'));
+  assert.equal(bg.badgeUpdates.some(x=>x.tabId===20),false);
+  bg.pages[10].url='https://example.org/';
+  await vm.runInContext('updateBadge(10)',bg.context);
+  assert.equal(bg.badgeUpdates.filter(x=>'text' in x).at(-1).text,'');
+  const moved=createWorker({ui:true,onStatusResponse:async pages=>{pages[10].url='https://example.org/';}});
+  await vm.runInContext('updateBadge(10)',moved.context);
+  assert.equal(moved.badgeUpdates.length,0);
+  vm.runInContext('uiHint(10)',bg.context);
+  assert.deepEqual(JSON.parse(JSON.stringify(bg.uiHints.at(-1))),{type:'network:ui-invalidate',tabId:10});
 });

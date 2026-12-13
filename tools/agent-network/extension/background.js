@@ -13,6 +13,7 @@ function forgetLimitRequests(tabId) {
 chrome.webRequest.onBeforeRequest.addListener(details=>{
   if(!traffic.started(details))return;
   resetTodoIdle(details.tabId);
+  uiHint(details.tabId);
   const now=Date.now();
   for(const [id,request] of limitRequests)
     if(now-request.at>10*60_000)limitRequests.delete(id);
@@ -21,7 +22,7 @@ chrome.webRequest.onBeforeRequest.addListener(details=>{
   limitRequests.set(details.requestId,request);
 },completionFilter);
 chrome.webRequest.onCompleted.addListener(details=>{
-  traffic.finished(details);
+  if(traffic.finished(details))uiHint(details.tabId);
   const request=limitRequests.get(details.requestId);
   if(!request)return;
   if(!AgentNetworkTraffic.conversationLimitResponse(details)) {
@@ -40,7 +41,7 @@ chrome.webRequest.onCompleted.addListener(details=>{
     });
 },completionFilter);
 chrome.webRequest.onErrorOccurred.addListener(details=>{
-  traffic.finished(details);
+  if(traffic.finished(details))uiHint(details.tabId);
   limitRequests.delete(details.requestId);
 },completionFilter);
 const DEFAULT_SERVER = 'http://127.0.0.1:8787';
@@ -241,7 +242,7 @@ async function cachedAgentStatus(server, record, fresh=false) {
       signal:AbortSignal.timeout(8000),
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw Error(data.detail || 'Agent status HTTP ' + response.status);
+    if (!response.ok) { const error=Error(data.detail || 'Agent status HTTP ' + response.status); error.status=response.status; throw error; }
     return data;
   })();
   agentStatusCache.set(key, {at:Date.now(),promise,token:record.token});
@@ -251,6 +252,50 @@ async function cachedAgentStatus(server, record, fresh=false) {
     if (agentStatusCache.get(key)?.promise === promise) agentStatusCache.delete(key);
     throw error;
   }
+}
+
+const badgeGenerations=new Map();
+function uiHint(tabId,refreshBadge=false){
+  // Chrome dispatches this only within this extension. Old test harnesses and
+  // older environments can operate without the optional presentation surface.
+  const id=Number(tabId);
+  if(!chrome.runtime.sendMessage||!Number.isInteger(id)||id<0)return;
+  const message={type:'network:ui-invalidate',tabId:id};
+  // Presentation failures must never affect PUSH/traffic callbacks.
+  try{void Promise.resolve(chrome.runtime.sendMessage(message)).catch(()=>{});}catch{}
+  try{void Promise.resolve(chrome.tabs.sendMessage(id,message)).catch(()=>{});}catch{}
+  if(refreshBadge)void updateBadge(id).catch(()=>{});
+}
+async function updateBadge(tabId){
+  if(!chrome.action?.setBadgeText)return;
+  const id=Number(tabId);
+  if(!Number.isInteger(id)||id<0)return;
+  const generation=(badgeGenerations.get(id)||0)+1;
+  badgeGenerations.set(id,generation);
+  const {key,record}=await currentRecord(id);
+  let label='',color='#455a6f',title='Agent Network · чат не привязан';
+  if(record){
+    title='Agent Network · '+record.name+(record.active?'':' · PUSH остановлен');
+    if(chatExhausted(key,record)){label='!';color='#b45309';title+=' · контекст исчерпан';}
+    else{
+      try{
+        const status=AgentNetworkStatus.summarize(await cachedAgentStatus(
+          record.server||await serverForTab(id,record),record),record.agentId);
+        if(!status)throw Error('Agent missing');
+        const count=status.pending;
+        label=count>99?'99+':count>0?String(count):'';
+        color='#0f766e';title+=' · '+count+' входящих';
+      }catch{label='!';color='#9d2035';title+=' · статус недоступен';}
+    }
+  }
+  const latest=await currentRecord(id);
+  if(badgeGenerations.get(id)!==generation||latest.key!==key||
+     latest.record?.agentId!==record?.agentId||latest.record?.token!==record?.token||
+     latest.record?.active!==record?.active||latest.record?.server!==record?.server)return;
+  await chrome.action.setBadgeBackgroundColor?.({tabId:id,color});
+  if(badgeGenerations.get(id)!==generation)return;
+  await chrome.action.setBadgeText({tabId:id,text:label});
+  if(badgeGenerations.get(id)===generation)await chrome.action.setTitle?.({tabId:id,title});
 }
 
 function chatKey(raw) {
@@ -566,7 +611,9 @@ async function countChanged(message,sender) {
      chatKey(sender.url)!==key||chatKey(sender.tab.url)!==key)return {counted:false};
   const tab=await chrome.tabs.get(sender.tab.id).catch(()=>null);
   if(chatKey(tab?.url)!==key)return {counted:false};
-  return {counted:!!(await refreshChatCount(sender.tab.id,key))};
+  const counted=!!(await refreshChatCount(sender.tab.id,key));
+  if(counted)uiHint(sender.tab.id);
+  return {counted};
 }
 
 async function fetchJSON(server, path, payload) {
@@ -820,7 +867,7 @@ async function connectOwned(tabId, record) {
     if (connections.get(Number(tabId)) !== connection || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify({
       type:'register', agent_id:current.agentId,
-      token:current.token, kind:'chatgpt', state:state.state || 'unknown',
+      token:current.token, kind:'chatgpt', state:state.state || 'unknown',ui_events:true,
     }));
     connection.interval = setInterval(() => void ping(tabId, liveRecord, ws).catch(() => {}),20000);
   };
@@ -828,6 +875,12 @@ async function connectOwned(tabId, record) {
     if (connections.get(Number(tabId)) !== connection) return;
     let msg;
     try {msg=JSON.parse(e.data);} catch {return;}
+    if(['registered','ui_changed','wake'].includes(msg.type)){
+      // The authenticated WebSocket carries a hint only. Re-fetch via the
+      // existing credential-scoped HUD API and revalidate the live binding.
+      agentStatusCache.delete(server+'|'+current.agentId);
+      uiHint(tabId,true);
+    }
     if (msg.type==='wake') void wake(tabId,liveRecord,ws,{wake_id:msg.wake_id,pending_count:msg.pending_count});
     else if (msg.type==='error') {
       console.warn('Agent Network:',msg.error);
@@ -848,6 +901,7 @@ async function connectOwned(tabId, record) {
     if (connections.get(Number(tabId))===connection) {
       forgetPendingWake(tabId);
       connections.delete(Number(tabId));
+      uiHint(tabId,true);
     }
   };
   ws.onerror = () => {};
@@ -885,7 +939,7 @@ async function hudStatus(sender) {
   const chatSession=await refreshChatCount(tabId,key).catch(()=>chatCountSummary(record));
   const base={
     chatSession,visible:true,name:record.name,role:record.role,active:!!record.active,
-    connected:!!connected,server,chatUrl:sender.tab.url,agentId:record.agentId
+    connected:!!connected,server,chatUrl:sender.tab.url,agentId:record.agentId,stopReason:record.stopReason||null
   };
   try {
     const [snapshot,ui]=await Promise.all([
@@ -904,8 +958,12 @@ async function hudStatus(sender) {
       ui:ui?.state||'unknown',network:ui?.network||'unknown',
     };
   } catch(error) {
+    const latest=(await storage())[key];
+    const liveTab=await chrome.tabs.get(tabId).catch(()=>null);
+    if(chatKey(liveTab?.url)!==key || latest?.agentId!==record.agentId ||
+       latest?.token!==record.token || latest?.server!==record.server)return {visible:false};
     return {...base,updatedAt:Date.now(),status:null,
-            ui:'unknown',network:'unknown',
+            authRejected:[401,403,404].includes(error.status),ui:'unknown',network:'unknown',
             error:String(error.message||error).slice(0,180)};
   }
 }
@@ -930,9 +988,32 @@ async function hudPreferences(sender, agentId, pref=null) {
      ![pref.x,pref.y].every(n=>n===null ||
        (typeof n==='number' && Number.isFinite(n) && Math.abs(n)<1e6)))
     throw Error('Invalid HUD preferences');
-  await chrome.storage.local.set({[prefKey]:{
-    mode:pref.mode,x:pref.x,y:pref.y,
-  }});
+  const next={mode:pref.mode,x:pref.x,y:pref.y};
+  for(const [name,min,max] of [['width',260,800],['height',280,1000]]){
+    if(Object.hasOwn(pref,name)){
+      if(pref[name]!==null&&(!Number.isFinite(pref[name])||pref[name]<min||pref[name]>max))
+        throw Error('Invalid HUD size');
+      next[name]=pref[name];
+    }
+  }
+  for(const [name,values] of [['dock',['left','right','free']],['theme',['system','light','dark']],
+       ['tab',['overview','chats','jobs','todos']]]){
+    if(Object.hasOwn(pref,name)){
+      if(!values.includes(pref[name]))throw Error('Invalid HUD preference');
+      next[name]=pref[name];
+    }
+  }
+  if(Object.hasOwn(pref,'widgets')){
+    if(!pref.widgets||typeof pref.widgets!=='object'||Array.isArray(pref.widgets)||
+       typeof pref.widgets.counts!=='boolean'||typeof pref.widgets.signals!=='boolean')
+      throw Error('Invalid HUD widgets');
+    next.widgets={counts:pref.widgets.counts,signals:pref.widgets.signals};
+  }
+  if(Object.hasOwn(pref,'autoCollapse')){
+    if(typeof pref.autoCollapse!=='boolean')throw Error('Invalid HUD preference');
+    next.autoCollapse=pref.autoCollapse;
+  }
+  await chrome.storage.local.set({[prefKey]:next});
   return {saved:true};
 }
 
@@ -986,6 +1067,132 @@ async function hudConversationRequest(sender, peerId = null, before = '', limit 
       (peerId !== null && data.peer_id !== peerId))
     throw Error('Unexpected conversation owner');
   return data;
+}
+
+function workspaceSender(sender){
+  return !sender?.tab && sender?.url===chrome.runtime.getURL('sidepanel.html');
+}
+async function workspaceContext(tabId){
+  const {tab,key,record,entries}=await currentRecord(tabId);
+  if(!tab)throw Error('Вкладка закрыта');
+  const server=await serverForTab(tabId,record);
+  return {tab,key,record,entries,server};
+}
+async function assertWorkspaceContext(tabId,before){
+  const after=await workspaceContext(tabId);
+  if(after.tab.url!==before.tab.url||after.server!==before.server||
+     after.record?.agentId!==before.record?.agentId||
+     after.record?.token!==before.record?.token)
+    throw Error('Вкладка или привязка изменилась');
+  return after;
+}
+async function workspaceOverview(tabId){
+  const ctx=await workspaceContext(tabId);
+  const local=Object.entries(ctx.entries).filter(([key,r])=>
+    chatKey(key)===key&&(r.server||DEFAULT_SERVER)===ctx.server);
+  const items=new Map();
+  for(const [chat,r] of local)items.set(r.agentId,{
+    agentId:r.agentId,name:r.name,kind:'chatgpt',role:r.role,teams:r.teams||[],
+    chatUrl:chat,local:true,active:!!r.active,stopReason:r.stopReason||null,
+    connected:connections.get(Number(r.ownerTabId))?.socket.readyState===WebSocket.OPEN,
+    taskKnown:false,
+  });
+  let admin=false,historyAvailable=false,error=null,secret='';
+  try{
+    secret=await adminToken(ctx.server);
+    if(secret){
+      let result,extended=true;
+      try{result=await adminRequest(ctx.server,secret,'/api/v1/admin/ui-overview');}
+      catch(exc){
+        if(exc.status!==404)throw exc;
+        extended=false;result=await adminRequest(ctx.server,secret,'/api/v1/admin/agents');
+        error='Для истории и общего состояния обнови сервер';
+      }
+      if(!Array.isArray(result.items))throw Error('Некорректный каталог');
+      // An authoritative catalogue also prevents a dormant old browser
+      // registration from being shown as the active Codex agent.
+      const live=new Map();
+      for(const a of result.items){
+        if(typeof a.agent_id!=='string'||typeof a.name!=='string'||typeof a.kind!=='string')continue;
+        const remoteChat=a.kind==='chatgpt'?chatKey(a.chat_url||a.runtime?.chat_url):null;
+        const old=a.kind==='chatgpt'?items.get(a.agent_id):null;
+        const previous=old&&(!remoteChat||remoteChat===old.chatUrl)?old:null;
+        live.set(a.agent_id,{
+          ...(previous||{}),agentId:a.agent_id,name:a.name,role:a.role,kind:a.kind,teams:a.teams||[],
+          chatUrl:remoteChat||previous?.chatUrl||null,taskKnown:extended,
+          runningJobs:extended?a.running_jobs:null,
+          status:extended?{task:a.task,taskStatus:a.task_status,runningJobs:a.running_jobs,
+            todoProgress:{done:a.todo_done,total:a.todo_total}}:null,
+        });
+      }
+      items.clear();for(const [id,item] of live)items.set(id,item);
+      admin=true;historyAvailable=extended;
+    }
+  }catch(exc){error=String(exc.message||exc);}
+  let ownId=null;
+  if(ctx.record?.token){
+    try{
+      const own=AgentNetworkStatus.summarize(await cachedAgentStatus(ctx.server,ctx.record),ctx.record.agentId);
+      const item=items.get(ctx.record.agentId);
+      if(own&&item?.kind==='chatgpt'){
+        const ui=ctx.record.active?await probe(tabId,ctx.record).catch(()=>null):null;
+        if(item.local){
+          ownId=ctx.record.agentId;
+          Object.assign(item,{status:own,taskKnown:true,ui:ui?.state,
+            runningJobs:AgentNetworkStatus.activeJobs(own.jobs).length});
+        }
+      }
+    }catch(exc){const item=items.get(ctx.record.agentId);if(item?.local)item.error='Статус недоступен';}
+  }
+  await assertWorkspaceContext(tabId,ctx);
+  if(admin&&await adminToken(ctx.server)!==secret)throw Error('Авторизация администратора изменилась');
+  return {items:[...items.values()].sort((a,b)=>a.name.localeCompare(b.name)),
+    server:ctx.server,admin,historyAvailable,error,ownId};
+}
+async function workspaceOperation(message,sender){
+  if(!workspaceSender(sender))throw Error('Workspace доступен только из боковой панели');
+  const ctx=await workspaceContext(message.tabId);
+  if(message.type==='network:workspace')return workspaceOverview(message.tabId);
+  if(message.type==='network:workspace-dashboard'){
+    await chrome.tabs.create({url:ctx.server+'/dashboard'});return {opened:true};
+  }
+  if(['network:workspace-conversations','network:workspace-messages','network:workspace-hud'].includes(message.type)){
+    if(!ctx.record||message.expectedAgent!==ctx.record.agentId)
+      throw Error('Привязка агента изменилась');
+    if(message.type==='network:workspace-hud'){
+      const visible=await revealHud(message.tabId,ctx.record);
+      if(!visible)throw Error('Не удалось показать HUD');return {visible};
+    }
+    const result=await hudConversationRequest({tab:ctx.tab,frameId:0},
+      message.type==='network:workspace-messages'?message.peerId:null,message.before||'',30);
+    await assertWorkspaceContext(message.tabId,ctx);
+    if(result.agent_id!==ctx.record.agentId)throw Error('Привязка агента изменилась');
+    return result;
+  }
+  if(message.expectedServer!==ctx.server||typeof message.agentId!=='string'||
+     !/^[a-zA-Z0-9_-]{1,64}$/.test(message.agentId))throw Error('Агент или сервер изменился');
+  if(message.type==='network:workspace-tasks'){
+    const secret=await adminToken(ctx.server);
+    if(!secret)throw Error('Требуется локальная авторизация администратора');
+    const result=await adminRequest(ctx.server,secret,'/api/v1/admin/ui-tasks/'+encodeURIComponent(message.agentId));
+    await assertWorkspaceContext(message.tabId,ctx);
+    if(await adminToken(ctx.server)!==secret||result.agent_id!==message.agentId)
+      throw Error('Авторизация или агент изменились');
+    return result;
+  }
+  if(message.type==='network:workspace-open-agent'){
+    // Use a verified catalogue/registered URL, never a caller-supplied URL.
+    const data=await workspaceOverview(message.tabId);
+    const item=data.items.find(a=>a.agentId===message.agentId&&a.kind==='chatgpt');
+    const url=chatKey(item?.chatUrl);
+    if(!url)throw Error('У агента нет активной ChatGPT-привязки');
+    await assertWorkspaceContext(message.tabId,ctx);
+    const existing=(await chrome.tabs.query({url:'https://chatgpt.com/*'})).find(t=>chatKey(t.url)===url);
+    if(existing&&chrome.tabs.update)await chrome.tabs.update(existing.id,{active:true});
+    else await chrome.tabs.create({url});
+    return {opened:true};
+  }
+  throw Error('Неизвестная команда Workspace');
 }
 
 async function hudOpenDashboard(sender) {
@@ -2450,6 +2657,14 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
           ui,
         };
       }
+      case 'network:workspace':
+      case 'network:workspace-tasks':
+      case 'network:workspace-conversations':
+      case 'network:workspace-messages':
+      case 'network:workspace-open-agent':
+      case 'network:workspace-hud':
+      case 'network:workspace-dashboard':
+        return workspaceOperation(message,sender);
       case 'network:jobs': {
         if(sender?.tab||sender?.url!==chrome.runtime.getURL('popup.html'))
           throw Error('Jobs доступны только из popup.');
@@ -2462,7 +2677,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         const latest=live.record;
         if(live.key!==key||latest?.agentId!==record.agentId||latest?.token!==record.token||latest?.server!==record.server)
           throw Error('Привязка агента изменилась');
-        return {jobs:status?.jobs||[],todos:status?.todos??null,serverNow:status?.serverNow??null};
+        return {jobs:status?.jobs||[],todos:status?.todos??null,serverNow:status?.serverNow??null,status};
       }
       case 'network:hud-status': return hudStatus(sender);
       case 'network:hud-preferences-get':
@@ -2563,6 +2778,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   return true;
 });
 chrome.tabs.onRemoved.addListener(tabId => {
+  badgeGenerations.delete(Number(tabId));
   void messageQueues?.removeTab(tabId).catch(()=>{});
   void cancelDeferredChatBinding(tabId);
   disconnect(tabId);
@@ -2584,6 +2800,7 @@ chrome.tabs.onRemoved.addListener(tabId => {
 });
 chrome.tabs.onUpdated.addListener((tabId,changes) => {
   if(changes.status==='loading'||changes.url){
+    uiHint(tabId,true);
     resetTodoIdle(tabId);
     forgetLimitRequests(tabId);
     forgetPendingWake(tabId);
@@ -2607,11 +2824,38 @@ chrome.tabs.onUpdated.addListener((tabId,changes) => {
     await resumeAll();
   })().catch(error=>console.warn('Agent Network navigation:',String(error)));
 });
+chrome.tabs.onActivated?.addListener(({tabId})=>uiHint(tabId,true));
+chrome.storage.onChanged?.addListener((changes,area)=>{
+  if(area!=='local'||!changes.agentsByChat)return;
+  const before=changes.agentsByChat.oldValue||{},after=changes.agentsByChat.newValue||{};
+  const keys=new Set([...Object.keys(before),...Object.keys(after)]);
+  const changed=new Set([...keys].filter(key=>{
+    const a=before[key],b=after[key];
+    return a?.agentId!==b?.agentId||a?.active!==b?.active||a?.token!==b?.token||
+      a?.stopReason!==b?.stopReason||a?.server!==b?.server||a?.ownerTabId!==b?.ownerTabId||
+      a?.name!==b?.name||a?.role!==b?.role;
+  }));
+  if(!changed.size)return;
+  void chrome.tabs.query({url:'https://chatgpt.com/*'}).then(tabs=>{
+    for(const tab of tabs)if(changed.has(chatKey(tab.url)))uiHint(tab.id,true);
+  }).catch(()=>{});
+});
+chrome.commands?.onCommand.addListener((command,tab)=>{
+  if(!tab?.id)return;
+  if(command==='open-workspace'&&chrome.sidePanel?.open)
+    void chrome.sidePanel.open({tabId:tab.id}).catch(()=>{});
+  if(command==='show-agent-hud')void currentRecord(tab.id).then(({record})=>{
+    if(record)return revealHud(tab.id,record);
+  }).catch(()=>{});
+});
 chrome.alarms.create('agent-network-resume', { periodInMinutes: 1 });
 chrome.alarms.onAlarm.addListener(a => {
   if(a.name === 'agent-network-resume') {
     void resumeAll();
     void finishAllDeferredChatBindings();
+    if(chrome.action?.setBadgeText)void chrome.tabs.query({active:true}).then(tabs=>{
+      for(const tab of tabs)void updateBadge(tab.id).catch(()=>{});
+    }).catch(()=>{});
   }
   if(a.name.startsWith(SCHEDULE_PREFIX))
     void runScheduleExclusive(a.name.slice(SCHEDULE_PREFIX.length));

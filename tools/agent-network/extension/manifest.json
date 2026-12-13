@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Agent Network Wake",
-  "version": "0.9.12",
+  "version": "0.10.0",
   "description": "ChatGPT Agent Network: admin-controlled agents, manual identity reminder, safe wake, per-agent schedules and HUD.",
   "permissions": [
     "storage",
@@ -9,7 +9,8 @@
     "tabs",
     "alarms",
     "scripting",
-    "webRequest"
+    "webRequest",
+    "sidePanel"
   ],
   "host_permissions": [
     "https://chatgpt.com/*",
@@ -49,7 +50,8 @@
   "web_accessible_resources": [
     {
       "resources": [
-        "agent-hud.css"
+        "agent-hud.css",
+        "ui-tokens.css"
       ],
       "matches": [
         "https://chatgpt.com/*"
@@ -61,5 +63,22 @@
     "32": "icons/icon32.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "commands": {
+    "open-workspace": {
+      "suggested_key": {
+        "default": "Alt+Shift+U"
+      },
+      "description": "Открыть Agent Network Workspace"
+    },
+    "show-agent-hud": {
+      "suggested_key": {
+        "default": "Alt+Shift+H"
+      },
+      "description": "Показать HUD текущего агента"
+    }
   }
 }

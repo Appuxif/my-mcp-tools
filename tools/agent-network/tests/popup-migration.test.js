@@ -651,3 +651,21 @@ test('Codex migration requires an explicit operator confirmation and uses exact 
     }
   }
 });
+
+
+test('V2 popup keeps current status above collapsed configuration and filters agent catalog',async()=>{
+  const ui=createPopup({agents:[EXISTING,{...EXISTING,name:'Codex-Reviewer',agentId:'fixture-codex',kind:'codex',role:'Reviewer',chatUrl:null}]});
+  await ui.ready();
+  assert.equal(ui.el('overview-name').textContent,'Чат не привязан');
+  assert.equal(ui.el('agent-settings').open,true);
+  ui.el('agent-filter').value='codex';ui.el('agent-filter').listeners.input();
+  const choices=ui.el('known-agents').children.filter(c=>c.value);
+  assert.equal(choices.find(c=>c.value===EXISTING.name).hidden,true);
+  assert.equal(choices.find(c=>c.value==='Codex-Reviewer').hidden,false);
+  const bound=createPopup({registered:true});await bound.ready();
+  assert.equal(bound.el('overview-name').textContent,'Existing-Worker');
+  assert.equal(bound.el('agent-settings').open,false);
+  assert.equal(bound.el('overview-bound').hidden,false);
+  assert.equal(bound.el('start').hidden,true);
+  assert.equal(bound.el('stop').hidden,false);
+});

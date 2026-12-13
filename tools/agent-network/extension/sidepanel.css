@@ -1,0 +1,43 @@
+*{box-sizing:border-box}
+:root{font:13px/1.5 var(--ui-font);background:var(--ui-bg);color:var(--ui-text)}
+body{margin:0;padding:12px;display:flex;flex-direction:column;gap:10px;height:100dvh;min-height:0;overflow:hidden}
+.workspace-header,.brand,.workspace-context,.filter-row,.workspace-footer,.dialog-head{display:flex;align-items:center;gap:8px;min-width:0}
+.brand{flex:1}.brand strong{font-size:15px}
+.workspace-context{justify-content:space-between;flex-wrap:wrap;overflow-wrap:anywhere}
+.workspace-footer{margin-top:auto;flex-wrap:wrap;border-top:1px solid var(--ui-border);padding-top:8px}
+.workspace-footer select{width:auto}
+button,input,select{font:inherit;color:var(--ui-text);border:1px solid var(--ui-border);border-radius:8px;background:var(--ui-raised);padding:7px 9px;min-height:34px}
+button{cursor:pointer}button:disabled{opacity:.55;cursor:not-allowed}
+button:hover:not(:disabled){border-color:var(--ui-accent)}
+input,select{width:100%;min-width:0;background:var(--ui-panel)}
+label{display:block;color:var(--ui-muted);font-size:12px;margin:6px 0}
+main{min-width:0;min-height:0;flex:1;overflow:auto;overscroll-behavior:contain;padding-right:2px}
+.workspace-header,.workspace-context,.workspace-footer,.ui-tabs{flex:none}
+h2{font-size:14px;margin:12px 0 6px}
+.workspace-list,.job-list,.todo-list{display:grid;gap:8px;margin-top:8px;min-width:0}
+.agent-card,.history-card,.chat-card,.job-card,.todo-item{border:1px solid var(--ui-border);border-radius:10px;padding:11px;background:var(--ui-panel);min-width:0;overflow-wrap:anywhere}
+.agent-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.agent-head strong{min-width:0;font-size:14px;overflow-wrap:anywhere}
+.agent-kind{font-size:11px;color:var(--ui-muted)}
+.agent-task{margin:7px 0;font-size:13px}
+.agent-actions{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.agent-actions button{font-size:12px}
+.agent-card progress{margin-top:6px}
+.chat-card{white-space:pre-wrap}.chat-card .ui-muted{white-space:normal}
+.chat-card.outgoing{border-left:3px solid var(--ui-accent)}
+.job-name,.todo-title{font-weight:650}
+.job-details{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 7px;margin-top:8px;color:var(--ui-muted);font-size:12px}
+.job-value{text-align:right;color:var(--ui-text);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.job-running,.job-step-summary,.job-step-line,.todo-count,.todo-description{color:var(--ui-muted);font-size:12px}
+.job-step-dots{display:flex;gap:5px;flex-wrap:wrap;margin:6px 0}
+.job-step-dot{display:grid;place-items:center;width:23px;height:23px;border-radius:50%;border:1px solid var(--ui-border);background:var(--ui-raised)}
+.job-step-dot.succeeded,.job-running.succeeded{color:var(--ui-accent)}
+.job-step-dot.running,.job-running.running{color:var(--ui-info)}
+.job-step-dot.failed,.job-step-dot.lost,.job-step-dot.timed_out,.job-running.failed,.job-step-line.failed{color:var(--ui-danger)}
+.todo-item.done .todo-title{text-decoration:line-through;color:var(--ui-muted)}
+.todo-description{white-space:pre-wrap}
+dialog{width:min(370px,calc(100vw - 20px));border:1px solid var(--ui-border);border-radius:12px;background:var(--ui-panel);color:var(--ui-text);padding:14px}
+dialog::backdrop{background:#0008}
+.dialog-head strong{flex:1}
+#palette-list button{text-align:left}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}

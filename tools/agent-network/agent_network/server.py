@@ -163,11 +163,15 @@ def load_admin_token(database: str, configured_file: str = "") -> tuple[str, str
     return token, str(path)
 
 
+from .ui_revision import channel_revisions
+
+
 class Broker:
     def __init__(self, store: Store, config: Config):
         self.store = store
         self.config = config
         self.connections: dict[str, tuple[str, str, WebSocket]] = {}
+        self.ui_revisions: dict[str, int] = {}
         self.worker: asyncio.Task | None = None
         self.last_maintenance = 0.0
 
@@ -192,6 +196,7 @@ class Broker:
         for channel_id, (owner, _, ws) in list(self.connections.items()):
             if owner == agent_id:
                 self.connections.pop(channel_id, None)
+                self.ui_revisions.pop(channel_id, None)
                 try:
                     await ws.close(code=1008, reason="Agent was deleted")
                 except Exception:
@@ -205,6 +210,7 @@ class Broker:
         for channel_id in list(self.connections):
             self.store.disconnect_channel(channel_id)
         self.connections.clear()
+        self.ui_revisions.clear()
 
     async def loop(self):
         while True:
@@ -213,6 +219,7 @@ class Broker:
                 if time.monotonic() - self.last_maintenance >= self.config.maintenance_seconds:
                     await asyncio.to_thread(self.run_maintenance)
                 await self.dispatch_pending()
+                await self.dispatch_ui_changes()
             except Exception:
                 # A transient channel failure must not kill the entire dispatcher.
                 import logging
@@ -245,6 +252,7 @@ class Broker:
                     self.store.channel_wake_result(channel_id, "socket_failed")
                     self.store.disconnect_channel(channel_id)
                     self.connections.pop(channel_id, None)
+                    self.ui_revisions.pop(channel_id, None)
                     # A timed-out socket must actually disconnect so its
                     # adapter can reconnect instead of receiving pongs forever.
                     with contextlib.suppress(Exception):
@@ -253,6 +261,31 @@ class Broker:
 
         # A blocked adapter must not prevent other group recipients waking.
         await asyncio.gather(*(wake_one(a["agent_id"]) for a in candidates))
+
+    async def dispatch_ui_changes(self):
+        # Reuse the existing dispatcher cadence. No message bodies, identifiers,
+        # or revisions are sent, and legacy/Codex clients never see this frame.
+        if not self.ui_revisions:
+            return
+        revisions = channel_revisions(self.store, self.ui_revisions)
+        async def notify(cid, revision):
+            connection = self.connections.get(cid)
+            if connection is None or cid not in self.ui_revisions:
+                self.ui_revisions.pop(cid, None)
+                return
+            try:
+                await asyncio.wait_for(connection[2].send_json({"type": "ui_changed"}), timeout=1)
+            except Exception:
+                # UI is optional; preserve the normal wake/reconnect path.
+                self.ui_revisions.pop(cid, None)
+            else:
+                if cid in self.ui_revisions:
+                    self.ui_revisions[cid] = revision
+        for cid in list(self.ui_revisions):
+            if cid not in revisions:
+                self.ui_revisions.pop(cid, None)
+        await asyncio.gather(*(notify(cid, revision) for cid, revision in revisions.items()
+                               if self.ui_revisions.get(cid) != revision))
 
     async def socket(self, ws: WebSocket):
         origin = ws.headers.get("origin")
@@ -276,6 +309,8 @@ class Broker:
             channel_id = opaque_id()
             self.store.connect_channel(agent_id, token, kind, channel_id, state)
             self.connections[channel_id] = (agent_id, kind, ws)
+            if kind == "chatgpt" and hello.get("ui_events") is True:
+                self.ui_revisions.update(channel_revisions(self.store, [channel_id]))
             await ws.send_json({"type": "registered", "channel_id": channel_id})
             while True:
                 msg = await ws.receive_json()
@@ -308,6 +343,7 @@ class Broker:
             if channel_id:
                 self.store.disconnect_channel(channel_id)
                 self.connections.pop(channel_id, None)
+                self.ui_revisions.pop(channel_id, None)
 
 
 def create_app(config: Config | None = None) -> FastAPI:
@@ -1079,6 +1115,62 @@ def create_app(config: Config | None = None) -> FastAPI:
                    if a["kind"] in ("chatgpt", "codex") else {}),
             } for a in store.agents()]
         return JSONResponse({"items": items}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/admin/ui-overview")
+    def extension_ui_overview(req: Request) -> JSONResponse:
+        """Read-only operator overview; never include credentials, bodies or log paths."""
+        require_extension_admin(req)
+        with store.lock:
+            # Aggregate only the counts the workspace needs, rather than
+            # serializing each owner's full Job/checklist data and log paths.
+            todo_counts = {
+                row["agent_id"]: (row["total"], row["done"])
+                for row in store.db.execute(
+                    "SELECT t.agent_id,count(*) AS total,"
+                    "sum(t.completed_at IS NOT NULL) AS done "
+                    "FROM agent_todos t JOIN agent_tasks a ON a.task_id=t.task_id "
+                    "WHERE a.archived_at IS NULL GROUP BY t.agent_id"
+                )
+            }
+            job_counts = {
+                row["agent_id"]: row["total"]
+                for row in store.db.execute(
+                    "SELECT agent_id,count(*) AS total FROM command_jobs "
+                    "WHERE status='running' GROUP BY agent_id"
+                )
+            }
+            items = []
+            for agent in store.agents():
+                aid = agent["agent_id"]
+                total, done = todo_counts.get(aid, (0, 0))
+                items.append({
+                    "agent_id": aid, "name": agent["name"], "role": agent["role"],
+                    "kind": agent["kind"], "teams": agent["teams"],
+                    "task": agent["current_task"], "task_status": agent["task_status"],
+                    "online": agent["online"], "active_mcp": agent["active_mcp"],
+                    "todo_total": total, "todo_done": done,
+                    "running_jobs": job_counts.get(aid, 0),
+                    "chat_url": store.chat_binding(aid)["chat_url"]
+                        if agent["kind"] == "chatgpt" else None,
+                })
+        return JSONResponse({"items": items}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/admin/ui-tasks/{target_agent_id}")
+    def extension_ui_tasks(target_agent_id: str, req: Request) -> JSONResponse:
+        """Latest 20 task summaries for an authenticated local administrator."""
+        require_extension_admin(req)
+        with store.lock:
+            try:
+                store._agent(target_agent_id)
+            except ValueError as exc:
+                raise HTTPException(404, "Agent not found") from exc
+            rows = store.db.execute(
+                "SELECT * FROM agent_tasks WHERE agent_id=? ORDER BY seq DESC LIMIT 20",
+                (target_agent_id,),
+            ).fetchall()
+            items = [store._task_item(row) for row in rows]
+        return JSONResponse({"agent_id": target_agent_id, "items": items},
+                            headers={"Cache-Control": "no-store"})
 
     def validate_chat_url(url: str) -> None:
         if not re.fullmatch(r"https://chatgpt[.]com/c/[a-zA-Z0-9-]{8,100}", url):

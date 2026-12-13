@@ -177,6 +177,9 @@
   // popup and shadow HUD. Job names are untrusted and only use textContent.
   function renderActiveJobs(container, jobs, now, doc) {
     const active=visibleJobs(jobs);
+    const signature=JSON.stringify(active.map(job=>[job,jobTiming(job,now)]));
+    if(container.dataset?.jobSignature===signature)return active.length;
+    if(container.dataset)container.dataset.jobSignature=signature;
     const scroll=container.scrollTop;
     const add=(parent,tag,className,value)=>{
       const node=doc.createElement(tag);
@@ -232,7 +235,68 @@
     return items.length;
   }
 
-  const api = {renderTodos,summarize, ago, latestInteraction, jobTiming, activeJobs, visibleJobs, stepProgress, renderActiveJobs};
+  // Presentation only: never use this projection to authorize a wake.
+  function presentation(data={}) {
+    const status=data.status||{};
+    const todos=Array.isArray(status.todos)?status.todos:null;
+    const jobs=activeJobs(status.jobs);
+    const runningJobs=Array.isArray(status.jobs)?jobs.length:Number.isFinite(status.runningJobs)?status.runningJobs:0;
+    const progress=todos?{done:todos.filter(t=>t.done===true).length,total:todos.length}:null;
+    let label='Нет данных',tone='neutral',reason='Состояние неизвестно';
+    if(data.stopReason==='conversation_too_large') {
+      label='Контекст исчерпан';tone='danger';reason='Требуется перенос в другую беседу';
+    } else if(data.loading) {
+      label='Подключаюсь…';reason='Получаем состояние';
+    } else if(data.active===false) {
+      label='Остановлен';reason='PUSH выключен';
+    } else if(data.error) {
+      label='Нет связи';tone='warning';reason='Состояние может быть устаревшим';
+    } else if(data.ui==='busy') {
+      label='Генерация';tone='info';reason='ChatGPT обрабатывает запрос';
+    } else if(data.ui==='draft') {
+      label='Черновик';tone='warning';reason='PUSH ожидает свободный редактор';
+    } else if(runningJobs) {
+      label='Выполняет Job';tone='info';reason=runningJobs+' активных Jobs';
+    } else if(status.taskStatus==='blocked') {
+      label='Ожидает';tone='warning';reason='Задача заблокирована';
+    } else if(status.taskStatus==='failed') {
+      label='Ошибка задачи';tone='danger';reason='Задача отмечена как failed';
+    } else if(status.taskStatus==='working') {
+      label='В работе';tone='info';reason='Задача не завершена';
+    } else if(data.ui==='idle') {
+      label='Свободен';tone='success';reason='Чат готов к работе';
+    } else if(status.taskStatus==='done') {
+      label='Завершено';tone='success';reason='Задача завершена';
+    } else if(status.taskStatus==='idle') {
+      label='Нет активной задачи';reason='Состояние генерации неизвестно';
+    }
+    return {label,tone,reason,progress,runningJobs,
+      pending:Number.isFinite(status.pending)?status.pending:null,
+      connection:data.connected?'PUSH: канал открыт':'Нет PUSH-связи'};
+  }
+
+  function bindPaletteKeys(search,list) {
+    const choices=()=>Array.from(list.children).filter(node=>!node.disabled&&!node.hidden);
+    search.addEventListener('keydown',event=>{
+      const buttons=choices();if(!buttons.length)return;
+      if(event.key==='ArrowDown'||event.key==='ArrowUp'){
+        event.preventDefault();event.stopPropagation();
+        buttons[event.key==='ArrowDown'?0:buttons.length-1].focus();
+      }else if(event.key==='Enter'){
+        event.preventDefault();event.stopPropagation();buttons[0].click();
+      }
+    });
+    list.addEventListener('keydown',event=>{
+      if(!['ArrowDown','ArrowUp','Home','End'].includes(event.key))return;
+      const buttons=choices();if(!buttons.length)return;
+      const i=buttons.indexOf(event.target);
+      const next=event.key==='Home'?0:event.key==='End'?buttons.length-1:
+        (i+(event.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length;
+      event.preventDefault();event.stopPropagation();buttons[next].focus();
+    });
+  }
+
+  const api = {bindPaletteKeys,presentation,renderTodos,summarize, ago, latestInteraction, jobTiming, activeJobs, visibleJobs, stepProgress, renderActiveJobs};
   globalThis.AgentNetworkStatus = api;
   if (typeof module !== 'undefined') module.exports = api;
 })();

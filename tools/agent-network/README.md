@@ -926,7 +926,69 @@ no files, native Telegram group chats, Telegram-side history database or new tea
 
 ## ChatGPT extension
 
-Version **0.9.12** adds operator-confirmed bidirectional ChatGPT/Codex runtime migration. Version **0.9.11** keeps the floating HUD within the viewport, with a scrollable body and always-visible header/footer controls. Version **0.9.10** adds current-task TODO lists and local idle reminders. Version **0.9.9** shows group conversations, member counts and group delivery activity in the HUD. Version **0.9.8.1** replaces the native agent-name datalist with a visible scrollable picker, shows the catalog count and preserves selection of stopped agents for migration. Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
+Version **0.10.0** adds UI/UX V2: overview-first popup, tabbed configurable HUD, native Chrome Side Panel, event-driven metadata refresh, toolbar badge and keyboard commands. Version **0.9.12** adds operator-confirmed bidirectional ChatGPT/Codex runtime migration. Version **0.9.11** keeps the floating HUD within the viewport, with a scrollable body and always-visible header/footer controls. Version **0.9.10** adds current-task TODO lists and local idle reminders. Version **0.9.9** shows group conversations, member counts and group delivery activity in the HUD. Version **0.9.8.1** replaces the native agent-name datalist with a visible scrollable picker, shows the catalog count and preserves selection of stopped agents for migration. Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
+
+### UI/UX V2 — popup, floating HUD and Workspace
+
+- The popup starts with the current agent, state, task, TODO progress,
+  inbox count, active Jobs and direct Start/Stop/HUD controls. Profile,
+  server, scheduling, administration and diagnostics are collapsible.
+  The unbound-chat catalog supports filtering by name, role, platform and
+  team. Existing binding/migration confirmations remain unchanged.
+- The floating HUD is still opt-in. Its Overview, Chats, Jobs and TODO
+  tabs preserve scroll positions. Compact mode retains the state,
+  incoming count, Jobs and TODO summary. The gear opens layout settings:
+  resize by dragging the corner or using keyboard arrows/size presets,
+  snap near the screen edges, pin left/right or return to free placement,
+  reset position, choose a theme and hide count/diagnostic widgets.
+  Size, position, selected tab, theme, widgets and optional conservative
+  auto-collapse after generation are stored per agent. Docking pins the
+  floating overlay to an edge; it does not resize the ChatGPT page.
+- The Chrome-native **Workspace** Side Panel stays beside the page. It
+  displays the selected server's agent catalog, current task, TODO/Job
+  counts, current bound agent's scoped read-only conversation history
+  and Jobs/TODO, and the latest 20 task summaries per agent when locally
+  administrator-authorized. It can open existing ChatGPT chats, show the
+  HUD or open Dashboard; it does not create/migrate identities or send
+  messages. Admin overview/history use new read-only endpoints protected
+  by the existing local extension admin boundary. Without admin
+  authorization, only local registrations and the current agent's scoped
+  metadata are shown; an older server falls back to its existing catalog.
+- Ctrl+K (or Cmd+K) inside the extension UI opens a searchable command
+  palette. It does not intercept the ChatGPT editor. Browser shortcuts
+  Alt+Shift+H (show HUD) and Alt+Shift+U (open Workspace) are configurable
+  at `chrome://extensions/shortcuts`; browser/OS-reserved combinations
+  may take precedence. Buttons remain available regardless.
+- The toolbar badge is per tab: the pending count (up to 99+), or an
+  attention indicator when the bound status is unavailable/exhausted.
+  It clears when navigating away from the binding.
+- Presentation state is not wake authorization. Task/receipt/Job
+  changes increment small transactional per-agent revisions. The
+  existing dispatcher emits only an opt-in `ui_changed` hint to the
+  matching connected ChatGPT adapter; no message data or credentials
+  are included. Chrome events and these hints refresh the shared
+  credential-scoped cache. Visible UI retains a 12–15 second fallback
+  refresh; hidden views skip polling. Legacy/Codex sockets retain the
+  existing protocol. UI errors do not trigger generation or wakeups.
+
+For a safe visual evaluation without connecting any live agent:
+
+```bash
+cd tools/agent-network
+python3 preview/generate_preview.py
+# Open the printed preview/generated/index.html in Chrome.
+# Optional isolated Chrome smoke and screenshots (requires project venv):
+.venv/bin/python preview/visual_smoke.py
+```
+
+The preview uses the actual extension UI scripts with entirely synthetic
+browser APIs and data. Screenshots are saved in `preview/screenshots/`.
+It is not a live extension install; to test the native Side Panel on a
+real server, update/restart the server deliberately and reload the single
+installed unpacked extension in Chrome. Do not run two wake adapters
+against the same live identities. The server adds a small revision table
+and triggers to the existing database on startup; back up the database
+before a production upgrade.
 
 **ChatGPT conversation counters:** the HUD and popup show separately the
 number of user messages, ChatGPT messages, and their sum since this local
