@@ -926,7 +926,7 @@ no files, native Telegram group chats, Telegram-side history database or new tea
 
 ## ChatGPT extension
 
-Version **0.10.2** remembers explicitly opened HUDs, closes the HUD completely with ×, and shows active Job badges and an Overview job card. Version **0.10.1** synchronizes the global extension theme across all surfaces. Version **0.10.0** adds UI/UX V2: overview-first popup, tabbed configurable HUD, native Chrome Side Panel, event-driven metadata refresh, toolbar badge and keyboard commands. Version **0.9.12** adds operator-confirmed bidirectional ChatGPT/Codex runtime migration. Version **0.9.11** keeps the floating HUD within the viewport, with a scrollable body and always-visible header/footer controls. Version **0.9.10** adds current-task TODO lists and local idle reminders. Version **0.9.9** shows group conversations, member counts and group delivery activity in the HUD. Version **0.9.8.1** replaces the native agent-name datalist with a visible scrollable picker, shows the catalog count and preserves selection of stopped agents for migration. Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
+Version **0.10.3** restores ChatGPT message counting for the new conversation selection-target transcript while retaining the legacy rail layout. It also prevents a definitively rejected, still-owned regular PUSH draft from blocking subsequent wake attempts, while preserving ambiguous or user-owned drafts. Version **0.10.2** remembers explicitly opened HUDs, closes the HUD completely with ×, and shows active Job badges and an Overview job card. Version **0.10.1** synchronizes the global extension theme across all surfaces. Version **0.10.0** adds UI/UX V2: overview-first popup, tabbed configurable HUD, native Chrome Side Panel, event-driven metadata refresh, toolbar badge and keyboard commands. Version **0.9.12** adds operator-confirmed bidirectional ChatGPT/Codex runtime migration. Version **0.9.11** keeps the floating HUD within the viewport, with a scrollable body and always-visible header/footer controls. Version **0.9.10** adds current-task TODO lists and local idle reminders. Version **0.9.9** shows group conversations, member counts and group delivery activity in the HUD. Version **0.9.8.1** replaces the native agent-name datalist with a visible scrollable picker, shows the catalog count and preserves selection of stopped agents for migration. Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
 
 ### UI/UX V2 — popup, floating HUD and Workspace
 
@@ -1026,13 +1026,24 @@ disabled or a click does not produce a submission, the original draft
 can be retried on the existing 20-second heartbeat (up to five minutes
 and three total clicks). A real generation POST prevents replay, even
 when its response is an error. Recovery is authorized again immediately
-before clicking and stops on changed text, user edits, attachments,
-visible error alerts, Stop, navigation/reload, or connection loss.
-It never adopts existing or pasted drafts based on a wake-looking prefix,
-and never inserts a second copy. No extra persistent prompt storage is
-used. A draft left by an older extension or an interrupted connection
-requires manual review/submission. Scheduled prompts, manual identity
-reminders and the deferred message queue retain their existing behavior.
+before clicking the visible send control inside the active composer.
+A transient alert before a click postpones the attempt; an alert after a
+click is ambiguous and stops recovery. User edits or manual submission,
+changed editor/text, attachments, Stop, navigation/reload, and connection
+loss revoke automatic ownership. On terminal rejection or expiry, the
+adapter can clear a still-owned, unchanged regular PUSH draft if no request
+was observed and the network is idle. An attempted click must additionally
+have settled without acceptance and have an explicit cleanup authorization
+from the same worker; connection loss does not authorize clicked-draft
+cleanup. Never-clicked owned drafts can also expire locally if the worker
+disappears. TODO reminder cleanup remains limited to never-clicked drafts.
+A rejected attempt does not acknowledge the pending inbox messages; a new
+PUSH can be dispatched after the usual cooldown. The adapter never adopts
+existing or pasted drafts based on a wake-looking prefix, and never inserts
+a second copy while an owned attempt is active. No extra persistent prompt
+storage is used. Ambiguous drafts and drafts left by an older extension
+require manual review. Scheduled prompts, manual identity reminders and
+the deferred message queue retain their existing behavior.
 
 
 1. In Chrome, open `chrome://extensions`, enable Developer mode, then

@@ -8,7 +8,7 @@ const code = fs.readFileSync(path.join(__dirname, '..', 'extension', 'content.js
 
 function chat({
   attached=false,fileSelected=false,attachAfterInsert=false,text='',
-  url='https://chatgpt.com/c/test',alertText='',alertVisible=true,alertAfterInsert='',chatEntries=[],virtualEntries=null,virtualTail=true,fastClock=false,buttonDisabled=false,clickClears=false,clickThrows=false,insertTransform=value=>value,authorize=async()=>({ok:true,allowed:true})
+  url='https://chatgpt.com/c/test',alertText='',alertVisible=true,alertAfterInsert='',chatEntries=[],virtualEntries=null,virtualTail=true,virtualLayout='rail',fastClock=false,buttonDisabled=false,clickClears=false,clickThrows=false,modernSubmit=false,outsideSubmit=false,insertTransform=value=>value,authorize=async()=>({ok:true,allowed:true})
 }={}) {
   let listener, clicks=0,pagehide,clock=100000,busy=false;
   const docEvents={};
@@ -38,20 +38,27 @@ function chat({
   const tray={childElementCount:attached ? 1 : 0, textContent:''};
   const file={files:fileSelected ? [{name:'private.pdf'}] : []};
   const form={
+    contains(element){return element===send;},
     querySelector(selector) {
       if (selector === '[data-composer-attachments]') return tray;
       return null;
     },
     querySelectorAll(selector) {
-      return selector === 'input[type="file"]' ? [file] : [];
+      if(selector === 'input[type="file"]')return [file];
+      if(selector === '#composer-submit-button' && !modernSubmit)return [send];
+      if(selector === 'button[type="submit"]' && modernSubmit)return [send];
+      return [];
     },
   };
-  const input={
+  let input={
     value:undefined, innerText:text, textContent:text,
     closest() { return form; },
     focus() {},
   };
-  const send={disabled:buttonDisabled,getAttribute(){return null;},click(){
+  const send={disabled:buttonDisabled,getAttribute(){return null;},
+    matches(selector){return selector==='#composer-submit-button' || selector==='form button[type="submit"]';},
+    closest(){return this;},
+    click(){
     clicks++;
     if(clickThrows)throw Error('Ambiguous click');
     if(clickClears)input.innerText='';
@@ -64,13 +71,17 @@ function chat({
       addEventListener(name,fn){docEvents[name]=fn;},
       querySelector(selector) {
         if (selector === '#prompt-textarea') return input;
-        if (selector === '#composer-submit-button') return send;
+        if (selector === '#composer-submit-button') return outsideSubmit?{click(){throw Error('Clicked unrelated button');}}:modernSubmit?null:send;
         return null;
       },
       querySelectorAll(selector) {
         if(selector==='[data-testid="stop-button"]'&&busy)return [{getClientRects:()=>[{}]}];
         if(selector==='[role="alert"]')return alert.textContent?[alert]:[];
-        if(selector==='main [data-rail-chat-transcript] [data-virtualized-turn]')return virtualTurns();
+        const virtualSelectors=selector.split(',').map(part=>part.trim());
+        const rail=virtualSelectors.includes('main [data-rail-chat-transcript] [data-virtualized-turn]');
+        const current=virtualSelectors.includes('main [data-chatgpt-conversation-selection-target] [data-virtualized-turn]');
+        if((rail && ['rail','both'].includes(virtualLayout)) ||
+           (current && ['current','both'].includes(virtualLayout)))return virtualTurns();
 
         if(selector==='main [data-message-author-role][data-message-id]')return chatEntries.map(item=>({
           getAttribute(name){return name==='data-message-author-role'?item.role:name==='data-message-id'?item.id:null;},
@@ -109,6 +120,9 @@ function chat({
     changeText:value=>{input.innerText=value;},
     editText(value){docEvents.beforeinput?.({target:input,isTrusted:true});input.innerText=value;},
     getText:()=>input.innerText,
+    replaceEditor(){input={...input};},
+    trustedSubmit(){docEvents.click?.({target:send,isTrusted:true});},
+    trustedEnter(){docEvents.keydown?.({target:input,isTrusted:true,key:'Enter'});},
     enableButton(){send.disabled=false;},
     clearOnClick(){clickClears=true;},
     setBusy(value){busy=value;},
@@ -339,6 +353,37 @@ test('current virtualized ChatGPT layout extracts accepted user and assistant re
   assert.equal(page.countReports.length,2);
 });
 
+test('new selection-target transcript without rail marker counts only tail metadata',async()=>{
+  const {baseline,observe,summary}=require('../extension/chat-counts.js');
+  const page=chat({virtualLayout:'current',virtualTail:false,virtualEntries:[
+    [accepted('u0'),assistant('a0 a0')],
+  ]});
+  let snapshot=await page.run({type:'agent:chat-count-snapshot'});
+  assert.equal(snapshot.source,'virtualized');
+  assert.equal(snapshot.ready,true);
+  assert.equal(snapshot.atTail,false);
+  assert.equal(baseline(snapshot),null);
+  page.changeVirtual([[accepted('u1'),assistant('a1 a1')]],true);
+  snapshot=await page.run({type:'agent:chat-count-snapshot'});
+  const initial=baseline(snapshot,false,100);
+  assert.equal(summary(initial).total,0);
+  page.changeVirtual([[accepted('u1'),assistant('a1 a1')],
+    [accepted('u2'),assistant('a2 a2')]],true);
+  const updated=observe(initial,await page.run({type:'agent:chat-count-snapshot'}));
+  assert.deepEqual(summary(updated),{user:1,assistant:1,total:2,startedAt:100,late:false});
+  page.changeVirtual([[accepted('old'),assistant('older')]],false);
+  assert.equal(observe(updated,await page.run({type:'agent:chat-count-snapshot'})),updated);
+});
+
+test('overlapping legacy and new transcript markers do not double count',async()=>{
+  const page=chat({virtualLayout:'both',virtualEntries:[[accepted('u1'),assistant('a1 a1')]]});
+  const snapshot=await page.run({type:'agent:chat-count-snapshot'});
+  assert.equal(snapshot.source,'virtualized');
+  assert.deepEqual(JSON.parse(JSON.stringify(snapshot.entries)),[
+    {id:'u1',role:'user',turn:null},{id:'a1',role:'assistant',turn:null},
+  ]);
+});
+
 const pushMsg={type:'agent:send',url:'https://chatgpt.com/c/test',text:'[Agent Network wake]\nTest wake',
   wakeId:'wake-1',retryWake:true};
 const retryMsg={type:'agent:retry-wake',url:pushMsg.url,wakeId:pushMsg.wakeId};
@@ -503,4 +548,102 @@ test('final denial preserves edited TODO text and ordinary PUSH drafts',async()=
   const ambiguous=chat({fastClock:true,authorize:async()=>({ok:true,allowed:false,discardTodo:false})});
   assert.equal((await ambiguous.run(todoMsg)).ok,false);
   assert.equal(ambiguous.getText(),todoMsg.text);
+});
+
+const forgetPush={type:'agent:forget-wake',wakeId:pushMsg.wakeId,discardWake:true};
+const freshPush={...pushMsg,wakeId:'wake-next'};
+
+test('normal PUSH retry exhaustion clears only a verified unchanged unconfirmed draft and next wake can send',async()=>{
+  const page=chat({fastClock:true});
+  const first=await page.run(pushMsg);
+  assert.equal(first.unconfirmedClick,true);
+  assert.equal((await page.run(retryMsg)).unconfirmedClick,true);
+  assert.equal((await page.run(retryMsg)).unconfirmedClick,true);
+  const stopped=await page.run(retryMsg);
+  assert.equal(stopped.retryableWake,undefined);
+  assert.equal(stopped.unconfirmedClick,true);
+  assert.equal(page.clicks(),3);
+  assert.equal(page.getText(),pushMsg.text);
+  assert.equal((await page.run({...forgetPush,discardUnconfirmed:true})).discarded,true);
+  assert.equal((await page.run({type:'agent:probe'})).state,'idle');
+  page.clearOnClick();
+  assert.equal((await page.run(freshPush)).submitted,true);
+  assert.equal(page.clicks(),4);
+});
+
+test('never-clicked ordinary wake is discarded on definitive denial or worker expiry',async()=>{
+  const denied=chat({fastClock:true,authorize:async()=>({ok:true,allowed:false,discardWake:true})});
+  assert.equal((await denied.run(pushMsg)).ok,false);
+  assert.equal(denied.getText(),'');
+  assert.equal(denied.clicks(),0);
+  const expired=chat({fastClock:true,buttonDisabled:true});
+  await expired.run(pushMsg);
+  expired.advance(300001);
+  assert.equal((await expired.run({type:'agent:probe'})).state,'idle');
+  assert.equal(expired.clicks(),0);
+  const forgotten=chat({fastClock:true,buttonDisabled:true});
+  await forgotten.run(pushMsg);
+  assert.equal((await forgotten.run(forgetPush)).discarded,true);
+  assert.equal(forgotten.getText(),'');
+});
+
+test('normal PUSH cleanup preserves unowned, edited, replaced, manually submitted and ambiguous drafts',async()=>{
+  for(const mutate of [
+    p=>{p.editText('changed');p.editText(pushMsg.text);},
+    p=>p.replaceEditor(),
+    p=>p.attach(),
+    p=>p.navigate('https://chatgpt.com/c/other'),
+    p=>p.trustedSubmit(),
+    p=>p.trustedEnter(),
+    p=>p.setBusy(true),
+    p=>p.changeAlert('Request rejected'),
+  ]){
+    const page=chat({fastClock:true});
+    await page.run(pushMsg);
+    mutate(page);
+    const before=page.getText();
+    assert.equal((await page.run({...forgetPush,discardUnconfirmed:true})).discarded,false);
+    assert.equal(page.getText(),before);
+    assert.equal(page.clicks(),1);
+  }
+  const pasted=chat({fastClock:true,text:pushMsg.text});
+  assert.equal((await pasted.run({...forgetPush,discardUnconfirmed:true})).discarded,false);
+  assert.equal(pasted.getText(),pushMsg.text);
+  const thrown=chat({fastClock:true,clickThrows:true});
+  await thrown.run(pushMsg);
+  assert.equal((await thrown.run({...forgetPush,discardUnconfirmed:true})).discarded,false);
+  assert.equal(thrown.getText(),pushMsg.text);
+  const observed=chat({fastClock:true});
+  await observed.run(pushMsg);
+  assert.equal((await observed.run({...forgetPush,discardWake:false,discardUnconfirmed:false})).discarded,false);
+  assert.equal(observed.getText(),pushMsg.text);
+  const notAuthorized=chat({fastClock:true});
+  await notAuthorized.run(pushMsg);
+  assert.equal((await notAuthorized.run(forgetPush)).discarded,false);
+  assert.equal(notAuthorized.getText(),pushMsg.text);
+});
+
+test('transient alert before first click leaves ownership for bounded retry and scopes send to the active composer',async()=>{
+  const page=chat({fastClock:true,alertAfterInsert:'Temporary alert',modernSubmit:true,outsideSubmit:true,clickClears:true});
+  assert.equal((await page.run(pushMsg)).retryableWake,true);
+  assert.equal(page.clicks(),0);
+  page.changeAlert('');
+  assert.equal((await page.run(retryMsg)).submitted,true);
+  assert.equal(page.clicks(),1);
+  assert.equal(page.getText(),'');
+});
+
+test('stale retry cannot revoke a different wake and late authorization cannot bypass expiry',async()=>{
+  const page=chat({fastClock:true,buttonDisabled:true,clickClears:true});
+  await page.run(freshPush);
+  assert.equal((await page.run(retryMsg)).ok,false);
+  page.enableButton();
+  assert.equal((await page.run({...retryMsg,wakeId:freshPush.wakeId})).submitted,true);
+  let late;
+  late=chat({fastClock:true,authorize:async()=>{
+    late.advance(300001);return {ok:true,allowed:true};
+  }});
+  assert.equal((await late.run(pushMsg)).ok,false);
+  assert.equal(late.clicks(),0);
+  assert.equal((await late.run(forgetPush)).discarded,true);
 });

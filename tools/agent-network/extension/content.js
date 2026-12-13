@@ -110,8 +110,12 @@
       // accepted prompt and assistant response wrappers carry stable IDs.
       // H4 role labels, reasoning/tool cards and nested DIL components
       // are not additional messages.
+      // ChatGPT replaced the rail transcript marker with a conversation
+      // selection target. Both wrappers contain the same virtual turn list.
+      // A selector union deduplicates turns if both markers are present.
       const virtualTurns=[...document.querySelectorAll(
-        'main [data-rail-chat-transcript] [data-virtualized-turn]')];
+        'main [data-rail-chat-transcript] [data-virtualized-turn], ' +
+        'main [data-chatgpt-conversation-selection-target] [data-virtualized-turn]')];
       if(virtualTurns.length) {
         source='virtualized';
         const last=virtualTurns.at(-1);
@@ -232,8 +236,8 @@
     .replace(/\r\n/g,'\n').trim();
   function ownsWake(wake) {
     return !!wake && ownedWake===wake && location.href===wake.url &&
-      !!editor() && composerText(editor())===wake.text &&
-      !hasComposerAttachments(editor()) && !conversationExhausted();
+      editor()===wake.input && composerText(wake.input)===wake.text &&
+      !hasComposerAttachments(wake.input) && !conversationExhausted();
   }
   function visibleAlert() {
     return [...document.querySelectorAll('[role="alert"]')].some(el=>{
@@ -257,19 +261,39 @@
       if(ownedWake)abandonWake();
     }
   },true);
+  // A real user submission revokes automatic ownership even if the
+  // composer text has not changed yet.
+  document.addEventListener?.('click',event=>{
+    if(!event.isTrusted || !ownedWake)return;
+    const form=ownedWake.input.closest('form');
+    const button=event.target?.closest?.('button');
+    if(button && form?.contains(button)) {
+      if(sendSelectors.some(selector=>button.matches(selector)))abandonWake();
+    }
+  },true);
+  document.addEventListener?.('keydown',event=>{
+    if(event.isTrusted && event.key==='Enter' && ownedWake &&
+       (event.target===ownedWake.input || ownedWake.input.contains?.(event.target)))
+      abandonWake();
+  },true);
   function abandonWake() {ownedWake=null;}
-  // Only discard an untouched local reminder that has never attempted a
-  // click. Do not adopt matching text, touch another editor, or clear a
-  // user edit, attachment, or possibly submitted wake.
-  function cancelOwnedWake(wake, discardTodo=true) {
-    if(ownedWake!==wake)return;
+  // Only discard the exact, still-owned draft from its original editor.
+  // For a regular wake with attempted clicks, the worker must additionally
+  // authorize cleanup from its unchanged request history and the content
+  // script must have observed a settled, unconfirmed click. Ambiguous
+  // exceptions, accepted prompts, user edits, navigation and uploads are
+  // never cleared. Local TODO reminders retain their never-clicked rule.
+  function cancelOwnedWake(wake, discardTodo=true, discardWake=false, discardUnconfirmed=false) {
+    if(ownedWake!==wake)return false;
     const input=editor();
-    const discard=discardTodo && wake.todoReminder && wake.clicks===0 &&
-      input===wake.input && ownsWake(wake) && !isGenerating();
+    const allowed=wake.todoReminder ? discardTodo && wake.clicks===0 :
+      discardWake && (wake.clicks===0 || (discardUnconfirmed && wake.clickSettled && !visibleAlert()));
+    const discard=allowed && input===wake.input && ownsWake(wake) && !isGenerating();
     abandonWake();
     if(discard) {
-      try {setText(input,'');} catch {/* fail closed; do not retry a destructive edit */}
+      try {setText(input,'');return !composerText(input);} catch {/* fail closed */}
     }
+    return false;
   }
   function acceptedWake(wake) {
     if(ownedWake===wake)ownedWake=null;
@@ -278,7 +302,30 @@
   }
   function pendingResult(wake) {
     return {ok:false,retryableWake:true,notSubmitted:wake.clicks===0,
+      unconfirmedClick:wake.clickSettled===true,
       error:'Wake remains in composer; waiting for send control'};
+  }
+  function stoppedWake(wake) {
+    const result={ok:false,notSubmitted:wake.clicks===0,
+      unconfirmedClick:wake.clickSettled===true,error:'Wake retry stopped'};
+    // A normal wake must remain owned until the worker decides whether
+    // there is enough evidence to discard it. Do not orphan its text.
+    if(wake.todoReminder)cancelOwnedWake(wake);
+    return result;
+  }
+  function wakeSendControl(input) {
+    const form=input.closest('form[data-chatgpt-composer]') || input.closest('form');
+    if(!form)return null;
+    for(const selector of sendSelectors) {
+      const scoped=selector==='form button[type="submit"]' ? 'button[type="submit"]' : selector;
+      for(const button of form.querySelectorAll(scoped)) {
+        if(!button.disabled && button.getAttribute('aria-disabled')!=='true' &&
+           (!button.getClientRects || button.getClientRects().length>0) &&
+           (typeof getComputedStyle!=='function' || getComputedStyle(button).visibility==='visible'))
+          return button;
+      }
+    }
+    return null;
   }
   async function submitOwnedWake(wake,waitMs) {
     const deadline=Date.now()+waitMs;
@@ -291,15 +338,13 @@
       // Busy after a click is positive acceptance evidence. Busy before
       // the first click is not; wait without touching the draft.
       if(isGenerating() && wake.clicks>0)return acceptedWake(wake);
-      if(visibleAlert() || Date.now()-wake.createdAt>=WAKE_RETRY_MS ||
-         wake.clicks>=WAKE_MAX_CLICKS) {
-        cancelOwnedWake(wake);
-        return {ok:false,notSubmitted:wake.clicks===0,error:'Wake retry stopped'};
-      }
-      const button=one(sendSelectors);
-      if(!isGenerating() && button && !button.disabled &&
-         button.getAttribute('aria-disabled')!=='true' &&
-         (!button.getClientRects || button.getClientRects().length>0)) {
+      if(Date.now()-wake.createdAt>=WAKE_RETRY_MS || wake.clicks>=WAKE_MAX_CLICKS)
+        return stoppedWake(wake);
+      // An alert before submission may disappear by the next heartbeat.
+      // Never click through it; keep the bounded recovery attempt alive.
+      if(visibleAlert())return pendingResult(wake);
+      const button=wakeSendControl(wake.input);
+      if(!isGenerating() && button) {
         const permission=await chrome.runtime.sendMessage({
           type:'network:authorize-wake-submit',wakeId:wake.id,url:wake.url,
         });
@@ -309,12 +354,15 @@
           return {ok:false,notSubmitted:wake.clicks===0,error:'Wake draft changed'};
         }
         if(!permission?.ok||!permission.allowed) {
-          cancelOwnedWake(wake,permission?.ok===true && permission.allowed===false && permission.discardTodo!==false);
+          const denied=permission?.ok===true && permission.allowed===false;
+          if(wake.todoReminder)cancelOwnedWake(wake,denied && permission.discardTodo!==false);
+          else if(denied && permission.discardWake===true && wake.clicks===0)
+            cancelOwnedWake(wake,false,true);
           return {ok:false,notSubmitted:wake.clicks===0,error:'Wake submission no longer authorized'};
         }
-        if(!isGenerating() && !visibleAlert() && button===one(sendSelectors) &&
-           !button.disabled && button.getAttribute('aria-disabled')!=='true' &&
-           (!button.getClientRects || button.getClientRects().length>0)) {
+        if(Date.now()-wake.createdAt>=WAKE_RETRY_MS)return stoppedWake(wake);
+        if(!isGenerating() && !visibleAlert() && button===wakeSendControl(wake.input)) {
+          wake.clickSettled=false;
           wake.clicks++;
           // A thrown click has ambiguous side effects. Do not replay it.
           try {button.click();}
@@ -331,6 +379,7 @@
             abandonWake();
             return {ok:false,notSubmitted:false,error:'Wake changed or rejected'};
           }
+          wake.clickSettled=true;
           return pendingResult(wake);
         }
       }
@@ -394,12 +443,13 @@
       // Chromium/contenteditable may render blank lines or whitespace
       // differently after insertText. Validate the insertion once, then
       // retain its actual rendered representation for strict retry checks.
-      const rendered=composerText(editor());
+      const renderedInput=editor();
+      const rendered=composerText(renderedInput);
       const words=value=>value.replace(/\s+/g,' ').trim();
       if(!rendered || words(rendered)!==words(text))
         throw Error('Wake prompt insertion could not be verified');
-      ownedWake={id:retryWakeId,url:expectedUrl,text:rendered,input,
-        todoReminder:todoReminder===true,createdAt:Date.now(),clicks:0};
+      ownedWake={id:retryWakeId,url:expectedUrl,text:rendered,input:renderedInput,
+        todoReminder:todoReminder===true,createdAt:Date.now(),clicks:0,clickSettled:false};
       return submitOwnedWake(ownedWake,6000);
     }
     const deadline = Date.now() + 6000;
@@ -463,15 +513,19 @@
         return {ok:true};
       }
       if(message.type==='agent:forget-wake'){
-        if(ownedWake?.id===message.wakeId)cancelOwnedWake(ownedWake,message.discardTodo!==false);
-        return {ok:true};
+        const discarded=ownedWake?.id===message.wakeId &&
+          cancelOwnedWake(ownedWake,message.discardTodo!==false,
+            message.discardWake===true,message.discardUnconfirmed===true);
+        return {ok:true,discarded};
       }
       if(message.type==='agent:retry-wake'){
         if(sending)return {ok:false,retryableWake:true,error:'Another submission in progress'};
         const wake=ownedWake;
-        if(!wake || wake.id!==message.wakeId || wake.url!==message.url || !ownsWake(wake)){
-          abandonWake();
+        if(!wake || wake.id!==message.wakeId || wake.url!==message.url)
           return {ok:false,error:'No matching owned wake draft'};
+        if(!ownsWake(wake)){
+          abandonWake();
+          return {ok:false,error:'Owned wake draft changed'};
         }
         sending=true;
         try{return await submitOwnedWake(wake,0);}
@@ -479,8 +533,13 @@
           code:error.code,error:String(error.message||error)};}
         finally{sending=false;}
       }
-      if (message?.type === 'agent:probe')
+      if (message?.type === 'agent:probe') {
+        // A worker can disappear without sending forget-wake. Only an
+        // untouched, never-clicked owned draft is safe to expire locally.
+        if(ownedWake && ownedWake.clicks===0 && Date.now()-ownedWake.createdAt>=WAKE_RETRY_MS)
+          cancelOwnedWake(ownedWake,true,true);
         return { ok: true, ...state(), composerActivityAt };
+      }
       if (message?.type === 'agent:send') {
         if (message.wakeId && seen.has(message.wakeId))
           return { ok: true, duplicate: true };

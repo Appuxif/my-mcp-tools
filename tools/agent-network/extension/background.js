@@ -412,19 +412,25 @@ const recentChatSends=new Map();
 // Recovery is scoped to the original live PUSH connection and document.
 // Store metadata only; the content script owns the exact inserted text.
 const pendingWakes=new Map();
-function forgetPendingWake(tabId) {
+function forgetPendingWake(tabId,{submitted=false,discardUnconfirmed=false}={}) {
   const pending=pendingWakes.get(Number(tabId));
   if(!pending)return;
   pendingWakes.delete(Number(tabId));
+  const noRequest=!submitted && !wakeRequestObserved(pending);
+  const discardClicked=noRequest && discardUnconfirmed &&
+    pending.unconfirmedClick===true && traffic.snapshot(pending.tabId).phase==='idle';
+  const discardWake=noRequest && traffic.snapshot(pending.tabId).phase==='idle' &&
+    (!pending.clickAttempted || discardClicked);
   return rawTabMessage(tabId,{type:'agent:forget-wake',wakeId:pending.id,
-    ...(pending.todo?{discardTodo:!pending.clickAttempted&&!wakeRequestObserved(pending)}:{})}).catch(()=>{});
+    ...(pending.todo?{discardTodo:noRequest&&!pending.clickAttempted}:
+      {discardWake,discardUnconfirmed:discardClicked})}).catch(()=>{});
 }
 function wakeRequestObserved(pending) {
   return (traffic.lastStarted?.(pending.tabId)??-Infinity)>=pending.createdAt;
 }
-async function wakeStillAuthorized(pending) {
+async function wakeStillAuthorized(pending,allowExpired=false) {
   if(pendingWakes.get(pending.tabId)!==pending ||
-     Date.now()-pending.createdAt>=5*60_000 ||
+     (!allowExpired && Date.now()-pending.createdAt>=5*60_000) ||
      connections.get(pending.tabId)?.socket!==pending.ws ||
      pending.ws.readyState!==WebSocket.OPEN ||
      migratingKeys.has(pending.key) || chatExhausted(pending.key))return false;
@@ -450,17 +456,20 @@ async function authorizeWakeSubmit(message,sender) {
   if(!pending || sender.frameId!==0 || sender.url!==pending.url ||
      message.url!==pending.url || message.wakeId!==pending.id)
     return {allowed:false};
-  if(await messageQueues?.blocksExternal(pending.key))return {allowed:false,
-    ...(pending.todo?{discardTodo:!pending.clickAttempted&&!wakeRequestObserved(pending)}:{})};
+  const discardFlags=()=>({
+    ...(pending.todo?{discardTodo:!pending.clickAttempted&&!wakeRequestObserved(pending)}:
+      {discardWake:!pending.clickAttempted&&!wakeRequestObserved(pending) &&
+        traffic.snapshot(pending.tabId).phase==='idle'})
+  });
+  if(await messageQueues?.blocksExternal(pending.key))return {allowed:false,...discardFlags()};
   const allowed=await wakeStillAuthorized(pending) &&
     chatSendLocks.has(pending.key) && !wakeRequestObserved(pending) &&
     traffic.snapshot(pending.tabId).phase==='idle';
-  return {allowed,...(pending.todo?{discardTodo:!pending.clickAttempted&&!wakeRequestObserved(pending)}:{})};
+  return {allowed,...discardFlags()};
 }
-async function finishPendingWake(pending,submitted) {
+async function finishPendingWake(pending,submitted,discardUnconfirmed=false) {
   if(pendingWakes.get(pending.tabId)!==pending)return;
-  const cleanup=forgetPendingWake(pending.tabId);
-  if(pending.todo)await cleanup;
+  await forgetPendingWake(pending.tabId,{submitted,discardUnconfirmed});
   if(submitted) {
     recentChatSends.set(pending.key,Date.now());
     if(pending.introduce)await updateRecords(entries=>{
@@ -481,22 +490,29 @@ async function handleWakeAttempt(pending,result) {
   }
   // Once a real request starts, never retry it, even if ChatGPT rejects it.
   if(result?.notSubmitted===false || result?.submitted)pending.clickAttempted=true;
+  pending.unconfirmedClick=result?.unconfirmedClick===true;
   if(wakeRequestObserved(pending) || (result?.ok&&result.submitted)) {
     await finishPendingWake(pending,!!(pending.clickAttempted || result?.submitted));
   } else if(!result?.retryableWake) {
-    await finishPendingWake(pending,false);
+    await finishPendingWake(pending,false,pending.unconfirmedClick);
   }
 }
 async function retryPendingWake(tabId,ws) {
   const pending=pendingWakes.get(Number(tabId));
   if(!pending||pending.ws!==ws||wakeInFlight.has(pending.agentId))return;
   await guardedWake(pending.agentId,async()=>{
-    if(!await wakeStillAuthorized(pending)){
+    // Check the live binding even when the timer expired; only a still
+    // authorized document may discard a settled unconfirmed click.
+    if(!await wakeStillAuthorized(pending,true)){
       await finishPendingWake(pending,false);
       return;
     }
     if(wakeRequestObserved(pending)){
       await finishPendingWake(pending,!!pending.clickAttempted);
+      return;
+    }
+    if(Date.now()-pending.createdAt>=5*60_000) {
+      await finishPendingWake(pending,false,pending.unconfirmedClick);
       return;
     }
     if(traffic.snapshot(pending.tabId).phase!=='idle' ||
@@ -505,13 +521,16 @@ async function retryPendingWake(tabId,ws) {
     try {
       await withChatSendLock(pending.key,async()=>{
         if(!await wakeStillAuthorized(pending)){
-          if(pending.todo)await finishPendingWake(pending,false);
+          await finishPendingWake(pending,false);
           return;
         }
         if(wakeRequestObserved(pending)){
           await finishPendingWake(pending,!!pending.clickAttempted);
           return;
         }
+        // A lost reply from this retry is ambiguous. Do not reuse the
+        // previous attempt's cleanup evidence.
+        pending.unconfirmedClick=false;
         const result=await rawTabMessage(pending.tabId,{
           type:'agent:retry-wake',wakeId:pending.id,url:pending.url,
         });

@@ -2941,8 +2941,8 @@ test('pre-upgrade agent or unavailable binding baseline starts explicitly late o
 });
 
 const retryable={ok:false,retryableWake:true,notSubmitted:true};
-async function pendingWakeHarness(response=retryable){
-  const h=networkHarness({urls:[PLAIN],realTraffic:true,wakeResponses:[response],socketStartsOpen:false});
+async function pendingWakeHarness(response=retryable,options={}){
+  const h=networkHarness({urls:[PLAIN],realTraffic:true,wakeResponses:[response],socketStartsOpen:false,...options});
   await h.start(10);
   h.sockets[0].open();await h.tick();
   h.sockets[0].receive({type:'wake',wake_id:'retry-id',pending_count:2});await h.tick();
@@ -3068,6 +3068,50 @@ test('pending local reminder cancelled when inbox arrives; ambiguous submission 
     await advance();
     assert.ok(h.events.some(e=>e.type==='agent:forget-wake'&&e.body.wakeId===id&&e.body.discardTodo===notSubmitted));
     assert.equal(h.events.filter(e=>e.type==='agent:retry-wake').length,0);
+  }
+});
+
+test('ordinary wake expiry discards a settled ignored click but not an ambiguous or observed request',async()=>{
+  for(const unconfirmedClick of [true,false]){
+    const h=await pendingWakeHarness({...retryable,notSubmitted:false,unconfirmedClick},{fakeTime:true});
+    h.advance(300001);await h.ping();
+    const cleanup=h.events.find(e=>e.type==='agent:forget-wake'&&e.body.wakeId==='retry-id');
+    assert.equal(cleanup.body.discardWake,unconfirmedClick);
+    assert.equal(cleanup.body.discardUnconfirmed,unconfirmedClick);
+    assert.ok(h.events.some(e=>e.payload?.wake_id==='retry-id'&&e.payload.status==='rejected'));
+    assert.equal(h.events.filter(e=>e.type==='agent:retry-wake').length,0);
+  }
+  const h=await pendingWakeHarness({...retryable,notSubmitted:false,unconfirmedClick:true},{fakeTime:true});
+  const req={tabId:10,requestId:'late-request',url:'https://chatgpt.com/backend-api/f/conversation',method:'POST'};
+  h.advance(299000);h.requestStart(req);h.requestEnd({...req,statusCode:200});await h.tick();
+  h.advance(3000);await h.ping();
+  const cleanup=h.events.find(e=>e.type==='agent:forget-wake'&&e.body.wakeId==='retry-id');
+  assert.equal(cleanup.body.discardWake,false);
+  assert.equal(cleanup.body.discardUnconfirmed,false);
+  assert.equal(h.events.filter(e=>e.type==='agent:retry-wake').length,0);
+});
+
+test('normal wake terminal retry failure requests safe cleanup before future wakes',async()=>{
+  const ignored={...retryable,notSubmitted:false,unconfirmedClick:true};
+  const responses=[ignored,ignored,ignored,{ok:false,notSubmitted:false,unconfirmedClick:true,error:'Wake retry stopped'}];
+  const h=await pendingWakeHarness(ignored,{wakeResponses:responses,fakeTime:true});
+  for(let i=0;i<3;i++){h.advance(20000);await h.ping();}
+  const cleanup=h.events.find(e=>e.type==='agent:forget-wake'&&e.body.wakeId==='retry-id');
+  assert.equal(cleanup.body.discardWake,true);
+  assert.equal(cleanup.body.discardUnconfirmed,true);
+  assert.equal(h.events.filter(e=>e.type==='agent:retry-wake').length,3);
+  assert.ok(h.events.some(e=>e.payload?.wake_id==='retry-id'&&e.payload.status==='rejected'));
+  h.sockets[0].receive({type:'wake',wake_id:'retry-fresh',pending_count:2});await h.tick();
+  assert.ok(h.events.some(e=>e.payload?.wake_id==='retry-fresh'&&e.payload.status==='submitted'));
+});
+
+test('connection loss does not authorize cleanup of previously clicked wake',async()=>{
+  for(const notSubmitted of [true,false]){
+    const h=await pendingWakeHarness({...retryable,notSubmitted,unconfirmedClick:!notSubmitted});
+    h.sockets[0].fail();await h.tick();
+    const cleanup=h.events.find(e=>e.type==='agent:forget-wake'&&e.body.wakeId==='retry-id');
+    assert.equal(cleanup.body.discardWake,notSubmitted);
+    assert.equal(cleanup.body.discardUnconfirmed,false);
   }
 });
 
