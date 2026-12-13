@@ -134,7 +134,7 @@ async def persisted_empty_root(folder, env, model):
     separate CODEX_HOME isolate the test from the operator and other agents.
     """
     root=folder / "empty-root"
-    root.mkdir()
+    root.mkdir(mode=0o700)
     home=root / "home"
     home.mkdir()
     (home/"config.toml").write_text(
@@ -149,11 +149,14 @@ async def persisted_empty_root(folder, env, model):
         proc=await asyncio.create_subprocess_exec(
             "codex","app-server","--listen","unix://"+str(socket_path),
             cwd=root,env={**env,"HOME":str(home),"CODEX_HOME":str(home),"XDG_STATE_HOME":str(root/"state")},
-            stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.PIPE)
         try:
             for _ in range(200):
                 if socket_path.is_socket():break
-                if proc.returncode is not None:raise AssertionError("Fixture App Server exited")
+                if proc.returncode is not None:
+                    error = (await proc.stderr.read()).decode(errors="replace")[-2000:]
+                    raise AssertionError(f"Fixture App Server exited ({proc.returncode}): {error}")
                 await asyncio.sleep(.05)
             assert socket_path.is_socket()
             async with AppClient(socket_path) as rpc:
@@ -169,9 +172,10 @@ async def persisted_empty_root(folder, env, model):
                     thread=(await rpc.request("thread/resume",{"threadId":tid,"excludeTurns":True}))["thread"]
                     assert thread["id"]==tid
         finally:
-            proc.terminate()
-            try:await asyncio.wait_for(proc.wait(),8)
-            except TimeoutError:proc.kill();await proc.wait()
+            if proc.returncode is None:
+                proc.terminate()
+                try:await asyncio.wait_for(proc.wait(),8)
+                except TimeoutError:proc.kill();await proc.wait()
             socket_path.unlink(missing_ok=True)
     assert len(model.requests)==before, "Empty root materialization unexpectedly called the model"
     print("PASS durable empty root resumes after native App Server restart without model turn",flush=True)
