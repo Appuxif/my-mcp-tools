@@ -1477,12 +1477,63 @@ flock and private Unix sockets. Closing the native TUI detaches it;
 `stop --force` explicitly permits interruption. Server-side thread
 bindings persist in SQLite independently of process restarts. A reset
 retires the previous binding without deleting the transcript, agent,
-inbox, context or TODOs. Do not switch root threads using Codex internal
-new/fork/resume in a managed runtime. `resume --last` means the selected
+inbox, context or TODOs. The native TUI now supports **/new** in a managed
+runtime through a private JSON-RPC relay. `resume --last` means the selected
 agent's own saved thread, never the last global Codex session. Explicit
-resume UUID cannot adopt a thread reserved for another identity.
+resume UUID cannot adopt a thread reserved for another identity. The
+managed TUI rejects /fork and /resume into a different root; it can still
+inspect history and access verified descendants of its current root.
 If Codex cannot find a saved thread, launch fails rather than replacing
 it silently.
+
+### Fresh managed Codex conversation (/new)
+
+Finish outstanding turns, native queues, active goals, subagents and
+background terminals, then enter `/new` in the attached native TUI. The
+relay handles the explicit persistent user thread/start request (observed
+in Codex CLI 0.177.4), not arbitrary thread/started notifications. Ephemeral
+title generation is relayed without rebinding. Unknown root-creation
+requests fail closed; older or incompatible native versions may not
+support /new. One attached TUI per runtime is supported; detach and
+reattach as usual.
+
+The supervisor serializes the switch with PUSH and Stop, verifies that
+the loaded threads are idle and have no queued work or background
+terminals, creates the new root with the managed developer instructions,
+and uses native thread/name/set to persist the initially empty
+conversation before changing the durable binding. Its initial title is
+"Agent Network · New chat". The administrator-only switch API performs
+a single transaction comparing the exact runtime lease, generation and
+old root, reserving only a fresh thread ID and retiring the previous
+binding. The same agent, task and task history, TODOs, saved summary,
+retained messages, pending inbox and Agent Network Jobs are preserved.
+Both supervisor and TUI subscriptions to the old root and its previously
+loaded descendants/auxiliaries are released; native App Server unloads
+them according to its own lifecycle. Its transcript
+is never deleted, and existing background work is not forcibly killed.
+The old root and its descendants cannot receive execution requests
+through the managed TUI. No other agent's binding is changed.
+
+An initialization/recovery turn loads permanent instructions and the
+latest **already saved** context, reconciles task history and reads
+pending messages. It does not copy the old native transcript or create
+a new automatic summary. Recovery pending is recorded in the binding
+transaction and cleared on turn acceptance (not proof of model
+completion), so a crash before acceptance can recover on relaunch.
+Unexpected/ambiguous errors after native root creation stop the managed
+runtime rather than risk split routing. Relaunch resumes whichever
+binding was durably committed. The existing Agent Network Jobs and
+message retention policies are unchanged.
+
+The relay uses only private Unix sockets and does not intercept approvals
+or log RPC payloads. The App Server still uses one runtime-scoped token;
+this is a trusted same-OS-user integration, not per-thread credential
+isolation against arbitrary local processes, direct access to the native
+socket or tokens copied outside the managed UI. Use the managed TUI and
+do not launch independent clients against its private native socket.
+No server restart or configuration changes are performed by /new itself.
+Deploy the updated Agent Network server before using /new and relaunch
+existing managed Codex sessions to activate the relay.
 
 `CODEX_HOME` is resolved at launch (default `~/.codex`) and passed to
 the App Server and all subsequent native TUI attachments. Relative
@@ -1525,7 +1576,7 @@ integration, not process isolation against that user or a substitute
 for Codex's sandbox. Do not run the legacy sidecar for a managed agent.
 
 New local admin endpoints live under /api/v1/cli/codex/ (agents,
-credentials, credentials/revoke, binding, binding/reset), reuse Basic
+credentials, credentials/revoke, binding, binding/reset, binding/switch), reuse Basic
 auth and origin restrictions, and are not exposed as MCP tools. The
 SQLite upgrade adds managed token/thread tables and a nullable channel
 credential association. Existing agents and primary tokens are
@@ -1542,7 +1593,7 @@ reconciliation. It checks the native queue before enqueueing, does not
 steer an active turn, and never acknowledges inbox messages itself.
 Queue acceptance is not actual processing. The native queue methods
 are experimental; startup checks availability and fails closed if
-unsupported. Tested with Codex CLI 0.173.0 and 0.175.0. The TUI and
+unsupported. Tested with Codex CLI 0.173.0 and 0.175.0; the managed /new path is tested with 0.177.4. The TUI and
 App Server share one session; human approvals can require reattachment.
 Host reboot/process crashes do not automatically restart the runtime.
 Codex TODO-reminder wakes are deferred. The existing Chrome reminder

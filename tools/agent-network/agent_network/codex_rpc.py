@@ -120,6 +120,8 @@ class Session:
 
     def __init__(self):
         self.thread_id = None
+        self.cwd = None
+        self.switching = False
         self._state = "unknown"
         self.submitting = False
         self.network_state = "connecting"
@@ -130,7 +132,7 @@ class Session:
 
     @property
     def state(self):
-        return "busy" if self.submitting else self._state
+        return "busy" if self.submitting or self.switching else self._state
 
     def set_state(self, state):
         self.revision += 1
@@ -140,6 +142,11 @@ class Session:
 
     def set_submitting(self, value):
         self.submitting = value
+        self.revision += 1
+        self.changed.set()
+
+    def set_switching(self, value):
+        self.switching = value
         self.revision += 1
         self.changed.set()
 
@@ -165,43 +172,48 @@ class Session:
         if not self.thread_id or self.rpc is None or self.rpc.closed.is_set():
             self.set_state("unknown")
             return self.state
-        if self.submitting:
+        if self.submitting or self.switching:
             return "busy"
-        revision = self.revision
+        revision, tid = self.revision, self.thread_id
         try:
             result = await self.rpc.request("thread/read", {
-                "threadId": self.thread_id, "includeTurns": False,
+                "threadId": tid, "includeTurns": False,
             }, timeout=timeout)
             thread = result.get("thread", {})
-            if thread.get("id") != self.thread_id:
+            if thread.get("id") != tid:
                 raise CodexRPCError("Unexpected thread identity")
         except (CodexRPCError, AttributeError, TypeError):
-            self.set_state("unknown")
+            if revision == self.revision and tid == self.thread_id:
+                self.set_state("unknown")
             return self.state
-        # A newer event observed while the read was in flight wins.
-        if revision == self.revision:
+        # A newer event or root switch observed while the read was in flight wins.
+        if revision == self.revision and tid == self.thread_id:
             self.set_state(channel_state(thread.get("status")))
         return self.state
 
     async def start_turn(self, prompt, *, stop=None):
         async with self.turn_lock:
-            if await self.refresh() != "idle" or (stop is not None and stop.is_set()):
-                return False
-            self.set_state("busy")
-            self.set_submitting(True)
-            try:
-                result = await self.rpc.request("turn/start", {
-                    "threadId": self.thread_id,
-                    "input": [{"type": "text", "text": prompt}],
-                })
-                if not isinstance(result.get("turn"), dict) or not result["turn"].get("id"):
-                    raise CodexRPCError("Invalid turn acceptance")
-                return True
-            except (CodexRPCError, OSError):
-                self.set_state("unknown")
-                raise
-            finally:
-                self.set_submitting(False)
+            return await self.start_turn_locked(prompt, stop=stop)
+
+    async def start_turn_locked(self, prompt, *, stop=None):
+        """Caller owns turn_lock (including during a root transition)."""
+        if await self.refresh() != "idle" or (stop is not None and stop.is_set()):
+            return False
+        self.set_state("busy")
+        self.set_submitting(True)
+        try:
+            result = await self.rpc.request("turn/start", {
+                "threadId": self.thread_id,
+                "input": [{"type": "text", "text": prompt}],
+            })
+            if not isinstance(result.get("turn"), dict) or not result["turn"].get("id"):
+                raise CodexRPCError("Invalid turn acceptance")
+            return True
+        except (CodexRPCError, OSError):
+            self.set_state("unknown")
+            raise
+        finally:
+            self.set_submitting(False)
 
     async def queue_wake(self, wake_id, prompt, *, stop):
         """Use native FIFO queue; turn/start can steer an already-active turn."""

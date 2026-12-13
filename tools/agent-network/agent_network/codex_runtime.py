@@ -130,6 +130,21 @@ def bind_thread(port, agent_id, token_id, thread_id, cwd):
         raise ManagedError("Unexpected binding response")
 
 
+def switch_binding(port, agent_id, token_id, expected_generation, expected_thread_id, thread_id, cwd):
+    result = admin_request("/api/v1/cli/codex/binding/switch", {
+        "agent_id": agent_id, "token_id": token_id,
+        "expected_generation": expected_generation, "expected_thread_id": expected_thread_id,
+        "thread_id": thread_id, "cwd": cwd,
+    }, port=port)
+    if (not isinstance(result, dict) or result.get("agent_id") != agent_id or
+            result.get("kind") != "codex" or result.get("codex_lease_id") != token_id or
+            result.get("generation") != expected_generation + 1 or
+            result.get("codex_recovery_pending") is not True or
+            checked_binding(result.get("binding")) != {"thread_id": thread_id, "cwd": cwd}):
+        raise ManagedError("Unexpected root switch response; relaunch the agent")
+    return result["generation"]
+
+
 def reset_binding(port, agent_id, expected_thread_id, *, token_id=None):
     body = {"agent_id": agent_id, "expected_thread_id": expected_thread_id}
     if token_id is not None:
@@ -249,12 +264,18 @@ def require_stopped(root, aid):
         return
     try:
         directory = runtime_dir(previous)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-            probe.settimeout(1)
-            probe.connect(str(directory / "app.sock"))
-    except (FileNotFoundError, ConnectionRefusedError):
+    except FileNotFoundError:
         return
-    raise ManagedError("Stop the existing App Server before resetting or launching")
+    # A crashed supervisor can leave its native child holding the lock.
+    # Check both the new private native socket and the legacy/public one.
+    for name in ("native.sock", "app.sock"):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(1)
+                probe.connect(str(directory / name))
+        except (FileNotFoundError, ConnectionRefusedError):
+            continue
+        raise ManagedError("Stop the existing App Server before resetting or launching")
 
 
 def reset_stopped_binding(root, aid, thread_id, port=None):

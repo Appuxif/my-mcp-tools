@@ -1044,6 +1044,21 @@ def create_app(config: Config | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
+    @app.post("/api/v1/cli/codex/binding/switch")
+    async def cli_codex_switch(req: Request):
+        require_dashboard_admin(req)
+        body = await read_cli_json(req)
+        fields = {"agent_id", "token_id", "expected_generation", "expected_thread_id", "thread_id", "cwd"}
+        if (set(body) != fields or type(body["expected_generation"]) is not int or
+                not all(isinstance(body[k], str) for k in fields - {"expected_generation"})):
+            raise HTTPException(400, "Invalid root switch request")
+        try:
+            return store.switch_codex_binding(**body)
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.post("/api/v1/cli/codex/binding/reset")
     async def cli_codex_reset(req: Request):
         require_dashboard_admin(req)

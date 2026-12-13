@@ -5,6 +5,7 @@ script on Linux. No external model calls or actual user terminal are involved.
 """
 from __future__ import annotations
 
+import asyncio
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -26,6 +27,7 @@ import venv
 
 import uvicorn
 from agent_network.server import Config, create_app
+from agent_network.codex_rpc import AppClient
 
 
 class Model(BaseHTTPRequestHandler):
@@ -125,6 +127,56 @@ class Terminal:
         os.close(self.master)
 
 
+async def persisted_empty_root(folder, env, model):
+    """Prove the pre-CAS materialization survives a native process restart.
+
+    No first user/model turn is permitted here. The fake provider and a
+    separate CODEX_HOME isolate the test from the operator and other agents.
+    """
+    root=folder / "empty-root"
+    root.mkdir()
+    home=root / "home"
+    home.mkdir()
+    (home/"config.toml").write_text(
+        'model="gpt-5.4"\nmodel_provider="fixture"\n'
+        '[model_providers.fixture]\nname="fixture"\nbase_url="http://127.0.0.1:'
+        + str(model.server_port) + '/v1"\nwire_api="responses"\nrequires_openai_auth=false\n'
+    )
+    socket_path=root/"native.sock"
+    before=len(model.requests)
+    tid=None
+    for first in (True,False):
+        proc=await asyncio.create_subprocess_exec(
+            "codex","app-server","--listen","unix://"+str(socket_path),
+            cwd=root,env={**env,"HOME":str(home),"CODEX_HOME":str(home),"XDG_STATE_HOME":str(root/"state")},
+            stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
+        try:
+            for _ in range(200):
+                if socket_path.is_socket():break
+                if proc.returncode is not None:raise AssertionError("Fixture App Server exited")
+                await asyncio.sleep(.05)
+            assert socket_path.is_socket()
+            async with AppClient(socket_path) as rpc:
+                await rpc.request("account/read",{"refreshToken":False})
+                if first:
+                    thread=(await rpc.request("thread/start",{"cwd":str(root),"ephemeral":False,
+                                                           "sandbox":"read-only","threadSource":"user"}))["thread"]
+                    tid=thread["id"]
+                    path=Path(thread["path"])
+                    await rpc.request("thread/name/set",{"threadId":tid,"name":"Agent Network · New chat"})
+                    assert path.is_file() and path.stat().st_size
+                else:
+                    thread=(await rpc.request("thread/resume",{"threadId":tid,"excludeTurns":True}))["thread"]
+                    assert thread["id"]==tid
+        finally:
+            proc.terminate()
+            try:await asyncio.wait_for(proc.wait(),8)
+            except TimeoutError:proc.kill();await proc.wait()
+            socket_path.unlink(missing_ok=True)
+    assert len(model.requests)==before, "Empty root materialization unexpectedly called the model"
+    print("PASS durable empty root resumes after native App Server restart without model turn",flush=True)
+
+
 def main():
     assert shutil.which("codex") and shutil.which("script"), "Codex and util-linux script required"
     with tempfile.TemporaryDirectory(prefix="an-managed-smoke-") as tmp:
@@ -142,7 +194,7 @@ def main():
             + str(model.server_port) + '/v1"\nwire_api="responses"\nrequires_openai_auth=false\n'
         )
         app = create_app(Config(database=str(folder / "net.db"), inactive_seconds=0,
-                                wake_scan_seconds=.1, wake_cooldown_seconds=60))
+                                wake_scan_seconds=.1, wake_cooldown_seconds=2))
         store = app.state.store
         first = store.register("Alpha", "developer", "codex")
         peer = store.register("Beta", "reviewer", "codex")
@@ -216,6 +268,7 @@ def main():
 
         try:
             until(lambda: server.started, "Fixture Agent Network failed to start")
+            asyncio.run(persisted_empty_root(folder,env,model))
             a = cli("--detach", "-s", "read-only", "Alpha fixture start")
             old_lease = lease(aid)
             b = cli("--detach", "-s", "read-only", "Beta fixture start", agent=bid)
@@ -270,6 +323,74 @@ def main():
                     return any(transcript_contains(r, "Native TUI fixture turn") for r in model.requests[start:])
                 until(submitted, "Native TUI did not submit a turn")
                 until(lambda: ready(aid), "Native TUI turn did not finish")
+                # Exercise the REAL /new command; no simulated root event or
+                # manual API binding. The peer and durable work must survive.
+                old_root = a["thread_id"]
+                store.save_context(aid, first["token"], "Saved root context")
+                root_task = store.update_task(aid, first["token"], "Root switch fixture", "working")["task_id"]
+                root_todo = store.add_todo(aid, first["token"], [{"title":"Preserve TODO"}])["items"][0]
+                before_switch = len(model.requests)
+                terminal.buffer = b""
+                terminal.send(b"/new")
+                time.sleep(.3)
+                terminal.send(b"\r")
+                def switched():
+                    terminal.drain()
+                    state = cli("status")
+                    return (state.get("ready") and state.get("thread_id") != old_root
+                            and state.get("state") == "idle"
+                            and any(transcript_contains(r, "operator started a fresh conversation")
+                                    for r in model.requests[before_switch:]))
+                until(switched, "Native /new did not switch the managed root", timeout=45)
+                a = cli("status")
+                assert store.codex_binding(aid)["thread_id"] == a["thread_id"] != old_root
+                runtime = store.runtime_snapshot(aid)
+                root_generation = runtime["generation"]
+                assert root_generation == 1 and not runtime["codex_recovery_pending"]
+                assert lease(aid) == old_lease and lease(bid) == peer_lease
+                assert store.admin_read_context(aid)["context"] == "Saved root context"
+                assert store._agent(aid)["current_task"] == "Root switch fixture"
+                assert store.list_todos(aid, first["token"])["items"] == [root_todo]
+                assert store._agent(aid)["current_task"] == "Root switch fixture" and root_task
+                recovered = [r for r in model.requests[before_switch:]
+                             if transcript_contains(r, "operator started a fresh conversation")]
+                assert recovered and all(not transcript_contains(r, "Alpha fixture start") for r in recovered)
+                assert any("Use native Codex tools for local code access" in json.dumps(r) for r in recovered)
+                # Native TUI continues to use the new conversation.
+                start = len(model.requests)
+                terminal.send(b"New native root fixture")
+                time.sleep(.3)
+                terminal.send(b"\r")
+                def submitted_new():
+                    terminal.drain()
+                    return any(transcript_contains(r, "New native root fixture") for r in model.requests[start:])
+                until(submitted_new, "New native root could not accept input")
+                until(lambda: ready(aid), "New native root did not finish")
+                start = len(model.requests)
+                new_message = store.send(sender["agent"]["agent_id"], sender["token"], aid, "Second private fixture body")
+                def woke_new():
+                    terminal.drain()
+                    return any(transcript_contains(r, "Agent Network has pending messages")
+                               for r in model.requests[start:])
+                until(woke_new, "PUSH did not follow the new root")
+                new_wakes = [r for r in model.requests[start:] if transcript_contains(r, "Agent Network has pending messages")]
+                assert new_wakes and all(transcript_contains(r, "New native root fixture") and
+                                         not transcript_contains(r, "Alpha fixture start") and
+                                         not transcript_contains(r, "Second private fixture body") for r in new_wakes)
+                store.acknowledge(aid, first["token"], new_message["message_id"])
+                until(lambda: ready(aid), "New root wake did not finish")
+                # Check actual native unload after both subscriptions leave.
+                # The direct socket is used only by this isolated test, never
+                # by managed UI clients. thread/loaded/list doesn't subscribe.
+                async def loaded():
+                    async with AppClient(Path(a["socket"]).with_name("native.sock")) as rpc:
+                        return (await rpc.request("thread/loaded/list", {}))["data"]
+                until(lambda: (terminal.drain(), old_root not in asyncio.run(loaded()))[1],
+                      "Retired root remained loaded", timeout=95)
+                assert any(old_root in p.name for p in home.rglob("*.jsonl")), "Old transcript missing"
+                assert a["thread_id"] in asyncio.run(loaded())
+                store.complete_todo(aid, first["token"], root_todo["todo_id"])
+                print("PASS native /new, durable CAS, recovery, new user input, PUSH, old root unload and peer isolation", flush=True)
                 terminal.send(b"\x03")
                 time.sleep(.3)
                 terminal.send(b"\x03")
@@ -314,7 +435,7 @@ def main():
             assert any(transcript_contains(r, "operator moved this existing Agent Network identity")
                        for r in model.requests[start:])
             state = store.runtime_snapshot(aid)
-            assert state["kind"] == "codex" and state["generation"] == 2
+            assert state["kind"] == "codex" and state["generation"] == root_generation + 2
             assert state["chat_url"] == chat_url and not state["codex_recovery_pending"]
             assert store.admin_read_context(aid)["context"] == "Fixture context saved on ChatGPT"
             assert store._agent(aid)["current_task"] == "Fixture migration work"
@@ -325,7 +446,7 @@ def main():
             final = cli("--migrate", "--detach", "-s", "read-only")
             assert final["thread_id"] == reset["thread_id"]
             until(lambda: ready(aid), "Second migration recovery did not finish")
-            assert store.runtime_snapshot(aid)["generation"] == 4
+            assert store.runtime_snapshot(aid)["generation"] == root_generation + 4
             print("PASS real round-trip migration, explicit confirmation, original thread, saved context and recovery turn", flush=True)
             picker((b"Enter: open", b"n"), (b"Name:", b"Zeta\n"), (b"Role [Developer]:", b"\n"),
                    (b"Team names, comma separated", b"\n"), (b"Purpose (optional):", b"fixture\n"),

@@ -1395,6 +1395,42 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
             )
             return self.codex_binding(agent_id)
 
+    def switch_codex_binding(self, agent_id, token_id, expected_generation,
+                             expected_thread_id, thread_id, cwd):
+        """Commit a fresh durable root; preserve the retired thread and agent data."""
+        if type(expected_generation) is not int or expected_generation < 0:
+            raise ValueError("Invalid runtime generation")
+        if not isinstance(cwd, str) or not 1 <= len(cwd) <= 4096 or not Path(cwd).is_absolute():
+            raise ValueError("Expected absolute working directory")
+        try:
+            if any(str(uuid.UUID(tid)) != tid for tid in (expected_thread_id, thread_id)):
+                raise ValueError()
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Invalid Codex thread ID") from None
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            current = self.runtime_snapshot(agent_id)
+            if current["kind"] != "codex" or current["codex_lease_id"] != token_id:
+                raise InvalidAgentToken("Managed runtime credential was replaced")
+            if (current["generation"] != expected_generation or
+                    not current["binding"] or current["binding"]["thread_id"] != expected_thread_id):
+                raise ValueError("Codex root changed; relaunch the selected agent")
+            # This operation is for a freshly created root only. Never adopt
+            # another agent's thread or reactivate any retired transcript.
+            if self.db.execute("SELECT 1 FROM agent_codex_threads WHERE thread_id=?", (thread_id,)).fetchone():
+                raise ValueError("Destination thread is already reserved")
+            self.db.execute("UPDATE agent_codex_threads SET active=0 WHERE thread_id=?", (expected_thread_id,))
+            self.db.execute(
+                "INSERT INTO agent_codex_threads(thread_id,agent_id,cwd,active) VALUES(?,?,?,1)",
+                (thread_id, agent_id, cwd),
+            )
+            self.db.execute(
+                "INSERT INTO agent_runtime_state(agent_id,generation,codex_recovery_pending) VALUES(?,?,1) "
+                "ON CONFLICT(agent_id) DO UPDATE SET generation=excluded.generation,codex_recovery_pending=1",
+                (agent_id, expected_generation + 1),
+            )
+            return self.runtime_snapshot(agent_id)
+
     def reset_codex_binding(self, agent_id, expected_thread_id, *, token_id=None):
         """Compare-and-reset; only stopped runtimes or their startup cleanup."""
         with self.lock, self.db:

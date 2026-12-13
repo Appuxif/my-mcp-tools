@@ -28,7 +28,7 @@ from .codex_runtime import (
 START_TIMEOUT = 120
 START_PROMPT = "Initialize this registered Agent Network session."
 MIGRATION_PROMPT = (
-    "The operator moved this existing Agent Network identity from ChatGPT to Codex. "
+    "The operator moved this existing Agent Network identity to this Codex conversation (platform migration or fresh root). "
     "Follow the installed Agent Network skill's task-history and migration recovery procedure. "
     "Use the current runtime identity, restore the saved context and reconcile task history, "
     "including any progress since the previous Codex turn. Continue only authorized unfinished work."
@@ -276,6 +276,7 @@ async def supervise(spec, token, token_id, directory, lock_fd):
         loop.add_signal_handler(sig, stop.set)
     proc = None
     ctl = None
+    tui_server = None
     ready = False
     mcp_name = None
     cwd = spec["cwd"]
@@ -286,7 +287,7 @@ async def supervise(spec, token, token_id, directory, lock_fd):
         return {"agent_id": spec["agent_id"], "nonce": spec["nonce"],
                 "ready": ready and not stop.is_set(), "state": session.state,
                 "network": session.network_state,
-                "thread_id": session.thread_id, "cwd": cwd,
+                "thread_id": session.thread_id, "cwd": session.cwd or cwd,
                 "socket": str(directory / "app.sock"), "codex": spec["codex"],
                 "codex_home": spec["codex_home"], "mcp_name": mcp_name}
 
@@ -297,14 +298,14 @@ async def supervise(spec, token, token_id, directory, lock_fd):
             raise ManagedError("Launch cancelled")
         # The child also holds the singleton lock if the supervisor dies.
         proc = await asyncio.create_subprocess_exec(
-            *startup_command(spec, directory / "app.sock", overrides), cwd=cwd,
+            *startup_command(spec, directory / "native.sock", overrides), cwd=cwd,
             env=safe_env(spec["agent_id"], token, home=spec["codex_home"]), stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(lock_fd,),
         )
         for _ in range(200):
             if stop.is_set() or proc.returncode is not None:
                 raise ManagedError("App Server stopped during startup")
-            if (directory / "app.sock").is_socket():
+            if (directory / "native.sock").is_socket():
                 break
             await asyncio.sleep(.05)
         else:
@@ -312,7 +313,7 @@ async def supervise(spec, token, token_id, directory, lock_fd):
         ctl = await asyncio.start_unix_server(
             lambda r, w: serve_control(r, w, status, stop, session),
             path=str(directory / "ctl.sock"), limit=MAX_CONTROL)
-        async with AppClient(directory / "app.sock", session.on_event) as rpc:
+        async with AppClient(directory / "native.sock", session.on_event) as rpc:
             session.rpc = rpc
             # The native TUI performs this account bootstrap. Check it
             # before allocating a thread or submitting any model turn.
@@ -341,6 +342,7 @@ async def supervise(spec, token, token_id, directory, lock_fd):
                 raise ManagedError("App Server resumed an unexpected thread")
             session.thread_id = tid
             cwd = thread.get("cwd") or cwd
+            session.cwd = cwd
             await asyncio.to_thread(bind_thread, spec["port"], spec["agent_id"], token_id, tid, cwd)
             if not spec.get("thread_id"):
                 reserved = tid
@@ -378,6 +380,9 @@ async def supervise(spec, token, token_id, directory, lock_fd):
                                                 spec["agent_id"], spec["generation"], token_id)
                     except Exception:
                         print("Recovery acknowledgement unavailable; next launch may repeat it", flush=True)
+            from .codex_proxy import TuiProxy
+            proxy = TuiProxy(session, spec, token_id, stop, params["developerInstructions"], directory / "native.sock")
+            tui_server = await proxy.listen(directory / "app.sock")
             ready = True
             print("Managed Codex session ready", flush=True)
             wakes = asyncio.create_task(network_wakes(session, spec, token, stop))
@@ -399,6 +404,9 @@ async def supervise(spec, token, token_id, directory, lock_fd):
         if ctl:
             ctl.close()
             await ctl.wait_closed()
+        if tui_server:
+            tui_server.close()
+            await tui_server.wait_closed()
         await terminate_process(proc)
         if reserved and not ready and not turn_attempted:
             with contextlib.suppress(Exception):
@@ -420,7 +428,7 @@ def worker():
             return 1
         require_stopped(root, aid)
         directory = Path(tempfile.mkdtemp(prefix="an-codex-"))
-        if len(os.fsencode(directory / "app.sock")) >= 100:
+        if len(os.fsencode(directory / "native.sock")) >= 100:
             directory.rmdir()
             raise ManagedError("Unix socket path too long")
         token_id = None
