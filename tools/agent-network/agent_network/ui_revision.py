@@ -5,6 +5,8 @@ only a hint to refresh its own authenticated view.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 
 def init_ui_revisions(store):
     def bump(expr):
@@ -63,23 +65,45 @@ def init_ui_revisions(store):
         ))
 
 
-def channel_revisions(store, channel_ids):
-    """Read only still-connected ChatGPT channels in bounded SQL batches."""
-    ids = list(channel_ids)
+@dataclass
+class UiSubscription:
+    agent_id: str
+    credential_digest: str = field(repr=False)
+    revision: int = -1
+
+
+def channel_revisions(store, subscriptions: dict[str, UiSubscription]):
+    """Read revisions only for currently authorized, connected subscriptions.
+
+    Check the same primary/scoped credential conditions as Store.verify,
+    without renewing a scoped lease merely because the server emits UI hints.
+    The digest is held only in memory and never exposed by the UI protocol.
+    """
+    from .store import CHAT_TOKEN_IDLE_SECONDS, now
+
+    entries = list(subscriptions.items())
     result = {}
     with store.lock:
-        for start in range(0, len(ids), 200):
-            batch = ids[start:start+200]
-            marks = ",".join("?" for _ in batch)
+        cutoff = now() - CHAT_TOKEN_IDLE_SECONDS
+        for start in range(0, len(entries), 200):
+            batch = entries[start:start+200]
+            values = ",".join("(?,?,?)" for _ in batch)
+            params = [value for cid, sub in batch
+                      for value in (cid, sub.agent_id, sub.credential_digest)]
             result.update({
                 row["channel_id"]: row["revision"]
                 for row in store.db.execute(
+                    f"WITH subscribed(channel_id,agent_id,credential_digest) AS (VALUES {values}) "
                     "SELECT c.channel_id,coalesce(r.revision,0) AS revision "
-                    "FROM channels c JOIN agents a ON a.agent_id=c.agent_id "
+                    "FROM subscribed s JOIN channels c "
+                    "ON c.channel_id=s.channel_id AND c.agent_id=s.agent_id "
+                    "JOIN agents a ON a.agent_id=c.agent_id "
                     "LEFT JOIN agent_ui_revisions r ON r.agent_id=c.agent_id "
                     "WHERE c.connected=1 AND c.kind='chatgpt' AND a.kind='chatgpt' "
-                    f"AND c.channel_id IN ({marks})",
-                    batch,
+                    "AND (a.token_hash=s.credential_digest OR EXISTS ("
+                    "SELECT 1 FROM agent_chat_tokens t WHERE t.agent_id=a.agent_id "
+                    "AND t.token_hash=s.credential_digest AND t.last_used_at>?))",
+                    (*params, cutoff),
                 )
             })
     return result

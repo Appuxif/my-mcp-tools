@@ -966,7 +966,9 @@ Version **0.10.0** adds UI/UX V2: overview-first popup, tabbed configurable HUD,
   changes increment small transactional per-agent revisions. The
   existing dispatcher emits only an opt-in `ui_changed` hint to the
   matching connected ChatGPT adapter; no message data or credentials
-  are included. Chrome events and these hints refresh the shared
+  are included. Each UI subscription is bound to its original credential;
+  authorization is rechecked before notification without renewing its lease.
+  Chrome events and these hints refresh the shared
   credential-scoped cache. Visible UI retains a 12–15 second fallback
   refresh; hidden views skip polling. Legacy/Codex sockets retain the
   existing protocol. UI errors do not trigger generation or wakeups.

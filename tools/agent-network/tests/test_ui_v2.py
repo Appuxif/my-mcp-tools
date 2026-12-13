@@ -3,11 +3,11 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 from agent_network.server import Broker, Config, create_app
-from agent_network.store import Store
+from agent_network.store import Store, CHAT_TOKEN_IDLE_SECONDS, now
 from agent_network.ui_revision import channel_revisions
 
 
@@ -26,7 +26,7 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
             ws = AsyncMock()
             self.sockets[channel] = ws
             self.broker.connections[channel] = (aid,kind,ws)
-        self.broker.ui_revisions.update(channel_revisions(self.store,["a","b","c"]))
+            self.broker.subscribe_ui(channel,aid,record["token"])
 
     async def asyncTearDown(self):
         self.store.close()
@@ -62,12 +62,12 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         for ws in self.sockets.values():ws.send_json.assert_not_called()
 
     async def test_revision_rollback_and_bad_socket_do_not_repeat_hint(self):
-        before=channel_revisions(self.store,["a"])
+        before=channel_revisions(self.store,{"a":self.broker.ui_revisions["a"]})
         with self.assertRaises(RuntimeError):
             with self.store.lock,self.store.db:
                 self.store.db.execute("UPDATE agents SET current_task='rolled back' WHERE agent_id=?",(self.aid,))
                 raise RuntimeError("rollback fixture")
-        self.assertEqual(channel_revisions(self.store,["a"]),before)
+        self.assertEqual(channel_revisions(self.store,{"a":self.broker.ui_revisions["a"]}),before)
         self.store.update_task(self.aid,self.a["token"],"Develop","working")
         self.sockets["a"].send_json.side_effect=OSError("offline fixture")
         await self.broker.dispatch_ui_changes()
@@ -79,14 +79,95 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         token=self.a["token"]
         self.store.update_task(self.aid,token,"Develop","working")
         todo=self.store.add_todo(self.aid,token,[{"title":"Tests"}])["items"][0]
-        before=channel_revisions(self.store,["a"])["a"]
+        before=channel_revisions(self.store,{"a":self.broker.ui_revisions["a"]})["a"]
         self.store.complete_todo(self.aid,token,todo["todo_id"])
-        self.assertGreater(channel_revisions(self.store,["a"])["a"],before)
-        before=channel_revisions(self.store,["a"])["a"]
+        self.assertGreater(channel_revisions(self.store,{"a":self.broker.ui_revisions["a"]})["a"],before)
+        before=channel_revisions(self.store,{"a":self.broker.ui_revisions["a"]})["a"]
         self.store.register_job(self.aid,token,"fixture-job","Run tests","local","/tmp/fixture")
-        self.assertGreater(channel_revisions(self.store,["a"])["a"],before)
+        self.assertGreater(channel_revisions(self.store,{"a":self.broker.ui_revisions["a"]})["a"],before)
         self.store.delete_agent(self.cid)
         self.assertEqual(list(self.store.db.execute("PRAGMA foreign_key_check")),[])
+
+
+    def scoped_socket(self, channel, credential):
+        self.store.connect_channel(self.aid,credential["token"],"chatgpt",channel,"idle")
+        ws=AsyncMock()
+        self.broker.connections[channel]=(self.aid,"chatgpt",ws)
+        self.broker.subscribe_ui(channel,self.aid,credential["token"])
+        return ws
+
+    async def test_replaced_and_revoked_scoped_socket_never_gets_new_hint(self):
+        url="https://chatgpt.com/c/00000000-0000-0000-0000-000000000001"
+        old=self.store.issue_chat_token(self.aid,url)
+        old_ws=self.scoped_socket("old",old)
+        new=self.store.issue_chat_token(self.aid,url,replace_existing=True)
+        new_ws=self.scoped_socket("new",new)
+        self.store.update_task(self.aid,new["token"],"Next task","working")
+        await self.broker.dispatch_ui_changes()
+        old_ws.send_json.assert_not_called()
+        new_ws.send_json.assert_awaited_once_with({"type":"ui_changed"})
+        self.assertNotIn("old",self.broker.ui_revisions)
+        self.assertIn("old",self.broker.connections)
+        self.assertTrue(self.store.revoke_chat_token(self.aid,new["token_id"]))
+        self.store.update_task(self.aid,self.a["token"],"After revoke","working")
+        await self.broker.dispatch_ui_changes()
+        new_ws.send_json.assert_awaited_once()
+        self.assertNotIn("new",self.broker.ui_revisions)
+
+    async def test_revocation_between_scan_and_send_is_rechecked(self):
+        scoped=self.store.issue_chat_token(self.aid,"https://chatgpt.com/c/00000000-0000-0000-0000-000000000001")
+        ws=self.scoped_socket("scoped",scoped)
+        self.store.update_task(self.aid,self.a["token"],"Changed","working")
+        first=True
+        def scan(store, subscriptions):
+            nonlocal first
+            result=channel_revisions(store,subscriptions)
+            if first:
+                first=False
+                self.store.revoke_chat_token(self.aid,scoped["token_id"])
+            return result
+        async def send(frame):
+            self.assertFalse(self.store.lock._is_owned())
+            self.assertEqual(frame,{"type":"ui_changed"})
+        self.sockets["a"].send_json.side_effect=send
+        with patch("agent_network.server.channel_revisions",side_effect=scan):
+            await self.broker.dispatch_ui_changes()
+        ws.send_json.assert_not_called()
+        self.assertNotIn("scoped",self.broker.ui_revisions)
+        self.sockets["a"].send_json.assert_awaited_once()
+
+    async def test_primary_rotation_removes_all_old_ui_subscriptions(self):
+        scoped=self.store.issue_chat_token(self.aid,"https://chatgpt.com/c/00000000-0000-0000-0000-000000000001")
+        ws=self.scoped_socket("scoped",scoped)
+        rotated=self.store.rotate_agent_token(self.aid)
+        self.store.update_task(self.aid,rotated["token"],"Rotated","working")
+        await self.broker.dispatch_ui_changes()
+        self.sockets["a"].send_json.assert_not_called()
+        ws.send_json.assert_not_called()
+        self.assertNotIn("a",self.broker.ui_revisions)
+        self.assertNotIn("scoped",self.broker.ui_revisions)
+        self.assertIn("b",self.broker.ui_revisions)
+
+    async def test_ui_hints_do_not_renew_scoped_lease_and_expiry_removes_it(self):
+        scoped=self.store.issue_chat_token(self.aid,"https://chatgpt.com/c/00000000-0000-0000-0000-000000000001")
+        ws=self.scoped_socket("scoped",scoped)
+        def last_used():
+            return self.store.db.execute(
+                "SELECT last_used_at FROM agent_chat_tokens WHERE token_id=?",
+                (scoped["token_id"],)).fetchone()[0]
+        stamp=last_used()
+        self.store.update_task(self.aid,self.a["token"],"New task","working")
+        await self.broker.dispatch_ui_changes()
+        ws.send_json.assert_awaited_once_with({"type":"ui_changed"})
+        self.assertEqual(last_used(),stamp)
+        with self.store.lock,self.store.db:
+            self.store.db.execute("UPDATE agent_chat_tokens SET last_used_at=? WHERE token_id=?",
+                                  (now()-CHAT_TOKEN_IDLE_SECONDS-1,scoped["token_id"]))
+        self.store.update_task(self.aid,self.a["token"],"After expiry","working")
+        await self.broker.dispatch_ui_changes()
+        ws.send_json.assert_awaited_once()
+        self.assertNotIn("scoped",self.broker.ui_revisions)
+        self.assertIn("scoped",self.broker.connections)
 
 
 class WorkspaceApiTests(unittest.TestCase):

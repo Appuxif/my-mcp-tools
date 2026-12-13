@@ -30,7 +30,7 @@ from mcp.server.mcpserver import MCPServer, Context
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .store import InvalidAgentToken, LocalAgentAccess, Store, opaque_id
+from .store import InvalidAgentToken, LocalAgentAccess, Store, digest, opaque_id
 from .operations import build_operations, mcp_wire_signature
 from .job_runner import JobRunner
 from .telegram_bot import TelegramConfig, run_telegram
@@ -163,7 +163,7 @@ def load_admin_token(database: str, configured_file: str = "") -> tuple[str, str
     return token, str(path)
 
 
-from .ui_revision import channel_revisions
+from .ui_revision import UiSubscription, channel_revisions
 
 
 class Broker:
@@ -171,7 +171,7 @@ class Broker:
         self.store = store
         self.config = config
         self.connections: dict[str, tuple[str, str, WebSocket]] = {}
-        self.ui_revisions: dict[str, int] = {}
+        self.ui_revisions: dict[str, UiSubscription] = {}
         self.worker: asyncio.Task | None = None
         self.last_maintenance = 0.0
 
@@ -262,30 +262,54 @@ class Broker:
         # A blocked adapter must not prevent other group recipients waking.
         await asyncio.gather(*(wake_one(a["agent_id"]) for a in candidates))
 
+    def subscribe_ui(self, channel_id, agent_id, token):
+        sub = UiSubscription(agent_id, digest(token))
+        revisions = channel_revisions(self.store, {channel_id: sub})
+        if channel_id in revisions:
+            sub.revision = revisions[channel_id]
+            self.ui_revisions[channel_id] = sub
+
     async def dispatch_ui_changes(self):
-        # Reuse the existing dispatcher cadence. No message bodies, identifiers,
-        # or revisions are sent, and legacy/Codex clients never see this frame.
+        # The subscription is bound to the original credential, not just the
+        # agent ID. Revoked/replaced/expired leases must not receive new hints,
+        # even if the legacy wake socket has not yet sent its next heartbeat.
         if not self.ui_revisions:
             return
         revisions = channel_revisions(self.store, self.ui_revisions)
-        async def notify(cid, revision):
-            connection = self.connections.get(cid)
-            if connection is None or cid not in self.ui_revisions:
-                self.ui_revisions.pop(cid, None)
-                return
-            try:
-                await asyncio.wait_for(connection[2].send_json({"type": "ui_changed"}), timeout=1)
-            except Exception:
-                # UI is optional; preserve the normal wake/reconnect path.
-                self.ui_revisions.pop(cid, None)
-            else:
-                if cid in self.ui_revisions:
-                    self.ui_revisions[cid] = revision
         for cid in list(self.ui_revisions):
             if cid not in revisions:
                 self.ui_revisions.pop(cid, None)
-        await asyncio.gather(*(notify(cid, revision) for cid, revision in revisions.items()
-                               if self.ui_revisions.get(cid) != revision))
+
+        async def notify(cid, sub):
+            connection = self.connections.get(cid)
+            if (connection is None or connection[0] != sub.agent_id or
+                    self.ui_revisions.get(cid) is not sub):
+                if self.ui_revisions.get(cid) is sub:
+                    self.ui_revisions.pop(cid, None)
+                return
+            # Recheck both authorization and revision after scheduling this
+            # coroutine; no Store lock across I/O and no lease renewal.
+            revision = channel_revisions(self.store, {cid: sub}).get(cid)
+            if revision is None:
+                self.ui_revisions.pop(cid, None)
+                return
+            if revision == sub.revision:
+                return
+            try:
+                async with asyncio.timeout(1):
+                    await connection[2].send_json({"type": "ui_changed"})
+            except Exception:
+                # UI is optional; preserve the normal wake/reconnect path.
+                if self.ui_revisions.get(cid) is sub:
+                    self.ui_revisions.pop(cid, None)
+            else:
+                if self.ui_revisions.get(cid) is sub:
+                    sub.revision = revision
+
+        await asyncio.gather(*(notify(cid, self.ui_revisions[cid])
+                               for cid, revision in revisions.items()
+                               if cid in self.ui_revisions and
+                               self.ui_revisions[cid].revision != revision))
 
     async def socket(self, ws: WebSocket):
         origin = ws.headers.get("origin")
@@ -310,7 +334,7 @@ class Broker:
             self.store.connect_channel(agent_id, token, kind, channel_id, state)
             self.connections[channel_id] = (agent_id, kind, ws)
             if kind == "chatgpt" and hello.get("ui_events") is True:
-                self.ui_revisions.update(channel_revisions(self.store, [channel_id]))
+                self.subscribe_ui(channel_id, agent_id, token)
             await ws.send_json({"type": "registered", "channel_id": channel_id})
             while True:
                 msg = await ws.receive_json()
