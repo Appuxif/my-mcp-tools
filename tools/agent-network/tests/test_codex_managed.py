@@ -57,7 +57,17 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn(runtime.ID_KEY, a)
         self.assertIn(runtime.TOKEN_KEY, a)
         self.assertEqual(runtime.developer_instruction(a), a)
-        self.assertLess(len(runtime.developer_instruction(None)), 500)
+        self.assertLess(len(runtime.developer_instruction(None)), 900)
+        self.assertIn("use only the launcher-provided current", a)
+        self.assertIn("working-directory files (including .agent.env and .env)", a)
+        self.assertIn("Do not override these variables", a)
+        self.assertIn("never fall back to another identity", a)
+        self.assertIn("authentication fails", a)
+        with patch.dict(os.environ, {runtime.ID_KEY: "fixture-agent-id",
+                                     runtime.TOKEN_KEY: "fixture-secret-token"}):
+            instructions = runtime.developer_instruction(None)
+            self.assertNotIn("fixture-agent-id", instructions)
+            self.assertNotIn("fixture-secret-token", instructions)
         with self.assertRaises(runtime.ManagedError):
             runtime.developer_instruction([], runtime.SKILL)
 

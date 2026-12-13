@@ -284,9 +284,15 @@ def developer_instruction(base, skill=SKILL, *, mcp_name="agent-network"):
         raise ManagedError("Agent Network skill file not found")
     text = (
         f"Agent Network: follow the skill at {skill.resolve()}. "
-        "Your identity and credential are in AGENT_NETWORK_AGENT_ID and AGENT_NETWORK_TOKEN. "
-        f"Use the configured {mcp_name} MCP; read the current credential from the "
-        "environment, not prior chat history. Keep it private. "
+        f"Use the configured {mcp_name} MCP. "
+        "For your own Agent Network identity, use only the launcher-provided current "
+        "AGENT_NETWORK_AGENT_ID and AGENT_NETWORK_TOKEN environment variables. "
+        "Never load, source, search for, or reuse Agent Network credentials from "
+        "working-directory files (including .agent.env and .env), other agents, "
+        "configuration files, or chat history. Do not override these variables. "
+        "If either variable is missing or authentication fails, report the problem "
+        "and stop Agent Network operations; never fall back to another identity. "
+        "Keep the credentials private. "
         "Load the skill at initialization and on relevant wake events."
     )
     if base is not None and not isinstance(base, str):
