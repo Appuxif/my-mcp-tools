@@ -12,6 +12,7 @@ import socket
 import stat
 import tempfile
 import uuid
+from urllib.parse import urlencode
 
 from . import cli
 
@@ -170,6 +171,41 @@ def owner_snapshot(port, agent_id, token):
         if not own or own.get("kind") != "codex":
             raise ManagedError("Use an existing Dashboard-provisioned Codex agent")
         return own
+    finally:
+        conn.close()
+
+
+def authorize_quota_wake(port, agent_id, token, *, channel_id, wake):
+    """Check the exact claim over the authenticated loopback HTTP API."""
+    generation = wake.get("recovery_generation")
+    if type(generation) is not int or generation < 0:
+        return "cancelled"
+    query = urlencode({
+        "channel_id": identifier(channel_id, "wake channel"),
+        "wake_id": identifier(wake.get("wake_id"), "wake ID"),
+        "task_id": identifier(wake.get("recovery_task_id"), "task ID"),
+        "thread_id": identifier(wake.get("recovery_thread_id"), "thread ID"),
+        "generation": generation,
+    })
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/api/v1/agents/codex/quota-wake/authorize?" + query,
+                     headers={"X-Agent-Id": agent_id, "X-Agent-Token": token})
+        response = conn.getresponse()
+        if response.status == 403:
+            return "cancelled"
+        if response.status != 200:
+            raise ManagedError("Quota recovery authorization unavailable")
+        raw = response.read(1025)
+        if len(raw) > 1024:
+            raise ManagedError("Invalid quota recovery authorization")
+        try:
+            result = json.loads(raw).get("status")
+        except (ValueError, AttributeError, TypeError):
+            raise ManagedError("Invalid quota recovery authorization") from None
+        if result not in ("authorized", "cancelled", "rate_limited"):
+            raise ManagedError("Invalid quota recovery authorization")
+        return result
     finally:
         conn.close()
 

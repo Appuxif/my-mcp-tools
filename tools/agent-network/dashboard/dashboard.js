@@ -35,6 +35,21 @@
   const statusName = s => ({ working:'Работает', idle:'Ожидает', blocked:'Заблокирован',
     failed:'Ошибка', done:'Выполнено' })[s] || s || 'Ожидает';
 
+  const quotaBlocked = agent => ['rate_limited','blocked'].includes(agent.codex_quota?.status);
+  const quotaLabel = agent => {
+    const q=agent.codex_quota;
+    if (!q) return '—';
+    const state=({available:'Доступна',rate_limited:'Лимит исчерпан',blocked:'Квота заблокирована',unknown:'Не подтверждена'})[q.status] || 'Неизвестно';
+    return state + (q.fresh===false ? ' · нет свежего отчёта' : '') + (q.observed_at ? ' · '+relative(q.observed_at) : '');
+  };
+  const quotaReset = q => !q?.reset_at ? '—' : new Date(q.reset_at*1000).toLocaleString('ru-RU')+
+    (q.reset_at <= Date.now()/1000 ? ' · ожидаем подтверждения' : ' · через '+formatUptime(q.reset_at-Date.now()/1000));
+  const quotaWindows = q => (q?.windows || []).map(w=>{
+    const label=w.duration_minutes===300?'5 ч':w.duration_minutes===10080?'1 нед':w.duration_minutes?`${w.duration_minutes} мин`:w.window;
+    return label+': '+w.used_percent+'%';
+  }).join(' · ') || '—';
+  const quotaResume = q => ({pending:'Ожидает продолжения',claimed:'Пробуждение отправлено',queued:'Продолжение поставлено в очередь',uncertain:'Результат неизвестен — нужна проверка',cancelled:'Отменено',none:'—'})[q?.resume_state] || '—';
+
   let snapshot = null;
   let selectedId = null;
   // Keep the user's unsaved edits across live 3-second dashboard refreshes.
@@ -245,7 +260,7 @@
       }));
       group.append(newSvg('circle', {
         cx:left + 19, cy:top + 21, r:7,
-        fill:agent.online ? '#46dfce' : '#63758d'
+        fill:quotaBlocked(agent) ? '#e2a34f' : agent.online ? '#46dfce' : '#63758d'
       }));
       group.append(newSvg('circle', {
         cx:left + 19, cy:top + 21, r:12, fill:'none',
@@ -260,7 +275,7 @@
       group.append(label);
       group.append(newSvg('text', {
         x:left + 36, y:top + p.height - 12, class:'node-sub'
-      }, agent.kind + ' · ' + statusName(agent.task_status)));
+      }, agent.kind + ' · ' + (quotaBlocked(agent) ? 'Лимит' : statusName(agent.task_status))));
       const activate = () => {
         selectedId = agent.agent_id;
         render(snapshot);
@@ -344,6 +359,10 @@
       ['PUSH-адаптеры', String(connected.length)],
       ['Сообщений в очереди', fmt(agent.pending_messages)],
       ['Последнее пробуждение', relative(agent.last_wake_at)],
+      ['Квота Codex', quotaLabel(agent)],
+      ['Использовано', quotaWindows(agent.codex_quota)],
+      ['Сброс квоты', quotaReset(agent.codex_quota)],
+      ['Автопродолжение', quotaResume(agent.codex_quota)],
     ];
     const original = (agent.teams||[]).map(t=>t.name);
 
@@ -598,8 +617,9 @@
       add(colName, 'span', 'agent-kind',
           'Команды: '+(agent.teams||[]).map(t=>t.name).join(', '));
       const status = add(tr, 'td', '');
-      add(status, 'span', 'status-pill' + (agent.online ? '' : ' off'),
-        agent.online ? 'Онлайн' : 'Офлайн');
+      add(status, 'span', 'status-pill' + (quotaBlocked(agent) ? ' quota' : agent.online ? '' : ' off'),
+        quotaBlocked(agent) ? (agent.codex_quota.status==='rate_limited'?'Лимит исчерпан':'Квота заблокирована') : agent.online ? 'Онлайн' : 'Офлайн');
+      if (quotaBlocked(agent)) add(status,'div','agent-kind',quotaReset(agent.codex_quota));
       const task = add(tr, 'td', '');
       const desc = add(task, 'div', 'task-text', agent.current_task || statusName(agent.task_status));
       desc.title = agent.current_task || '';
@@ -624,7 +644,9 @@
       const info = add(row, 'div', 'channel-info');
       add(info, 'strong', '', channel.agent_name);
       add(info, 'small', '', channel.kind.toUpperCase() + ' · ' + relative(channel.last_seen));
-      add(row, 'span', 'channel-state', channel.state === 'idle' ? 'IDLE' : channel.state.toUpperCase());
+      const agent=data.agents.find(a=>a.agent_id===channel.agent_id);
+      add(row, 'span', 'channel-state' + (agent && quotaBlocked(agent)?' quota':''),
+        agent && quotaBlocked(agent) ? 'RATE LIMITED' : channel.state === 'idle' ? 'IDLE' : channel.state.toUpperCase());
     });
   }
 

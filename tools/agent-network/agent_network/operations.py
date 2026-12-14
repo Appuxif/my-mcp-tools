@@ -76,7 +76,7 @@ def build_operations(store, broker):
 
     @registry.add
     def list_agents(agent_id: str, token: AgentCredential) -> list[dict]:
-        """List registered agents, descriptions, task state and presence."""
+        """List team-visible agents, task state, presence and managed Codex quota status. Defer nonurgent messages to agents whose codex_quota.status is rate_limited or blocked."""
         store.touch_mcp(agent_id, token)
         return store.agents(
             present_ids={x[0] for x in broker.connections.values()},

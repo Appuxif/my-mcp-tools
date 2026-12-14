@@ -20,9 +20,19 @@ def clean(text):
                    for c in str(text))
 
 
+def quota_label(record, live):
+    quota = (live or {}).get("codex_quota") or record.get("codex_quota") or {}
+    if quota.get("status") in ("rate_limited", "blocked"):
+        from datetime import datetime
+        reset = quota.get("reset_at")
+        return "rate limited" + (" until " + datetime.fromtimestamp(reset).strftime("%Y-%m-%d %H:%M") if reset else " (reset unknown)")
+    return None
+
+
 def line(record, live):
     binding = record.get("binding")
     state = (live or {}).get("state") or ("connected" if record.get("connected") else "stopped")
+    state = quota_label(record, live) or state
     thread = binding["thread_id"][:8] if binding else "new thread"
     kind = record.get("kind", "codex")
     return f"{clean(record['name'])}  |  {clean(kind)}  |  {clean(record['role'])}  |  {clean(state)}  |  {thread}"
@@ -31,6 +41,7 @@ def line(record, live):
 def session_line(record, live):
     state = ("starting/stopping" if not live.get("ready") else live.get("state", "unknown")) if live else (
         "connected elsewhere" if record.get("connected") else "stopped")
+    state = quota_label(record, live) or state
     return f"{clean(record['name'])}  |  {clean(record['role'])}  |  {clean(state)}"
 
 

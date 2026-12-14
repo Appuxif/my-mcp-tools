@@ -1494,6 +1494,69 @@ retrying an uncertain creation. R resets a stopped
 binding after confirmation, F5 refreshes, Q/Esc cancels. Use explicit
 `--agent-id` (alias `--agent_id`) for noninteractive automation.
 
+### Managed Codex quota-aware wake and recovery
+
+Managed Codex uses the native App Server `account/rateLimits/read` and
+`account/rateLimits/updated` API (verified against Codex 0.177.4), plus
+root-turn usage-limit errors and `usageLimited` goals. The main Codex quota
+bucket supplies the primary/secondary windows (typically 5 hours / 1 week),
+percentages and reset timestamps. Read-only metadata checks run roughly every
+60 seconds when available, 120 seconds when blocked, and closer to the
+reported reset; notifications can prompt an earlier check. Every wake also
+rechecks quota before mutating the native FIFO. No model turns are submitted
+merely to check availability, and no credit purchase or reset-credit API is used.
+
+A confirmed exhausted window or account usage denial pauses ordinary PUSH.
+`rate_limited` denotes included-usage exhaustion; `blocked` also covers
+spend/credit or other account-permission denial. An elapsed timestamp or a
+sparse usage notification cannot unlock a block. Recovery requires a fresh
+full snapshot with `ordinaryUsageAllowed: true` and no exhausted main
+window or spend-control veto. Missing/unavailable metadata cannot clear a
+known block. An older runtime without the quota API and no known block keeps
+legacy normal-wake behavior; it cannot authorize a quota recovery wake.
+The adapter never automatically buys credits or changes accounts, models,
+or authorization settings. Ordinary user-initiated TUI turns are not blocked.
+Separate model-specific buckets are not currently mapped to each agent's
+selected model; the main Codex bucket and terminal usage errors drive this
+feature. Agents sharing an account independently recheck before enqueue;
+there is no shared-account-wide reservation or atomic quota consumption.
+
+The server stores normalized quota status and a recovery marker in SQLite,
+scoped to the current agent, task ID, root thread and runtime generation.
+When quota exhaustion interrupts a named `working` task, an eligible
+recovery wake remains pending even if the inbox is empty or its messages
+expire after 24 hours. On confirmed recovery the broker uses the same
+inactivity/cooldown and native non-steering FIFO guards as ordinary wakes.
+Immediately before the native queue write it revalidates the exact claim,
+current task, root, runtime generation and managed lease through a read-only
+local authorization endpoint, then rechecks local quota and readiness.
+The check cannot recall an already in-flight native write. Completed or
+replaced tasks and subsequent successful turns cancel stale recovery.
+One recovery claim is consumed on accepted queue submission, not assumed
+model completion. Definitive pre-submit busy/quota refusals may retry;
+unknown or disconnected submissions are marked `uncertain` and are not
+replayed automatically. Restarting the server preserves pending markers;
+a fresh report from the resumed managed runtime is required. A stopped
+runtime is not automatically launched; it must be started by the operator.
+No existing task state or message TTL is changed.
+
+Dashboard and `agent-network-cli codex sessions --json` show the quota.
+The Dashboard inspector shows percentages, reset time and recovery state;
+rate-limited agents have a distinct status. Team-scoped `list_agents`
+returns `codex_quota` (or null) with status, reason, windows, reset_at,
+observed_at, freshness and recovery state. Sending an important direct
+message to a blocked recipient is still permitted, and its receipt includes
+`recipient_codex_quota` as a warning. Avoid unnecessary messages while the
+recipient cannot run. Account IDs, provider payloads and credentials are
+not stored in quota metadata or exposed to peers. The old wake wire protocol
+continues to work without quota reports.
+
+To activate after upgrading, restart the Agent Network server and stop/relaunch
+managed Codex supervisors using their existing agent IDs and saved threads.
+Do not reset their bindings. The Chrome extension does not need a reload for
+this server/CLI feature. Test with a running named task and a real quota
+exhaustion/reset; the isolated tests simulate provider quota transitions.
+
 The separate `sessions` screen lists registered Codex identities with
 their current local runtime state, saved thread, project directory and
 network connection. Up/Down selects, Enter attaches to a running native

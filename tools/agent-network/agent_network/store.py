@@ -20,6 +20,7 @@ from .conversations import ConversationsMixin
 from .todos import TodosMixin
 from .tasks import TasksMixin
 from .runtime_migration import RuntimeMigrationMixin
+from .quota_recovery import QuotaRecoveryMixin
 from .profile_validation import (validate_agent_name, validate_team_names,
                                  MAX_ROLE_LENGTH, MAX_PURPOSE_LENGTH)
 
@@ -76,7 +77,7 @@ def public_agent(row: sqlite3.Row, *, present: bool = False, active_window: floa
     return data
 
 
-class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrationMixin):
+class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrationMixin, QuotaRecoveryMixin):
     message_ttl_seconds = MESSAGE_TTL_SECONDS
 
     @staticmethod
@@ -341,6 +342,7 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
         self._init_conversations()
         self._init_todos()
         self._init_tasks()
+        self._init_quota_recovery()
         init_ui_revisions(self)
         # Enable incremental compaction on new and existing file-backed DBs.
         # Existing databases need a one-time VACUUM to change auto_vacuum mode.
@@ -408,6 +410,8 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
             visible = {t["team_id"] for t in self._teams(viewer_id)}
             teams = [t for t in teams if t["team_id"] in visible]
         data["teams"] = teams
+        if row["kind"] == "codex":
+            data["codex_quota"] = self._quota_public(row["agent_id"])
         return data
 
     def _shared(self, first: str, second: str) -> bool:
@@ -1664,11 +1668,13 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
                 self._attach_direct_message(row["message_id"])
             return len(rows)
 
-    @staticmethod
-    def _send_result(row, duplicate):
+    def _send_result(self, row, duplicate):
         result = {"message_id": row["message_id"], "duplicate": duplicate}
         if row["deliver_at"] is not None:
             result.update(status=row["status"], deliver_at=row["deliver_at"])
+        quota = self._quota_public(row["recipient_id"])
+        if quota and quota["status"] in ("rate_limited", "blocked"):
+            result["recipient_codex_quota"] = {key: quota[key] for key in ("status", "reset_at", "fresh")}
         return result
 
     def send(self, sender_id: str, token: AgentCredential, to: str, body: str,
@@ -2199,11 +2205,14 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
                     "UPDATE agents SET current_task=?,task_status=?,updated_at=? WHERE agent_id=?",
                     (task,status,now(),agent_id))
                 current = self._current_task(agent_id)
+                quota = self._quota_row(agent_id)
+                if quota and quota['resume_state'] in ('pending','claimed') and not self._quota_task_valid(quota):
+                    self.db.execute("UPDATE agent_codex_quota SET resume_state='cancelled' WHERE agent_id=?", (agent_id,))
                 return {**self._public(self._agent(agent_id)),
                         "task_id":current["task_id"] if current else None}
 
     def connect_channel(self, agent_id: str, token: str, kind: str, channel_id: str,
-                        state: str) -> None:
+                        state: str, *, quota=None) -> None:
         if kind not in ("chatgpt", "codex", "other"):
             raise ValueError("Unsupported channel kind")
         if state not in ("idle", "busy", "draft", "unknown"):
@@ -2218,18 +2227,27 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
                 (agent_id, digest(token)),
             ).fetchone()
             stamp = now()
+            if lease and kind == "codex":
+                # Reconnection supersedes a half-open socket from the same lease.
+                for prior in self.db.execute("SELECT channel_id FROM channels WHERE agent_id=? AND codex_token_id=? AND connected=1", (agent_id,lease['token_id'])).fetchall():
+                    self._quota_disconnect(prior['channel_id'])
+                self.db.execute("UPDATE channels SET connected=0 WHERE agent_id=? AND codex_token_id=?", (agent_id,lease['token_id']))
             self.db.execute(
                 "INSERT INTO channels(channel_id,agent_id,kind,connected,state,connected_at,last_seen,codex_token_id) "
                 "VALUES(?,?,?,1,?,?,?,?)",
                 (channel_id, agent_id, kind, state, stamp, stamp, lease["token_id"] if lease else None))
+            if quota is not None and not self._record_quota(channel_id, quota):
+                self.db.execute("UPDATE channels SET state='unknown' WHERE channel_id=?", (channel_id,))
             self.db.execute("UPDATE agents SET last_channel_activity=? WHERE agent_id=?",
                             (stamp, agent_id))
 
-    def update_channel(self, channel_id: str, state: str):
+    def update_channel(self, channel_id: str, state: str, *, quota=None):
         if state not in ("idle", "busy", "draft", "unknown"):
             raise ValueError("Invalid adapter state")
         with self.lock, self.db:
             stamp = now()
+            if quota is not None and not self._record_quota(channel_id, quota):
+                state = "unknown"
             self.db.execute("UPDATE channels SET last_seen=?, state=? WHERE channel_id=? AND connected=1",
                             (stamp, state, channel_id))
             self.db.execute(
@@ -2240,11 +2258,13 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
     def disconnect_channel(self, channel_id: str):
         with self.lock, self.db:
             self.db.execute("UPDATE channels SET connected=0 WHERE channel_id=?", (channel_id,))
+            self._quota_disconnect(channel_id)
 
     def disconnect_all_channels(self):
         # Channels from a previous server process must not show as connected.
         with self.lock, self.db:
             self.db.execute("UPDATE channels SET connected=0")
+            self.db.execute("UPDATE agent_codex_quota SET resume_state='uncertain' WHERE resume_state='claimed'")
 
     def channel_result(self, channel_id: str, result: str):
         with self.lock, self.db:
@@ -2278,7 +2298,8 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
                 (stamp - MESSAGE_TTL_SECONDS,)).fetchall()
             return [
                 dict(r) for r in rows
-                if (r["last_mcp_activity"] or 0) <= stamp-inactive_seconds
+                if not self._quota_blocks_normal_wake(r["agent_id"])
+                and (r["last_mcp_activity"] or 0) <= stamp-inactive_seconds
                 and (r["last_wake_at"] or 0) <= stamp-cooldown_seconds
             ]
 
@@ -2291,7 +2312,7 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
                 "SELECT a.last_mcp_activity,a.last_wake_at FROM agents a JOIN channels c "
                 "ON c.agent_id=a.agent_id WHERE a.agent_id=? AND c.channel_id=? "
                 "AND c.connected=1 AND c.state='idle'",(agent_id,channel_id)).fetchone()
-            if (row is None or (row["last_mcp_activity"] or 0)>stamp-inactive_seconds
+            if (row is None or self._quota_blocks_normal_wake(agent_id) or (row["last_mcp_activity"] or 0)>stamp-inactive_seconds
                     or (row["last_wake_at"] or 0)>stamp-cooldown_seconds):
                 return 0
             count=self.db.execute(

@@ -8,6 +8,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import time
+
+from .codex_quota import QuotaTracker, BLOCKED, canonical_id
 
 from websockets.asyncio.client import unix_connect
 from websockets.exceptions import ConnectionClosed
@@ -129,6 +132,80 @@ class Session:
         self.changed = asyncio.Event()
         self.rpc = None
         self.turn_lock = asyncio.Lock()
+        self.quota = None
+        self.quota_lock = asyncio.Lock()
+
+    def enable_quota(self):
+        self.quota = QuotaTracker()
+
+    @property
+    def wake_state(self):
+        return "unknown" if self.quota and self.quota.status in BLOCKED else self.state
+
+    def quota_report(self):
+        return self.quota.report(self.thread_id) if self.quota and self.thread_id else None
+
+    async def refresh_quota(self, *, force=False):
+        quota = self.quota
+        if quota is None or self.rpc is None or self.rpc.closed.is_set():
+            return
+        async with self.quota_lock:
+            if not force and time.monotonic() < quota.next_read:
+                return
+            revision = quota.revision
+            before = quota.report(self.thread_id)
+            try:
+                result = await self.rpc.request("account/rateLimits/read", None, timeout=5)
+            except (CodexRPCError, OSError):
+                if quota.revision == revision:
+                    quota.unavailable()
+            else:
+                if quota.revision == revision:
+                    quota.observe(result, authoritative=True)
+            if quota.revision == revision:
+                quota.schedule_read()
+            if before != quota.report(self.thread_id):
+                self.changed.set()
+
+    def quota_event(self, message, params):
+        quota = self.quota
+        if quota is None or "id" in message:
+            return
+        method = message.get("method")
+        if method == "account/rateLimits/updated":
+            quota.revision += 1
+            quota.observe(params, authoritative=False)
+            quota.next_read = 0.0
+            self.changed.set()
+        elif method == "account/updated":
+            quota.invalidate()
+            self.changed.set()
+        elif self.thread_id and params.get("threadId") == self.thread_id:
+            if method == "turn/started":
+                turn = params.get("turn")
+                quota.active_turn_id = canonical_id(turn.get("id")) if isinstance(turn, dict) else None
+            elif method == "error" and params.get("willRetry") is False:
+                error = params.get("error")
+                if isinstance(error, dict) and quota.error(error.get("codexErrorInfo")):
+                    self.changed.set()
+            elif method == "thread/goal/updated":
+                goal = params.get("goal")
+                if isinstance(goal, dict) and goal.get("threadId") == self.thread_id and goal.get("status") == "usageLimited":
+                    quota.error("usageLimitExceeded")
+                    self.changed.set()
+            elif method == "turn/completed":
+                turn = params.get("turn")
+                if not isinstance(turn, dict):
+                    return
+                error = turn.get("error")
+                if isinstance(error, dict) and quota.error(error.get("codexErrorInfo")):
+                    self.changed.set()
+                if (turn.get("status") == "completed" and canonical_id(turn.get("id"))
+                        and turn["id"] != quota.blocked_turn_id):
+                    quota.completed_turn_id = turn["id"]
+                    quota.completed_thread_id = self.thread_id
+                    self.changed.set()
+
 
     @property
     def state(self):
@@ -152,7 +229,10 @@ class Session:
 
     def on_event(self, message):
         params = message.get("params")
-        if not self.thread_id or not isinstance(params, dict):
+        if not isinstance(params, dict):
+            return
+        self.quota_event(message, params)
+        if not self.thread_id:
             return
         if params.get("threadId") != self.thread_id:
             return
@@ -215,9 +295,16 @@ class Session:
         finally:
             self.set_submitting(False)
 
-    async def queue_wake(self, wake_id, prompt, *, stop):
+    async def queue_wake(self, wake_id, prompt, *, stop, recovery=False, expected_thread_id=None, completed_turn_id=None, authorize=None):
         """Use native FIFO queue; turn/start can steer an already-active turn."""
         async with self.turn_lock:
+            if expected_thread_id is not None and expected_thread_id != self.thread_id:
+                return "cancelled"
+            await self.refresh_quota(force=True)
+            if self.quota and self.quota.status in BLOCKED:
+                return "rate_limited"
+            if recovery and (not self.quota or self.quota.status != "available"):
+                return "rate_limited"
             if stop.is_set() or await self.refresh() != "idle":
                 return "busy"
             result = await self.rpc.request("thread/queue/list", {
@@ -228,6 +315,28 @@ class Session:
                 raise CodexRPCError("Invalid queue snapshot")
             if items or result.get("nextCursor") or self.state != "idle" or stop.is_set():
                 return "busy"
+            if (self.quota and self.quota.status in BLOCKED) or (recovery and self.quota.status != "available"):
+                return "rate_limited"
+            if recovery and self.quota.completed_thread_id == self.thread_id and self.quota.completed_turn_id != completed_turn_id:
+                return "cancelled"
+            if recovery:
+                if authorize is None:
+                    return "cancelled"
+                state_revision, quota_revision = self.revision, self.quota.revision
+                permission = await authorize()
+                if permission != "authorized":
+                    return permission if permission in ("cancelled", "rate_limited") else "cancelled"
+                # The authorization RPC is the last read-only await. Events
+                # arriving during it must invalidate the old readiness proof.
+                if expected_thread_id != self.thread_id:
+                    return "cancelled"
+                if self.quota.completed_thread_id == self.thread_id and self.quota.completed_turn_id != completed_turn_id:
+                    return "cancelled"
+                if self.quota.status != "available" or self.quota.revision != quota_revision:
+                    return "rate_limited"
+                if (stop.is_set() or self.rpc.closed.is_set() or self.state != "idle"
+                        or self.revision != state_revision):
+                    return "busy"
             self.set_submitting(True)
             try:
                 client_id = "agent-network-wake-" + wake_id

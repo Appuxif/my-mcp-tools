@@ -229,25 +229,29 @@ class Broker:
         candidates = self.store.candidates(
             self.config.inactive_seconds, self.config.wake_cooldown_seconds
         )
+        recovery = self.store.quota_recovery_candidates()
+        ids = dict.fromkeys([*recovery, *(a['agent_id'] for a in candidates)])
 
         async def wake_one(agent_id):
             # One wake per recipient, never hold a database lock across I/O.
             for channel_id, (owner, _, ws) in list(self.connections.items()):
                 if owner != agent_id:
                     continue
-                pending = self.store.claim_wake(
+                wake = self.store.claim_quota_recovery(
                     agent_id, channel_id, self.config.inactive_seconds,
                     self.config.wake_cooldown_seconds,
                 )
-                if not pending:
-                    continue
+                if wake is None:
+                    pending = self.store.claim_wake(
+                        agent_id, channel_id, self.config.inactive_seconds,
+                        self.config.wake_cooldown_seconds,
+                    )
+                    if not pending:
+                        continue
+                    wake = {"type": "wake", "wake_id": opaque_id(),
+                            "agent_id": agent_id, "pending_count": pending}
                 try:
-                    await asyncio.wait_for(ws.send_json({
-                        "type": "wake",
-                        "wake_id": opaque_id(),
-                        "agent_id": agent_id,
-                        "pending_count": pending,
-                    }), timeout=5)
+                    await asyncio.wait_for(ws.send_json(wake), timeout=5)
                 except Exception:
                     self.store.channel_wake_result(channel_id, "socket_failed")
                     self.store.disconnect_channel(channel_id)
@@ -260,7 +264,7 @@ class Broker:
                 return
 
         # A blocked adapter must not prevent other group recipients waking.
-        await asyncio.gather(*(wake_one(a["agent_id"]) for a in candidates))
+        await asyncio.gather(*(wake_one(aid) for aid in ids))
 
     def subscribe_ui(self, channel_id, agent_id, token):
         sub = UiSubscription(agent_id, digest(token))
@@ -331,7 +335,7 @@ class Broker:
             kind = str(hello.get("kind", ""))
             state = str(hello.get("state", "unknown"))
             channel_id = opaque_id()
-            self.store.connect_channel(agent_id, token, kind, channel_id, state)
+            self.store.connect_channel(agent_id, token, kind, channel_id, state, quota=hello.get("quota"))
             self.connections[channel_id] = (agent_id, kind, ws)
             if kind == "chatgpt" and hello.get("ui_events") is True:
                 self.subscribe_ui(channel_id, agent_id, token)
@@ -345,10 +349,11 @@ class Broker:
                 with self.store.lock:
                     self.store.verify(agent_id, token)
                     if event == "ping":
-                        self.store.update_channel(channel_id, msg.get("state", "unknown"))
+                        self.store.update_channel(channel_id, msg.get("state", "unknown"), quota=msg.get("quota"))
                     elif event == "wake_result":
                         result = str(msg.get("status", "unknown"))[:120]
                         self.store.channel_wake_result(channel_id, result)
+                        self.store.quota_wake_result(channel_id, msg.get("wake_id"), result)
                 # Never hold a synchronous Store lock across WebSocket I/O.
                 if event == "ping":
                     await ws.send_json({"type": "pong"})
@@ -630,6 +635,21 @@ def create_app(config: Config | None = None) -> FastAPI:
         except (ValueError, PermissionError) as exc:
             raise HTTPException(403, "Invalid agent credentials") from exc
         return agent_id, token
+
+    @app.get("/api/v1/agents/codex/quota-wake/authorize")
+    def authorize_quota_wake(req: Request, channel_id: str = Query(max_length=36),
+                             wake_id: str = Query(max_length=36), task_id: str = Query(max_length=36),
+                             thread_id: str = Query(max_length=36), generation: int = Query(ge=0)) -> JSONResponse:
+        """Read-only managed-lease pre-submit check; no MCP activity or new claim."""
+        try:
+            result = store.authorize_quota_wake(
+                req.headers.get("x-agent-id", ""), req.headers.get("x-agent-token", ""),
+                channel_id=channel_id, wake_id=wake_id, task_id=task_id,
+                thread_id=thread_id, generation=generation,
+            )
+        except (PermissionError, ValueError) as exc:
+            raise HTTPException(403, "Invalid managed Codex credentials or channel") from exc
+        return JSONResponse({"status": result}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/agents/conversations")
     def agent_conversations(req: Request) -> JSONResponse:

@@ -312,3 +312,17 @@ test('cancelled rotation never contacts server',async()=>{
   assert.equal(h.requests.some(r=>r.options.method==='POST'),false);
   assert.equal(h.find(h.get('inspector'),'field inspector-token-result').hidden,true);
 });
+
+test('dashboard exposes quota exhaustion, both windows and durable recovery status',async()=>{
+  const agent={agent_id:'A',name:'Codex Worker',kind:'codex',role:'Developer',online:true,task_status:'working',current_task:'Work',pending_messages:0,teams:[{team_id:'default',name:'default'}],codex_quota:{status:'rate_limited',reason:'usage_limit',fresh:true,reset_at:Math.floor(Date.now()/1000)+3600,observed_at:Math.floor(Date.now()/1000),resume_state:'pending',windows:[{window:'primary',duration_minutes:300,used_percent:100},{window:'secondary',duration_minutes:10080,used_percent:76}]}};
+  const h=harness({graphNetwork:{agents:[agent],teams:agent.teams}});await h.flush();
+  assert.match(h.get('inspector').textContent,/Лимит исчерпан/);
+  assert.match(h.get('inspector').textContent,/5 ч: 100% · 1 нед: 76%/);
+  assert.match(h.get('inspector').textContent,/Ожидает продолжения/);
+  const input=h.find(h.get('inspector'),'team-editor-input');input.focus();input.value='Keep';
+  agent.codex_quota={...agent.codex_quota,status:'available',reset_at:null,resume_state:'queued'};
+  h.document.dispatchEvent({type:'agent-network:refresh'});await h.flush();
+  assert.match(h.get('inspector').textContent,/Продолжение поставлено в очередь/);
+  assert.equal(h.find(h.get('inspector'),'team-editor-input'),input);
+  assert.equal(input.value,'Keep');
+});

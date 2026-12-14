@@ -22,7 +22,7 @@ from .codex_runtime import (
     CREDENTIAL_KEYS, MAX_CONTROL, ManagedError, identifier,
     resolve_agent_id, managed_credential, revoke_managed_credential, owner_snapshot, private_dir, state_root, private_lock,
     write_json, agent_record, codex_agents, checked_binding, bind_thread, reset_binding, require_stopped,
-    migrate_to_codex, mark_recovery_accepted,
+    migrate_to_codex, mark_recovery_accepted, authorize_quota_wake,
     read_runtime, control, safe_env, codex_home, developer_instruction,
 )
 
@@ -35,6 +35,12 @@ MIGRATION_PROMPT = (
     "including any progress since the previous Codex turn. Continue only authorized unfinished work."
 )
 WAKE_PROMPT = "Agent Network has pending messages. Read your inbox and acknowledge received messages using the Agent Network skill."
+QUOTA_RECOVERY_PROMPT = (
+    "Agent Network: Codex included usage is available again after a quota interruption. "
+    "Read the current task and TODOs, read and acknowledge pending messages, and reconcile work already completed. "
+    "Continue only the authorized unfinished task in this conversation. Do not repeat completed actions. "
+    "If the task has already finished, report its current state instead of starting new work."
+)
 
 
 def config_args(spec):
@@ -190,9 +196,11 @@ async def network_wakes(session, spec, token, stop):
         try:
             async with LocalOnlyConnect(url, origin=None, proxy=None, ping_interval=20,
                                         max_size=65536, open_timeout=5) as ws:
+                await session.refresh()
+                await session.refresh_quota()
                 await ws.send(json.dumps({"type": "register", "kind": "codex",
                                           "agent_id": spec["agent_id"], "token": token,
-                                          "state": await session.refresh()}))
+                                          "state": session.wake_state, "quota": session.quota_report()}))
                 hello = json.loads(await asyncio.wait_for(ws.recv(), 10))
                 if hello.get("type") != "registered":
                     raise ManagedError("Agent Network channel registration denied")
@@ -202,7 +210,9 @@ async def network_wakes(session, spec, token, stop):
                 async def heartbeat():
                     while not stop.is_set():
                         session.changed.clear()
-                        await ws.send(json.dumps({"type": "ping", "state": session.state}))
+                        await ws.send(json.dumps({"type": "ping", "state": session.wake_state,
+                                                  "quota": session.quota_report()}))
+                        await session.refresh_quota()
                         try:
                             await asyncio.wait_for(session.changed.wait(), 20)
                         except TimeoutError:
@@ -220,10 +230,12 @@ async def network_wakes(session, spec, token, stop):
                         if kind != "wake":
                             continue
                         wid = msg.get("wake_id")
+                        recovery = msg.get("recovery_task_id")
                         if (not isinstance(wid, str) or not wid or
                                 msg.get("agent_id") != spec["agent_id"] or
                                 type(msg.get("pending_count")) is not int or
-                                msg["pending_count"] <= 0):
+                                msg["pending_count"] < 0 or
+                                (msg["pending_count"] == 0 and not recovery)):
                             continue
                         if wid in seen:
                             result = "duplicate"
@@ -232,8 +244,19 @@ async def network_wakes(session, spec, token, stop):
                             if len(seen) > 256:
                                 seen.pop(next(iter(seen)))
                             try:
-                                result = await session.queue_wake(wid, WAKE_PROMPT, stop=stop)
-                            except (CodexRPCError, OSError):
+                                if recovery:
+                                    async def authorize():
+                                        return await asyncio.to_thread(
+                                            authorize_quota_wake, spec["port"], spec["agent_id"], token,
+                                            channel_id=hello.get("channel_id"), wake=msg)
+                                    result = await session.queue_wake(
+                                        wid, QUOTA_RECOVERY_PROMPT, stop=stop, recovery=True,
+                                        expected_thread_id=msg.get("recovery_thread_id"),
+                                        completed_turn_id=msg.get("recovery_completed_turn_id"),
+                                        authorize=authorize)
+                                else:
+                                    result = await session.queue_wake(wid, WAKE_PROMPT, stop=stop)
+                            except (CodexRPCError, ManagedError, OSError):
                                 result = "unknown"
                         await ws.send(json.dumps({"type": "wake_result",
                                                   "wake_id": wid, "status": result}))
@@ -271,6 +294,7 @@ async def supervise(spec, token, token_id, directory, lock_fd):
     from .codex_rpc import AppClient, Session, CodexRPCError, channel_state
 
     session = Session()
+    session.enable_quota()
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -287,7 +311,7 @@ async def supervise(spec, token, token_id, directory, lock_fd):
     def status():
         return {"agent_id": spec["agent_id"], "nonce": spec["nonce"],
                 "ready": ready and not stop.is_set(), "state": session.state,
-                "network": session.network_state,
+                "network": session.network_state, "codex_quota": session.quota_report(),
                 "thread_id": session.thread_id, "cwd": session.cwd or cwd,
                 "socket": str(directory / "app.sock"), "codex": spec["codex"],
                 "codex_home": spec["codex_home"], "mcp_name": mcp_name}
@@ -588,6 +612,9 @@ def main(agent_id, argv):
                 items.append({"agent_id": record["agent_id"], "name": record["name"],
                               **(record.get("binding") or {}),
                               "running": bool(live), "state": (live or {}).get("state", "unknown")})
+                quota = (live or {}).get("codex_quota") or record.get("codex_quota")
+                if quota:
+                    items[-1]["codex_quota"] = quota
             print(json.dumps(items))
             return 0
         if agent_id is None and action in ("start", "resume", "attach"):

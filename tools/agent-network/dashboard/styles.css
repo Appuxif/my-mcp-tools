@@ -503,3 +503,5 @@ body.jobs-open{overflow:hidden}
 .todo-item.done .todo-title{color:#91a6b9;text-decoration:line-through}
 .todo-description{margin-top:4px;color:#a7bdd2;white-space:pre-wrap;overflow-wrap:anywhere}
 .todo-description summary{cursor:pointer;font-size:11px}
+
+.status-pill.quota{color:#f0bb76;background:#392918;border-color:#795729}.channel-state.quota{color:#f0bb76}
