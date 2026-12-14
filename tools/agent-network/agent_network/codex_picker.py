@@ -6,6 +6,8 @@ import http.client
 import sys
 import unicodedata
 
+from .profile_validation import (validate_agent_name, validate_team_names,
+                                 MAX_ROLE_LENGTH, MAX_PURPOSE_LENGTH, MAX_TEAMS)
 from .codex_runtime import (
     ManagedError, admin_request, codex_agents, checked_binding,
     control, identifier, reset_stopped_binding,
@@ -118,18 +120,129 @@ def pick_screen(screen, rows, *, sessions=False, selected_id=None, notice=""):
                 return "reset", rows[index]
 
 
-def create_agent(port):
+def pick_team_screen(screen, names, selected, index):
+    """Select existing or staged new teams; no registry writes in this screen."""
+    selected = list(selected)
+    index = max(0, min(index, len(names)))
+    top = 0
+    notice = ""
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    screen.keypad(True)
+    while True:
+        screen.erase()
+        height, width = screen.getmaxyx()
+
+        def put(y, text, attrs=0):
+            if 0 <= y < height and width > 1:
+                try:
+                    screen.addnstr(y, 0, clean(text), width - 1, attrs)
+                except curses.error:
+                    pass
+
+        put(0, "Create agent / Teams", curses.A_BOLD)
+        put(1, notice or f"Selected: {len(selected)}/{MAX_TEAMS} (Enter selects highlighted team if none checked)")
+        page = max(1, height - 4)
+        top = max(0, min(top, index))
+        if index >= top + page:
+            top = index - page + 1
+        for offset, label in enumerate((names + ["+ New team..."])[top:top + page]):
+            pos = top + offset
+            prefix = "    " if pos == len(names) else ("[x] " if label in selected else "[ ] ")
+            put(2 + offset, ("> " if pos == index else "  ") + prefix + label,
+                curses.A_REVERSE if pos == index else 0)
+        put(height - 2, "Up/Down: move   Space: toggle   Enter: confirm")
+        put(height - 1, "N: new team   Esc/Q: cancel")
+        screen.refresh()
+        key = screen.getch()
+        notice = ""
+        if key in (27, ord("q"), ord("Q")):
+            return "cancel", selected, index
+        if key in (curses.KEY_UP, ord("k")):
+            index = max(0, index - 1)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            index = min(len(names), index + 1)
+        elif key in (ord("n"), ord("N")) or (key in (10, 13, curses.KEY_ENTER) and index == len(names)):
+            if len(selected) < MAX_TEAMS:
+                return "new", selected, index
+            notice = f"Select at most {MAX_TEAMS} teams; uncheck one first."
+        elif key == ord(" ") and index < len(names):
+            name = names[index]
+            if name in selected:
+                selected.remove(name)
+            elif len(selected) < MAX_TEAMS:
+                selected.append(name)
+            else:
+                notice = f"Select at most {MAX_TEAMS} teams."
+        elif key in (10, 13, curses.KEY_ENTER):
+            return "confirm", selected or [names[index]], index
+
+
+def select_teams(teams):
+    names = [t["name"] for t in teams]
+    if not names:
+        names = ["default"]
+    index = next((i for i, name in enumerate(names) if name.casefold() == "default"), 0)
+    selected = []
+    while True:
+        action, selected, index = curses.wrapper(pick_team_screen, names, selected, index)
+        if action == "cancel":
+            return None
+        if action == "confirm":
+            return validate_team_names(selected)
+        # A new team is staged locally. The existing atomic agent-create
+        # endpoint creates it only after the final user confirmation.
+        while True:
+            raw = input("New team name (blank returns to selection): ")
+            if not raw.strip():
+                break
+            try:
+                name = validate_team_names([raw])[0]
+            except ValueError as exc:
+                print(str(exc))
+                continue
+            name = next((old for old in names if old.casefold() == name.casefold()), name)
+            if name not in names:
+                names.append(name)
+            if name not in selected:
+                selected.append(name)
+            index = names.index(name)
+            break
+
+
+def create_agent(port, *, existing_names=()):
     teams = admin_request("/api/v1/dashboard/teams", port=port)["items"]
     print("Create a Codex agent (blank name cancels).")
-    name = input("Name: ").strip()
-    if not name:
+    while True:
+        name = input("Name: ").strip()
+        if not name:
+            return None
+        try:
+            name = validate_agent_name(name)
+        except ValueError as exc:
+            print(str(exc) + ". Use hyphens instead of spaces.")
+            continue
+        if name in existing_names:
+            print("Agent name already registered. Choose a different name or select the existing agent.")
+            continue
+        break
+    while True:
+        role = input("Role [Developer]: ").strip() or "Developer"
+        if len(role) <= MAX_ROLE_LENGTH:
+            break
+        print(f"Role must be at most {MAX_ROLE_LENGTH} characters.")
+    names = select_teams(teams)
+    if names is None:
         return None
-    role = input("Role [Developer]: ").strip() or "Developer"
-    print("Teams: " + ", ".join(clean(t["name"]) for t in teams))
-    team_default = teams[0]["name"] if len(teams) == 1 else "default"
-    selected = input(f"Team names, comma separated [{clean(team_default)}]: ").strip()
-    names = [t.strip() for t in selected.split(",") if t.strip()] if selected else [team_default]
-    purpose = input("Purpose (optional): ").strip()
+    print("Selected teams: " + ", ".join(clean(team) for team in names))
+    while True:
+        purpose = input("Purpose (optional): ").strip()
+        if len(purpose) <= MAX_PURPOSE_LENGTH:
+            break
+        print(f"Purpose must be at most {MAX_PURPOSE_LENGTH} characters.")
+    print(f"Agent: {clean(name)} | Role: {clean(role)} | Teams: " + ", ".join(clean(team) for team in names))
     if input(f"Create {clean(name)}? [y/N]: ").strip().lower() != "y":
         return None
     created = admin_request("/api/v1/dashboard/agents", {
@@ -151,7 +264,7 @@ def choose_agent(root, port=None, *, include_chatgpt=True):
         if action == "refresh":
             continue
         if action == "new":
-            created = create_agent(port)
+            created = create_agent(port, existing_names={record["name"] for record, _ in rows})
             if created:
                 return created
             continue

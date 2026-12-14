@@ -1,10 +1,12 @@
 import curses
+import io
+from contextlib import redirect_stdout, redirect_stderr
 import unittest
 from unittest.mock import Mock, patch
 from pathlib import Path
 import uuid
 
-from agent_network import codex_picker as picker
+from agent_network import codex_picker as picker, codex_managed, cli
 
 
 class PickerTests(unittest.TestCase):
@@ -43,11 +45,114 @@ class PickerTests(unittest.TestCase):
         with patch.object(picker,"admin_request",side_effect=[
                 {"items":[{"name":"Development"}]},
                 {"agent":{"agent_id":self.aid},"token":"secret"},
-             ]) as api, patch("builtins.input",side_effect=["NewAgent","","","test","y"]):
+             ]) as api, patch.object(picker,"select_teams",return_value=["Development"]), patch("builtins.input",side_effect=["NewAgent","","test","y"]):
             self.assertEqual(picker.create_agent(8787),self.aid)
             self.assertEqual(api.call_args.args[1],
                 {"name":"NewAgent","role":"Developer","kind":"codex",
                  "teams":["Development"],"purpose":"test"})
+
+    def test_invalid_agent_name_is_reprompted_before_creation(self):
+        output=io.StringIO()
+        with patch.object(picker,"admin_request",side_effect=[
+                {"items":[{"name":"Chopper"}]},
+                {"agent":{"agent_id":self.aid},"token":"secret"},
+             ]) as api, patch.object(picker,"select_teams",return_value=["Chopper"]), patch("builtins.input",side_effect=[
+                "Chopper Animation Expert", "Chopper-Animation-Expert",
+                "Senior Animation Expert & Technical Animator", "Evaluation", "y"
+             ]), redirect_stdout(output):
+            self.assertEqual(picker.create_agent(8787),self.aid)
+            self.assertEqual(api.call_count,2)
+            self.assertEqual(api.call_args.args[1]["name"],"Chopper-Animation-Expert")
+            self.assertEqual(api.call_args.args[1]["role"],"Senior Animation Expert & Technical Animator")
+        self.assertIn("Agent name must be 1..64",output.getvalue())
+
+    def test_invalid_name_can_be_cancelled_without_creation(self):
+        with patch.object(picker,"admin_request",return_value={"items":[{"name":"Chopper"}]}) as api, \
+             patch("builtins.input",side_effect=["invalid space", ""]), redirect_stdout(io.StringIO()):
+            self.assertIsNone(picker.create_agent(8787))
+            api.assert_called_once_with("/api/v1/dashboard/teams",port=8787)
+
+    def test_codex_http_rejection_reports_status_without_response_body(self):
+        output=io.StringIO()
+        with patch.object(codex_managed,"state_root",return_value=Path("/tmp")), \
+             patch.object(picker,"choose_agent",side_effect=cli.CLIRequestError("HTTP 409; check server before retrying")), \
+             redirect_stderr(output):
+            self.assertEqual(codex_managed.main(None,[]),1)
+        self.assertIn("HTTP 409",output.getvalue())
+
+    def test_team_menu_arrow_enter_selects_highlighted_team(self):
+        screen=Mock();screen.getmaxyx.return_value=(24,90)
+        screen.getch.side_effect=[curses.KEY_DOWN,10]
+        self.assertEqual(picker.pick_team_screen(screen,["Chopper","default","My MCP Tools"],[],0),
+                         ("confirm",["default"],1))
+
+    def test_team_menu_multiselect_and_cancel(self):
+        screen=Mock();screen.getmaxyx.return_value=(8,40)
+        screen.getch.side_effect=[ord(" "),curses.KEY_DOWN,curses.KEY_DOWN,ord(" "),10]
+        self.assertEqual(picker.pick_team_screen(screen,["Chopper","default","My MCP Tools"],[],0),
+                         ("confirm",["Chopper","My MCP Tools"],2))
+        screen.getch.side_effect=[27]
+        self.assertEqual(picker.pick_team_screen(screen,["Chopper"],["Chopper"],0)[0],"cancel")
+
+    def test_team_menu_new_team_is_local_until_agent_confirmed(self):
+        teams=[{"name":"Chopper"},{"name":"default"}]
+        with patch.object(picker.curses,"wrapper",side_effect=[
+                 ("new",["Chopper"],0),("confirm",["Chopper","New Team"],2)]) as menu, \
+             patch("builtins.input",side_effect=["x"*65,"New Team"]), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(picker.select_teams(teams),["Chopper","New Team"])
+            self.assertEqual(menu.call_args.args[1],["Chopper","default","New Team"])
+            self.assertIn("Team name must be",out.getvalue())
+
+    def test_new_team_casefold_reuses_existing_and_blank_returns(self):
+        teams=[{"name":"Chopper"},{"name":"default"}]
+        with patch.object(picker.curses,"wrapper",side_effect=[
+                 ("new",[],1),("new",[],1),("confirm",["Chopper"],0)]) as menu, \
+             patch("builtins.input",side_effect=["","cHoPpEr"]):
+            self.assertEqual(picker.select_teams(teams),["Chopper"])
+            self.assertEqual(menu.call_args.args[1],["Chopper","default"])
+
+    def test_cancel_team_selection_never_creates_agent(self):
+        with patch.object(picker,"admin_request",return_value={"items":[{"name":"Chopper"}]}) as api, \
+             patch.object(picker,"select_teams",return_value=None), \
+             patch("builtins.input",side_effect=["NewAgent",""]):
+            self.assertIsNone(picker.create_agent(8787))
+            api.assert_called_once_with("/api/v1/dashboard/teams",port=8787)
+
+    def test_role_and_purpose_length_validation_reprompts(self):
+        with patch.object(picker,"admin_request",side_effect=[{"items":[{"name":"Chopper"}]},
+                {"agent":{"agent_id":self.aid}}]) as api, \
+             patch.object(picker,"select_teams",return_value=["Chopper"]), \
+             patch("builtins.input",side_effect=["NewAgent","x"*121,"Developer","x"*1001,"Purpose","y"]), \
+             redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(picker.create_agent(8787),self.aid)
+            self.assertEqual(api.call_args.args[1]["role"],"Developer")
+            self.assertEqual(api.call_args.args[1]["purpose"],"Purpose")
+            self.assertIn("120",out.getvalue());self.assertIn("1000",out.getvalue())
+
+    def test_team_menu_new_row_and_limit(self):
+        screen=Mock();screen.getmaxyx.return_value=(24,90)
+        screen.getch.side_effect=[curses.KEY_DOWN,10]
+        self.assertEqual(picker.pick_team_screen(screen,["Chopper"],[],0),("new",[],1))
+        names=[f"Team {i}" for i in range(13)]
+        screen.getch.side_effect=[ord(" "),ord("n"),10]
+        self.assertEqual(picker.pick_team_screen(screen,names,names[:12],12),
+                         ("confirm",names[:12],12))
+
+    def test_existing_agent_name_reprompt_and_cancel_before_write(self):
+        with patch.object(picker,"admin_request",return_value={"items":[{"name":"Chopper"}]}) as api, \
+             patch("builtins.input",side_effect=["Taken","NewAgent","Developer","n"]), \
+             patch.object(picker,"select_teams",return_value=None) as teams, redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(picker.create_agent(8787,existing_names={"Taken"}))
+            self.assertIn("already registered",out.getvalue())
+            teams.assert_called_once()
+            api.assert_called_once_with("/api/v1/dashboard/teams",port=8787)
+
+    def test_new_team_discarded_if_final_confirmation_declined(self):
+        with patch.object(picker,"admin_request",return_value={"items":[{"name":"Chopper"}]}) as api, \
+             patch.object(picker.curses,"wrapper",side_effect=[("new",[],0),("confirm",["New Team"],1)]), \
+             patch("builtins.input",side_effect=["NewAgent","Developer","New Team","Purpose","n"]):
+            self.assertIsNone(picker.create_agent(8787))
+            api.assert_called_once_with("/api/v1/dashboard/teams",port=8787)
 
     def test_reset_running_is_refused(self):
         live={"state":"busy"}

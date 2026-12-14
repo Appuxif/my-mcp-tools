@@ -1477,7 +1477,20 @@ agent-network-cli codex sessions --json
 
 The no-ID curses picker lists Codex and ChatGPT agents from the server, including
 their current binding and local runtime state. Enter selects, N creates
-an agent (name, role, teams, optional purpose), R resets a stopped
+an agent (name, role, teams, optional purpose). Agent names must contain
+1–64 letters, digits, `.`, `-` or `_` (no internal spaces); for example,
+`Chopper-Animation-Expert`. The picker re-prompts invalid names before
+asking for the remaining fields, including names already visible in the picker.
+Role (up to 120 characters) and purpose (up to 1000 characters) are validated
+before advancing. The team menu uses Up/Down to highlight a team, Enter to
+select it, or Space to mark/unmark several teams (up to 12) and Enter to
+confirm. Select `+ New team...` or press N to enter a new team name; invalid
+names are re-prompted and case-insensitive matches reuse existing teams.
+New teams are staged locally and are created atomically with the agent only
+after final confirmation. Esc/Q cancels the team menu and the creation.
+Managed HTTP failures show the status
+code without raw server response details; refresh the registry before
+retrying an uncertain creation. R resets a stopped
 binding after confirmation, F5 refreshes, Q/Esc cancels. Use explicit
 `--agent-id` (alias `--agent_id`) for noninteractive automation.
 

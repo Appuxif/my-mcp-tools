@@ -17,6 +17,7 @@ import tempfile
 import time
 import uuid
 
+from .cli import CLIRequestError
 from .codex_runtime import (
     CREDENTIAL_KEYS, MAX_CONTROL, ManagedError, identifier,
     resolve_agent_id, managed_credential, revoke_managed_credential, owner_snapshot, private_dir, state_root, private_lock,
@@ -654,6 +655,15 @@ def main(agent_id, argv):
         return attach(status)
     except ManagedError as exc:
         print(f"Agent Network Codex: {exc}", file=sys.stderr)
+        return 1
+    except CLIRequestError as exc:
+        # Managed HTTP requests deliberately suppress response details. Show
+        # the numeric status only, never a raw response or credential.
+        status = str(exc).split(";", 1)[0].split(":", 1)[0]
+        if status.startswith("HTTP ") and len(status) == 8 and status[5:].isascii() and status[5:].isdigit():
+            print(f"Agent Network Codex request failed ({status}). Check server and refresh the agent list before retrying.", file=sys.stderr)
+        else:
+            print("Agent Network Codex request failed. Check local identity, session and configuration.", file=sys.stderr)
         return 1
     except (OSError, ValueError, TypeError, RuntimeError, EOFError, http.client.HTTPException, KeyboardInterrupt):
         print("Agent Network Codex request failed. Check local identity, session and configuration.", file=sys.stderr)

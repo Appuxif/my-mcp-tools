@@ -20,6 +20,8 @@ from .conversations import ConversationsMixin
 from .todos import TodosMixin
 from .tasks import TasksMixin
 from .runtime_migration import RuntimeMigrationMixin
+from .profile_validation import (validate_agent_name, validate_team_names,
+                                 MAX_ROLE_LENGTH, MAX_PURPOSE_LENGTH)
 
 
 
@@ -348,21 +350,7 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
                     self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
                     self.db.execute("VACUUM")
 
-    @staticmethod
-    def _team_names(teams: list[str] | None) -> list[str]:
-        if teams is None:
-            return ["default"]
-        if not isinstance(teams, list) or not 1 <= len(teams) <= 12:
-            raise ValueError("Specify 1..12 team names")
-        result = []
-        for team in teams:
-            if (not isinstance(team, str) or not 1 <= len(team.strip()) <= 64
-                    or any(ord(c) < 32 or ord(c) == 127 for c in team)):
-                raise ValueError("Team name must be 1..64 printable characters")
-            name = team.strip()
-            if name.casefold() not in [x.casefold() for x in result]:
-                result.append(name)
-        return result
+    _team_names = staticmethod(validate_team_names)
 
     def _set_teams(self, agent_id: str, names: list[str]) -> None:
         """Use inside a locked transaction. Team names are case-insensitive."""
@@ -1528,14 +1516,12 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
         Team assignment on creation is atomic; reconnect never changes teams.
         """
         names = self._team_names(teams)
-        name = name.strip()
-        if not (1 <= len(name) <= 64) or not all(c.isalnum() or c in "-_." for c in name):
-            raise ValueError("Agent name must be 1..64 letters, digits, '.', '-' or '_'")
+        name = validate_agent_name(name)
         role = role.strip()
         kind = kind.strip().lower()
-        if not role or len(role) > 120 or kind not in ("chatgpt", "codex", "claude", "dashboard", "telegram", "other"):
+        if not role or len(role) > MAX_ROLE_LENGTH or kind not in ("chatgpt", "codex", "claude", "dashboard", "telegram", "other"):
             raise ValueError("Invalid role or kind")
-        if len(purpose) > 1000 or len(description) > 2000:
+        if len(purpose) > MAX_PURPOSE_LENGTH or len(description) > 2000:
             raise ValueError("Profile field too long")
         self._validate_instructions(instructions)
         with self.lock, self.db:
@@ -1591,7 +1577,7 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
 
     def update_profile(self, agent_id: str, token: str, *, role: str = "",
                        purpose: str = "", description: str = "") -> dict:
-        if not role.strip() or len(role) > 120 or len(purpose) > 1000 or len(description) > 2000:
+        if not role.strip() or len(role) > MAX_ROLE_LENGTH or len(purpose) > MAX_PURPOSE_LENGTH or len(description) > 2000:
             raise ValueError("Invalid profile")
         with self.lock, self.db:
             self.verify(agent_id, token)

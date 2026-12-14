@@ -88,6 +88,20 @@ class AgentProvisioningTests(unittest.TestCase):
                 )
         self.assertEqual(len(self.app.state.store.agents()),0)
 
+    def test_codex_animation_expert_name_contract(self):
+        fields = self.data(name="Chopper Animation Expert", teams=["Chopper"],
+                           role="Senior Animation Expert & Technical Animator",
+                           purpose="Expert evaluation of character animations, procedural animation systems, IK solvers, retargeting, biomechanics and animation quality.")
+        rejected = self.client.post(self.url,json=fields,headers=self.basic)
+        self.assertEqual(rejected.status_code,400)
+        self.assertEqual(rejected.json()["detail"],"Agent name must be 1..64 letters, digits, '.', '-' or '_'")
+        self.assertEqual(self.app.state.store.agents(),[])
+        fields["name"]="Chopper-Animation-Expert"
+        accepted=self.client.post(self.url,json=fields,headers=self.basic)
+        self.assertEqual(accepted.status_code,200)
+        self.assertEqual(accepted.json()["agent"]["name"],fields["name"])
+        self.assertEqual(accepted.json()["agent"]["role"],fields["role"])
+
     def test_public_registration_requires_admin_token_only_for_creation(self):
         path="/api/v1/agents/register"
         payload={"name":"Ext-Created","role":"Developer","kind":"chatgpt"}
