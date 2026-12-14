@@ -1,6 +1,11 @@
 /* MV3 wake adapter: only UI observations + wake signals; never proxies MCP calls. */
 importScripts('network-state.js', 'agent-status.js', 'message-queue.js', 'chat-counts.js', 'ui-theme.js');
 const traffic = new AgentNetworkTraffic.TrafficTracker();
+const documentEpochs = new Map();
+// Only the latest issued probe for a tab can supply generation evidence.
+// A completion lifecycle event invalidates every outstanding probe.
+const probeTickets = new Map();
+const MAX_PROBE_AGE_MS = 5000;
 const completionFilter = { urls: ['https://chatgpt.com/backend-api/*'] };
 // Associate a limit response with the conversation at request start. A
 // late 413 after SPA navigation must never stop the newly opened chat.
@@ -12,6 +17,7 @@ function forgetLimitRequests(tabId) {
 }
 chrome.webRequest.onBeforeRequest.addListener(details=>{
   if(!traffic.started(details))return;
+  probeTickets.delete(details.tabId);
   resetTodoIdle(details.tabId);
   uiHint(details.tabId);
   const now=Date.now();
@@ -22,7 +28,7 @@ chrome.webRequest.onBeforeRequest.addListener(details=>{
   limitRequests.set(details.requestId,request);
 },completionFilter);
 chrome.webRequest.onCompleted.addListener(details=>{
-  if(traffic.finished(details))uiHint(details.tabId);
+  if(traffic.finished(details)){probeTickets.delete(details.tabId);uiHint(details.tabId);}
   const request=limitRequests.get(details.requestId);
   if(!request)return;
   if(!AgentNetworkTraffic.conversationLimitResponse(details)) {
@@ -41,7 +47,7 @@ chrome.webRequest.onCompleted.addListener(details=>{
     });
 },completionFilter);
 chrome.webRequest.onErrorOccurred.addListener(details=>{
-  if(traffic.finished(details))uiHint(details.tabId);
+  if(traffic.finished(details)){probeTickets.delete(details.tabId);uiHint(details.tabId);}
   limitRequests.delete(details.requestId);
 },completionFilter);
 const DEFAULT_SERVER = 'http://127.0.0.1:8787';
@@ -653,7 +659,27 @@ async function fetchJSON(server, path, payload) {
   }
   return result;
 }
-async function probe(tabId, record) {
+function probe(tabId, record, control=false) {
+  const id=Number(tabId), current=probeTickets.get(id), now=Date.now();
+  const key=chatKey(record.chatUrl);
+  // A HUD refresh must not supersede the readiness check for a PUSH or
+  // heartbeat. Share only a currently in-flight control observation of
+  // the same binding, and never count its result twice as idle evidence.
+  if(current?.control && current.key===key && current.agentId===record.agentId &&
+     current.token===record.token && current.server===record.server &&
+     current.active===record.active && current.stopReason===record.stopReason &&
+     now>=current.startedAt && now-current.startedAt<=MAX_PROBE_AGE_MS)
+    return current.promise;
+  const ticket={control,key,agentId:record.agentId,token:record.token,
+    server:record.server,active:record.active,stopReason:record.stopReason,startedAt:now};
+  probeTickets.set(id,ticket);
+  ticket.promise=probeFresh(id,record,ticket).finally(()=>{
+    if(probeTickets.get(id)===ticket)probeTickets.delete(id);
+  });
+  return ticket.promise;
+}
+async function probeFresh(tabId, record, ticket) {
+  const epoch=documentEpochs.get(Number(tabId));
   const tab = await chrome.tabs.get(Number(tabId));
   if (!tab || chatKey(tab.url) !== chatKey(record.chatUrl))
     return { state: 'unknown', reason: 'conversation changed' };
@@ -663,17 +689,39 @@ async function probe(tabId, record) {
     return {state:'exhausted',reason:LIMIT_REASON,url:tab.url,network:'idle',activeRequests:0};
   }
   let dom;
+  const requestedAt=ticket.startedAt;
   try { dom = await askTab(tabId, { type: 'agent:probe' }); }
   catch { dom = { state: 'unknown', reason: 'content script not available' }; }
+  // Do not reconcile an observation made by the previous document or while
+  // the tab is loading. Never use a stale DOM response from another chat.
+  const live = await chrome.tabs.get(Number(tabId)).catch(()=>null);
+  if (documentEpochs.get(Number(tabId))!==epoch)
+    return {state:'unknown',reason:'document changed during probe'};
+  if (probeTickets.get(Number(tabId))!==ticket)
+    return {state:'unknown',reason:'probe superseded or network changed'};
+  const receivedAt=Date.now();
+  if (receivedAt<requestedAt || receivedAt-requestedAt>MAX_PROBE_AGE_MS) {
+    traffic.observeIdle?.(Number(tabId),null);
+    return {state:'unknown',reason:'stale DOM probe'};
+  }
+  if (live?.url !== tab.url || live?.status === 'loading' ||
+      (dom?.url && dom.url !== live.url)) {
+    traffic.observeIdle?.(Number(tabId),null);
+    return {state:'unknown',reason:'conversation changed or loading'};
+  }
   if(dom?.state==='exhausted' && chatKey(dom.url)===key) {
     await stopExhaustedChat(key);
   } else if(dom?.state==='exhausted') {
     return {state:'unknown',reason:'conversation changed'};
   }
+  const recovered = traffic.observeIdle?.(Number(tabId),
+    !chatExhausted(key) && dom?.url === live.url ? dom : null,requestedAt,receivedAt);
   const network = traffic.snapshot(Number(tabId));
   const resolved = AgentNetworkTraffic.combineState(chatExhausted(key)?'exhausted':dom.state, network);
-  return { ...dom, ...resolved, network: network.phase,
-           activeRequests: network.activeRequests };
+  if (recovered) console.info('Agent Network: recovered stale generation state', Number(tabId));
+  return { ...dom, ...resolved,
+           reason: network.phase==='idle' && resolved.state!=='exhausted' ? dom.reason||resolved.reason : resolved.reason,
+           network: network.phase, activeRequests: network.activeRequests };
 }
 function disconnect(tabId) {
   forgetPendingWake(tabId);
@@ -744,7 +792,7 @@ async function checkTodoReminder(tabId,record,ws,state) {
     }
     old.seen=stamp;
     if(stamp-old.since<TODO_IDLE_MS || stamp-(connection.todoAttempt??-Infinity)<TODO_IDLE_MS)return;
-    const recheck=await probe(tabId,record);
+    const recheck=await probe(tabId,record,true);
     if(recheck.state!=='idle' || (recheck.composerActivityAt??null)!==old.composerActivityAt ||
        connections.get(Number(tabId))!==connection || (connection.todoEpoch||0)!==epoch) {
       resetTodoIdle(tabId);return;
@@ -758,7 +806,7 @@ async function checkTodoReminder(tabId,record,ws,state) {
 async function ping(tabId, record, ws) {
   if (ws.readyState !== WebSocket.OPEN) return;
   await retryPendingWake(tabId,ws);
-  const s = await probe(tabId, record);
+  const s = await probe(tabId, record,true);
   if(ws.readyState===WebSocket.OPEN && s.state!=='exhausted')
     ws.send(JSON.stringify({ type: 'ping', state: s.state || 'unknown' }));
   await checkTodoReminder(tabId,record,ws,s);
@@ -776,7 +824,7 @@ async function wake(tabId, record, ws, msg) {
   try {
     await guardedWake(record.agentId, async () => {
       if(pendingWakes.has(Number(tabId)))throw Error('Previous wake awaiting submission');
-      const s = await probe(tabId, record);
+      const s = await probe(tabId, record,true);
       if (s.state !== 'idle') throw Error('chat state: ' + s.state);
       const current=(await storage())[chatKey(record.chatUrl)];
       const introduce=current?.identityIntroduced===false;
@@ -885,7 +933,7 @@ async function connectOwned(tabId, record) {
   connections.set(Number(tabId), connection);
   ws.onopen = async () => {
     if (connections.get(Number(tabId)) !== connection) return;
-    const state = await probe(tabId, liveRecord);
+    const state = await probe(tabId, liveRecord,true);
     if (connections.get(Number(tabId)) !== connection || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify({
       type:'register', agent_id:current.agentId,
@@ -978,6 +1026,7 @@ async function hudStatus(sender) {
       ...base,...(chatExhausted(key,record)?{active:false,connected:false}:{}),updatedAt:Date.now(),
       status:AgentNetworkStatus.summarize(snapshot,record.agentId),
       ui:ui?.state||'unknown',network:ui?.network||'unknown',
+      uiReason:ui?.reason||'',activeRequests:ui?.activeRequests??null,
     };
   } catch(error) {
     const latest=(await storage())[key];
@@ -2534,7 +2583,7 @@ async function runSchedule(key) {
       if(!owner) reason='Чат агента не открыт';
       else {
         await guardedWake(record.agentId,async()=>{
-          const readiness=await probe(owner.id,record);
+          const readiness=await probe(owner.id,record,true);
           if(readiness.state!=='idle')
             throw Error('Чат не готов: '+readiness.state);
           // Recheck configuration and identity after probe (which may await).
@@ -2861,6 +2910,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   return true;
 });
 chrome.tabs.onRemoved.addListener(tabId => {
+  documentEpochs.delete(Number(tabId));
+  probeTickets.delete(Number(tabId));
   badgeGenerations.delete(Number(tabId));
   void messageQueues?.removeTab(tabId).catch(()=>{});
   void cancelDeferredChatBinding(tabId);
@@ -2883,15 +2934,17 @@ chrome.tabs.onRemoved.addListener(tabId => {
 });
 chrome.tabs.onUpdated.addListener((tabId,changes) => {
   if(changes.status==='loading'||changes.url){
+    documentEpochs.set(Number(tabId),{});
+    probeTickets.delete(Number(tabId));
     uiHint(tabId,true);
     resetTodoIdle(tabId);
     forgetLimitRequests(tabId);
     forgetPendingWake(tabId);
+    traffic.clear(tabId);
   }
   if(changes.status==='loading'||changes.url)
     void messageQueues?.disable(tabId,'Страница изменилась — включите очередь вручную').catch(()=>{});
   if (!changes.url) return;
-  traffic.clear(tabId);
   void (async () => {
     const key=chatKey(changes.url);
     if(key) await finishDeferredChatBinding(tabId);

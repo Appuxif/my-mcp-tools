@@ -687,7 +687,10 @@
     text('name',data.name || 'Agent Network',data.name || '');
     const status=data.status;
     const model=AgentNetworkStatus.presentation(data);
-    text('state-reason',model.reason+' · '+model.connection);
+    const staleNetwork=data.active && data.connected && status?.pending>0 &&
+      data.ui==='unknown' && data.network==='unknown' && data.activeRequests>0;
+    text('state-reason',model.reason+' · '+model.connection+
+      (staleNetwork?' · PUSH: устаревший сетевой запрос, проверяем готовность чата':''));
     text('compact-state',model.label);
     text('compact-pending',model.pending??'—');
     text('compact-jobs',status?model.runningJobs:'—');
@@ -751,6 +754,9 @@
       ? (labels[status?.adapter?.state] || status?.adapter?.state || 'Online')
       : 'Offline';
     push.className=data.connected ? 'good' : '';
+    push.title=[data.uiReason, data.network?'Network: '+data.network:'',
+      data.activeRequests!=null?'Requests: '+data.activeRequests:'',
+      status?.lastWakeResult?'Wake: '+status.lastWakeResult:''].filter(Boolean).join('\n');
     text('mcp',status ? ago(status.lastMcp) : '—');
     text('wake',status ? ago(status.lastWake) : '—');
     const alert=el('alert');

@@ -187,6 +187,24 @@
     void notify();
   }
 
+  // Stronger positive evidence for recovery of a stale network observation.
+  // A ready, enabled voice-mode launcher in the empty composer is distinct
+  // from merely failing to find a (possibly renamed) stop-generation button.
+  // Unknown layouts/locales keep the conservative network veto.
+  function idleComposerReady(input) {
+    if (sending || !input?.getClientRects?.().length || input.disabled || input.readOnly ||
+        input.getAttribute?.('aria-disabled') === 'true' ||
+        input.getAttribute?.('contenteditable') === 'false') return false;
+    const form = input.closest('form[data-chatgpt-composer]') || input.closest('form');
+    const selector = 'button[aria-label="Start voice mode"], ' +
+      'button[aria-label="Start voice conversation"], button[aria-label="Start voice chat"], ' +
+      'button[aria-label="Начать голосовой разговор"]';
+    return !!form && [...form.querySelectorAll(selector)].some(button =>
+      !button.disabled && button.getAttribute('aria-disabled') !== 'true' &&
+      button.getClientRects().length > 0 &&
+      (typeof getComputedStyle !== 'function' || getComputedStyle(button).visibility === 'visible'));
+  }
+
   function state(allowNewChat=false) {
     if (conversationExhausted()) {
       reportLimit();
@@ -201,7 +219,8 @@
       return { state: 'draft', reason: 'attachments or upload in composer', url: location.href };
     if ((input.value ?? input.innerText ?? input.textContent ?? '').trim())
       return { state: 'draft', reason: 'composer contains user text', url: location.href };
-    return { state: 'idle', reason: 'composer ready, no generation', url: location.href };
+    return { state: 'idle', reason: 'composer ready, no generation', url: location.href,
+      idleReady: idleComposerReady(input) };
   }
 
   function setText(input, text) {

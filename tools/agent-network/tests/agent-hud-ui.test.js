@@ -194,6 +194,7 @@ function createPage(registered=true, {delayInitialStatus=false,delayRestore=fals
       callbacks.pointerup({pointerId:2});
     },
     setUi(value){response.ui=value;},
+    setNetworkDiagnostics(value){Object.assign(response,value);},
     setChatSession(value){response.chatSession=value;},
     setError(value){response.error=value;},
     async paletteKey(){callbacks['shadow:keydown']?.({key:'k',ctrlKey:true,preventDefault(){},stopPropagation(){}});await flush();},
@@ -665,4 +666,17 @@ test('visible HUD recovers missing baseline and renders updated message counts w
   assert.equal(page.els.get('chat-assistant-count').textContent,'2');
   assert.equal(page.els.get('chat-total-count').textContent,'3');
   assert.equal(page.host,host);
+});
+
+
+test('HUD exposes stale network PUSH blocker and clears it after recovery',async()=>{
+  const page=createPage();
+  page.setNetworkDiagnostics({ui:'unknown',network:'unknown',activeRequests:1,uiReason:'stale network completion request'});
+  await showHud(page);
+  assert.match(page.els.get('state-reason').textContent,/устаревший сетевой запрос/);
+  assert.match(page.els.get('push').title,/stale network completion request/);
+  assert.match(page.els.get('push').title,/Requests: 1/);
+  page.setNetworkDiagnostics({ui:'idle',network:'idle',activeRequests:0,uiReason:'composer ready, no generation'});
+  await page.notify({type:'network:ui-invalidate'});await page.flush();
+  assert.doesNotMatch(page.els.get('state-reason').textContent,/устаревший сетевой запрос/);
 });

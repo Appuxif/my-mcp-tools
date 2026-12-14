@@ -50,6 +50,7 @@ function networkHarness({
   let hudRequests=0;
   let clock=1_000_000;
   let uuidCounter=0;
+  let heldProbe=null;
   const hook=name=>({addListener(fn){listeners[name]=fn;}});
   const chrome={
     webRequest:{onBeforeRequest:hook('before'),onCompleted:hook('done'),onErrorOccurred:hook('failed')},
@@ -81,6 +82,12 @@ function networkHarness({
           }
           case 'agent:probe':
             if(tabs.get(tabId)?.limitAlert)return {ok:true,state:'exhausted',url:tabs.get(tabId).url};
+            if(tabs.get(tabId)?.probeState){
+              const t=tabs.get(tabId);
+              const result={ok:true,state:t.probeState,url:t.url,idleReady:t.idleReady===true,composerActivityAt:t.composerActivityAt||0};
+              if(heldProbe){const gate=heldProbe;heldProbe=null;gate.entered();await gate.wait;}
+              return result;
+            }
             if(todoMeta)return {ok:true,state:tabs.get(tabId)?.todoState||'idle',url:tabs.get(tabId)?.url,composerActivityAt:tabs.get(tabId)?.composerActivityAt||0};
             if(queueSupport)return {ok:true,state:tabs.get(tabId)?.queueState||'idle',url:tabs.get(tabId)?.url};
             if(probeDraftAfterPrimer && primerSubmitted)
@@ -403,7 +410,15 @@ function networkHarness({
     Promise,setTimeout,importScripts(){},
     setInterval(fn){const id=nextIntervalId++;intervals.set(id,fn);return id;},
     clearInterval(id){intervals.delete(id);},
-    AgentNetworkTraffic:realTraffic?require('../extension/network-state.js'):{
+    AgentNetworkTraffic:realTraffic?{
+      ...require('../extension/network-state.js'),
+      TrafficTracker:class extends require('../extension/network-state.js').TrafficTracker {
+        started(details,at=fakeTime?clock:Date.now()){return super.started(details,at);}
+        finished(details,at=fakeTime?clock:Date.now()){return super.finished(details,at);}
+        snapshot(tabId,at=fakeTime?clock:Date.now()){return super.snapshot(tabId,at);}
+        observeIdle(tabId,dom,at=fakeTime?clock:Date.now(),receivedAt=at){return super.observeIdle(tabId,dom,at,receivedAt);}
+      },
+    }:{
       TrafficTracker:class{started(){}finished(){}clear(){}snapshot(){return {phase:'idle',activeRequests:0}}},
       combineState(dom){return {state:dom}},
     }
@@ -445,6 +460,12 @@ function networkHarness({
     alarm:async()=>{listeners.alarm({name:'agent-network-resume'});await tick();},
     ping:async()=>{for(const fn of intervals.values())fn();await tick();},
     advance:ms=>{clock+=ms;},
+    holdNextProbe(){
+      let entered,release;
+      const started=new Promise(resolve=>{entered=resolve;});
+      const wait=new Promise(resolve=>{release=resolve;});
+      heldProbe={entered,wait};return {started,release};
+    },
     open:(tabId,url)=>{tabs.set(tabId,{id:tabId,url});},
     allowBindingLookups:()=>{bindingLookupDown=false;},
     setBindingLookupDown:value=>{bindingLookupDown=!!value;},
@@ -3200,4 +3221,147 @@ test('count notification requires a usable fresh tail observation even with a pe
   assert.equal((await h.popupRequest(10,'network:status')).chatSession.total,2);
   assert.equal((await h.countReport(10)).counted,true);
   assert.equal((await h.popupRequest(10,'network:status')).chatSession.total,2);
+});
+
+// Recreate a lost completion event while the visible composer has returned
+// to a positively identified idle state. Drive actual worker heartbeats and
+// the normal PUSH handler with a deterministic clock, no live ChatGPT.
+async function stalePushHarness(){
+  const h=networkHarness({urls:[PLAIN],realTraffic:true,fakeTime:true,socketStartsOpen:false});
+  await h.start(10);h.sockets[0].open();await h.tick();
+  const tab=h.tabs.get(10);tab.probeState='busy';tab.idleReady=false;
+  h.requestStart(limitRequest('lost-completion'));
+  await h.ping();
+  const beat=async(ms=20000)=>{h.advance(ms);await h.ping();};
+  const lastPing=()=>h.events.filter(e=>e.payload?.type==='ping').at(-1)?.payload.state;
+  return {h,tab,beat,lastPing};
+}
+test('PUSH regression: lost completion recovers after sustained positive idle observations',async()=>{
+  const {h,tab,beat,lastPing}=await stalePushHarness();
+  assert.equal(lastPing(),'busy');
+  tab.probeState='idle';tab.idleReady=true;
+  await beat(10*60000+1);assert.equal(lastPing(),'unknown');
+  await beat();await beat();await beat();
+  assert.equal(lastPing(),'idle','orphaned network request must not block PUSH forever');
+  h.sockets[0].receive({type:'wake',wake_id:'after-recovery',pending_count:2});await h.tick();
+  assert.ok(h.events.some(e=>e.payload?.wake_id==='after-recovery'&&e.payload.status==='submitted'));
+  assert.equal(h.events.filter(e=>e.type==='agent:send').length,1);
+});
+test('PUSH regression: same-URL reload invalidates previous document network state',async()=>{
+  const {h,tab,beat,lastPing}=await stalePushHarness();
+  assert.equal(lastPing(),'busy');
+  await h.reload(10);tab.probeState='idle';tab.idleReady=true;
+  await beat();assert.equal(lastPing(),'idle','reload must clear old document request');
+  h.sockets[0].receive({type:'wake',wake_id:'after-reload',pending_count:1});await h.tick();
+  assert.ok(h.events.some(e=>e.payload?.wake_id==='after-reload'&&e.payload.status==='submitted'));
+});
+test('PUSH regression: genuine long generation and unverified idle never recover stale network',async()=>{
+  const {h,tab,beat,lastPing}=await stalePushHarness();
+  await beat(10*60000+1);
+  for(let i=0;i<5;i++)await beat();
+  assert.notEqual(lastPing(),'idle');
+  tab.probeState='idle';tab.idleReady=false;
+  for(let i=0;i<5;i++)await beat();
+  assert.notEqual(lastPing(),'idle');
+  tab.probeState='draft';tab.idleReady=true;
+  for(let i=0;i<5;i++)await beat();
+  assert.notEqual(lastPing(),'idle');
+  h.sockets[0].receive({type:'wake',wake_id:'must-not-send',pending_count:1});await h.tick();
+  assert.equal(h.events.filter(e=>e.type==='agent:send').length,0);
+});
+test('PUSH regression: newer generation invalidates old stale recovery candidate',async()=>{
+  const {h,tab,beat,lastPing}=await stalePushHarness();
+  tab.probeState='idle';tab.idleReady=true;
+  await beat(10*60000+1);await beat();await beat();
+  h.requestStart(limitRequest('new-generation'));
+  await beat();assert.equal(lastPing(),'busy');
+  h.requestEnd({...limitRequest('new-generation'),statusCode:200});
+  await beat();assert.notEqual(lastPing(),'idle');
+});
+
+
+test('PUSH regression: a loading document never authorizes a wake after same-URL reload',async()=>{
+  const {h,tab,beat,lastPing}=await stalePushHarness();
+  tab.status='loading';await h.reload(10);tab.probeState='idle';tab.idleReady=true;
+  await beat();assert.equal(lastPing(),'unknown');
+  h.sockets[0].receive({type:'wake',wake_id:'while-loading',pending_count:1});await h.tick();
+  assert.equal(h.events.filter(e=>e.type==='agent:send').length,0);
+  tab.status='complete';await beat();assert.equal(lastPing(),'idle');
+  h.sockets[0].receive({type:'wake',wake_id:'new-document',pending_count:1});await h.tick();
+  assert.ok(h.events.some(e=>e.payload?.wake_id==='new-document'&&e.payload.status==='submitted'));
+});
+
+
+test('PUSH regression: delayed idle probe from previous document is invalidated by same-URL reload',async()=>{
+  const {h,tab}=await stalePushHarness();
+  tab.probeState='idle';tab.idleReady=true;
+  const gate=h.holdNextProbe();
+  const oldProbe=h.popupRequest(10,'network:status');
+  await gate.started;
+  await h.reload(10);
+  tab.probeState='busy';tab.idleReady=false;
+  gate.release();
+  const result=await oldProbe;
+  assert.equal(result.ok,true);
+  assert.equal(result.ui.state,'unknown');
+  assert.match(result.ui.reason,/document changed/);
+});
+
+// R1: concurrent probes may return in arbitrary order. Their processing
+// timestamps are not evidence of repeated idle observations.
+test('PUSH R1 regression: delayed concurrent idle samples cannot override newer busy probe',async()=>{
+  const {h,tab,beat,lastPing}=await stalePushHarness();
+  h.advance(10*60000+1);tab.probeState='idle';tab.idleReady=true;
+  const pending=[];
+  for(let i=0;i<4;i++){
+    const gate=h.holdNextProbe();const reply=h.popupRequest(10,'network:status');
+    await gate.started;pending.push({gate,reply});
+  }
+  tab.probeState='busy';tab.idleReady=false;await h.ping();
+  assert.equal(lastPing(),'unknown');
+  const states=[];
+  for(const {gate,reply} of pending){
+    gate.release();states.push((await reply).ui.state);h.advance(20000);
+  }
+  assert.equal(vm.runInContext('traffic.snapshot(10).activeRequests',h.context),1,
+    'old replies must not fabricate 60 seconds of fresh evidence');
+  assert.deepEqual(states,['unknown','unknown','unknown','unknown']);
+  tab.probeState='idle';tab.idleReady=true;
+  await beat();assert.equal(lastPing(),'unknown');
+  await beat();await beat();await beat();assert.equal(lastPing(),'idle');
+});
+
+test('PUSH R1 regression: delayed probe spanning recovery deadline cannot clear stale request',async()=>{
+  const {h,tab,beat,lastPing}=await stalePushHarness();
+  tab.probeState='idle';tab.idleReady=true;
+  await beat(10*60000+1);await beat();await beat();
+  const gate=h.holdNextProbe();const reply=h.popupRequest(10,'network:status');await gate.started;
+  h.advance(20000);gate.release();
+  const result=await reply;
+  assert.equal(result.ui.state,'unknown');
+  assert.equal(vm.runInContext('traffic.snapshot(10).activeRequests',h.context),1);
+  await beat();assert.equal(lastPing(),'unknown');
+  await beat();await beat();await beat();assert.equal(lastPing(),'idle');
+});
+
+test('PUSH R1 regression: intervening completion lifecycle invalidates pending DOM probe',async()=>{
+  const {h,tab}=await stalePushHarness();
+  await h.reload(10);tab.probeState='idle';tab.idleReady=true;
+  const gate=h.holdNextProbe();const reply=h.popupRequest(10,'network:status');await gate.started;
+  const req=limitRequest('intervening');h.requestStart(req);h.requestEnd({...req,statusCode:200});
+  h.advance(2000);tab.probeState='busy';tab.idleReady=false;
+  gate.release();const result=await reply;
+  assert.equal(result.ui.state,'unknown');
+});
+
+test('PUSH R1 regression: concurrent status refresh cannot starve a wake readiness probe',async()=>{
+  const {h,tab}=await stalePushHarness();
+  await h.reload(10);tab.probeState='idle';tab.idleReady=true;
+  const gate=h.holdNextProbe();
+  h.sockets[0].receive({type:'wake',wake_id:'with-hud-refresh',pending_count:1});
+  await gate.started;
+  const status=h.popupRequest(10,'network:status');await h.tick();
+  gate.release();await status;await h.tick();
+  assert.ok(h.events.some(e=>e.payload?.wake_id==='with-hud-refresh'&&e.payload.status==='submitted'));
+  assert.equal(h.events.filter(e=>e.type==='agent:send').length,1);
 });

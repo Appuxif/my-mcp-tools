@@ -7,7 +7,7 @@ const path = require('node:path');
 const code = fs.readFileSync(path.join(__dirname, '..', 'extension', 'content.js'), 'utf8');
 
 function chat({
-  attached=false,fileSelected=false,attachAfterInsert=false,text='',
+  voiceReady=false,voiceDisabled=false,voiceVisible=true,inputVisible=true,inputDisabled=false,attached=false,fileSelected=false,attachAfterInsert=false,text='',
   url='https://chatgpt.com/c/test',alertText='',alertVisible=true,alertAfterInsert='',chatEntries=[],virtualEntries=null,virtualTail=true,virtualLayout='rail',fastClock=false,buttonDisabled=false,clickClears=false,clickThrows=false,modernSubmit=false,outsideSubmit=false,insertTransform=value=>value,authorize=async()=>({ok:true,allowed:true}), countReply=async()=>({ok:true,counted:true})
 }={}) {
   let listener, clicks=0,pagehide,clock=100000,busy=false;
@@ -37,6 +37,7 @@ function chat({
   const timers=new Map();let timerId=0;
   const tray={childElementCount:attached ? 1 : 0, textContent:''};
   const file={files:fileSelected ? [{name:'private.pdf'}] : []};
+  const voice={disabled:voiceDisabled,getAttribute(){return null;},getClientRects:()=>voiceVisible?[{}]:[]};
   const form={
     contains(element){return element===send;},
     querySelector(selector) {
@@ -44,6 +45,7 @@ function chat({
       return null;
     },
     querySelectorAll(selector) {
+      if(selector.includes('button[aria-label="Start voice mode"]'))return voiceReady?[voice]:[];
       if(selector === 'input[type="file"]')return [file];
       if(selector === '#composer-submit-button' && !modernSubmit)return [send];
       if(selector === 'button[type="submit"]' && modernSubmit)return [send];
@@ -51,7 +53,7 @@ function chat({
     },
   };
   let input={
-    value:undefined, innerText:text, textContent:text,
+    value:undefined, innerText:text, textContent:text, disabled:inputDisabled,getClientRects:()=>inputVisible?[{}]:[],
     closest() { return form; },
     focus() {},
   };
@@ -673,4 +675,21 @@ test('unacknowledged tail metadata retries without a mutation; accepted metadata
   page.changeVirtual([...tail,[accepted('u2'),assistant('a2')]],true);
   await page.tickCount();
   assert.equal(page.countReports.length,4);
+});
+
+
+test('stale recovery uses positive visible enabled idle composer evidence only',async()=>{
+  const page=chat({voiceReady:true});
+  const probe=()=>page.run({type:'agent:probe'});
+  assert.equal((await probe()).idleReady,true);
+  page.setBusy(true);assert.equal((await probe()).state,'busy');
+  assert.notEqual((await probe()).idleReady,true);
+  page.setBusy(false);page.changeText('user draft');
+  assert.equal((await probe()).state,'draft');assert.notEqual((await probe()).idleReady,true);
+  page.changeText('');page.attach();assert.notEqual((await probe()).idleReady,true);
+  for(const opts of [{}, {voiceReady:true,voiceDisabled:true}, {voiceReady:true,voiceVisible:false},
+      {voiceReady:true,inputVisible:false},{voiceReady:true,inputDisabled:true}]){
+    const state=await chat(opts).run({type:'agent:probe'});
+    assert.equal(state.state,'idle');assert.equal(state.idleReady,false);
+  }
 });
