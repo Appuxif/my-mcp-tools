@@ -11,6 +11,7 @@ import json
 import time
 
 from .codex_quota import QuotaTracker, BLOCKED, canonical_id
+from .codex_compact import IdleCompact
 
 from websockets.asyncio.client import unix_connect
 from websockets.exceptions import ConnectionClosed
@@ -134,6 +135,7 @@ class Session:
         self.turn_lock = asyncio.Lock()
         self.quota = None
         self.quota_lock = asyncio.Lock()
+        self.idle_compact = IdleCompact()
 
     def enable_quota(self):
         self.quota = QuotaTracker()
@@ -216,14 +218,17 @@ class Session:
         if self._state != state:
             self._state = state
             self.changed.set()
+        self.idle_compact.state(self.thread_id, self.state)
 
     def set_submitting(self, value):
         self.submitting = value
+        self.idle_compact.state(self.thread_id, self.state)
         self.revision += 1
         self.changed.set()
 
     def set_switching(self, value):
         self.switching = value
+        self.idle_compact.state(self.thread_id, self.state)
         self.revision += 1
         self.changed.set()
 
@@ -237,6 +242,8 @@ class Session:
         if params.get("threadId") != self.thread_id:
             return
         method = message.get("method")
+        if "id" not in message:
+            self.idle_compact.event(method, params)
         if "id" in message:
             self.set_state("busy")
         elif method == "thread/status/changed":

@@ -411,13 +411,17 @@ async def supervise(spec, token, token_id, directory, lock_fd):
             ready = True
             print("Managed Codex session ready", flush=True)
             wakes = asyncio.create_task(network_wakes(session, spec, token, stop))
+            from .codex_compact import run_idle_compact
+            compact = asyncio.create_task(run_idle_compact(
+                session, proxy, lambda: asyncio.to_thread(
+                    owner_snapshot, spec["port"], spec["agent_id"], token), stop))
             tasks = [asyncio.create_task(stop.wait()), asyncio.create_task(rpc.closed.wait()),
                      asyncio.create_task(proc.wait())]
             try:
                 await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             finally:
                 stop.set()
-                tasks.append(wakes)
+                tasks.extend((wakes, compact))
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)

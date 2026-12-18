@@ -1494,6 +1494,28 @@ retrying an uncertain creation. R resets a stopped
 binding after confirmation, F5 refreshes, Q/Esc cancels. Use explicit
 `--agent-id` (alias `--agent_id`) for noninteractive automation.
 
+### Managed Codex idle auto-compaction
+
+The managed launcher automatically requests native `thread/compact/start`
+on its current root after **30 minutes of continuously idle App Server
+state** and when the latest reported context usage exceeds **20%** of the
+model window. The calculation uses `thread/tokenUsage/updated` last-turn
+`totalTokens` divided by `modelContextWindow`, not cumulative billing usage.
+The supervisor checks every 15 seconds; no context measurement means no
+compaction, including after a restart until Codex reports usage again.
+
+Before issuing the native RPC it verifies the root, loaded threads, empty
+native queues, goals and background terminals, known available quota,
+no pending Agent Network inbox messages, no running local Jobs or quota
+recovery and no in-flight TUI mutations. It serializes submission with
+PUSH and root switching and does not retry the same measurement after an
+accepted or uncertain RPC. The actual compaction may consume Codex usage;
+the supervisor does not buy credits or save Agent Network context. Idle
+means backend execution state, not whether the operator has typed an
+unsent draft in the native TUI. This is separate from Codex's built-in
+context-pressure autocompaction and does not change its configuration.
+Relaunch managed sessions to activate the supervisor update.
+
 ### Managed Codex quota-aware wake and recovery
 
 Managed Codex uses the native App Server `account/rateLimits/read` and

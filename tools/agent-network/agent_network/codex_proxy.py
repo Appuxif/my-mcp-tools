@@ -90,6 +90,8 @@ class TuiProxy:
         self.instructions = instructions
         self.native_path = native_path
         self.attached = False
+        self.relay = None
+        self.native_waiting = 0
         self.recovering = None
 
     async def listen(self, path):
@@ -105,11 +107,17 @@ class TuiProxy:
         try:
             async with unix_connect(str(self.native_path), uri="ws://localhost",
                                     proxy=None, max_size=MAX_FRAME, close_timeout=2) as back:
-                await Relay(self, front, back).run()
+                self.relay = Relay(self, front, back)
+                await self.relay.run()
         except (ConnectionClosed, OSError, TimeoutError, CodexRPCError, ValueError, TypeError, AttributeError):
             pass
         finally:
+            self.relay = None
             self.attached = False
+
+    def native_work_pending(self):
+        return bool(self.native_waiting or (self.relay and any(
+            p.method not in READ_METHODS for p in self.relay.pending.values())))
 
     async def ensure_quiescent(self):
         """No executing/queued old work or background terminals; never kill them."""
@@ -386,7 +394,11 @@ class Relay:
             if method == "thread/start":
                 if root_start(params):
                     msg["params"] = params
-                    await self.switch(msg)
+                    self.proxy.native_waiting += 1
+                    try:
+                        await self.switch(msg)
+                    finally:
+                        self.proxy.native_waiting -= 1
                     if self.proxy.stop.is_set():
                         return
                     continue
@@ -418,8 +430,19 @@ class Relay:
                     params["developerInstructions"] = self.proxy.instructions
                     msg["params"] = params
                     raw = json.dumps(msg)
-            self.pending[ident] = Pending(method, params.get("threadId"))
-            await self.forward(raw)
+            if method in READ_METHODS:
+                self.pending[ident] = Pending(method, params.get("threadId"))
+                await self.forward(raw)
+            else:
+                # Serialize native mutations with the idle compaction preflight.
+                # The pending marker survives until the upstream response.
+                self.proxy.native_waiting += 1
+                try:
+                    async with self.session.turn_lock:
+                        self.pending[ident] = Pending(method, params.get("threadId"))
+                        await self.forward(raw)
+                finally:
+                    self.proxy.native_waiting -= 1
 
     async def server(self):
         async for raw in self.back:
