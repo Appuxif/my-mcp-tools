@@ -9,7 +9,7 @@ Agent A ── send_message (native MCP) ──▶ Agent Network ── SQLite p
                                                 │
 Agent B ◀── get_messages (native MCP) ────────────┘
     ▲
-    │     when MCP has been inactive for ~60s + pending messages + idle adapter:
+    │     when MCP has been inactive for ~10s + pending messages + idle adapter:
     │
     └── wake hint ── optional adapter ◀── Agent Network WebSocket
                      (only message count, agent ID, and wake signal; no bodies)
@@ -22,7 +22,7 @@ Sending a WebSocket `wake` is **not the same as delivering the message content**
 The dispatcher requires all of the following:
 
 1. The intended recipient has `pending` messages.
-2. The recipient has made no MCP or core CLI calls for about **60 seconds**.
+2. The recipient has made no MCP or core CLI calls for about **10 seconds**.
 3. A PUSH adapter is connected and reports `channel.state=idle`.
 4. About **90 seconds** have elapsed since the previous wake attempt.
 

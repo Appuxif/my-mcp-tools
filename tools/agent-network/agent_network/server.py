@@ -46,7 +46,7 @@ class JobStep(BaseModel):
 @dataclass
 class Config:
     database: str = "data/agent-network.db"
-    inactive_seconds: float = 60.0
+    inactive_seconds: float = 10.0
     wake_cooldown_seconds: float = 90.0
     wake_scan_seconds: float = 2.0
     maintenance_seconds: float = 300.0
@@ -378,7 +378,7 @@ class Broker:
 def create_app(config: Config | None = None) -> FastAPI:
     config = config or Config(
         database=os.getenv("AGENT_NETWORK_DB", "data/agent-network.db"),
-        inactive_seconds=float(os.getenv("AGENT_NETWORK_INACTIVE_SECONDS", "60")),
+        inactive_seconds=float(os.getenv("AGENT_NETWORK_INACTIVE_SECONDS", "10")),
         telegram=TelegramConfig.from_env(),
     )
     # Loopback listeners are vulnerable to DNS rebinding without Host checks.
@@ -1603,7 +1603,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--db", default="data/agent-network.db")
-    parser.add_argument("--inactive-seconds", type=float, default=60.0)
+    parser.add_argument("--inactive-seconds", type=float, default=10.0)
     args = parser.parse_args()
     if args.host not in ("127.0.0.1", "::1", "localhost"):
         parser.error("MVP is loopback-only. Use a protected private tunnel for remote agents.")

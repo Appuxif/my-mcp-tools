@@ -81,7 +81,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--db", default=str(Path(__file__).resolve().parents[1] / "data" / "agent-network.db"))
-    parser.add_argument("--inactive-seconds", type=float, default=60.0)
+    parser.add_argument("--inactive-seconds", type=float, default=10.0)
     parser.add_argument("--enable-local-jobs", action="store_true", help="Enable local JobRunner, admin HTTP CLI and owner-scoped stdio status/cancellation")
     opts = parser.parse_args()
     if opts.host not in ("127.0.0.1", "::1", "localhost"):

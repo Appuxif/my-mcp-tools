@@ -640,7 +640,7 @@ A dashboard agent has separate `online` semantics: its toggle must be enabled an
 The server saves immediate `send_message` calls as `pending` and delayed calls as `scheduled` until due. There are two delivery paths:
 
 - **Active agent:** calls `get_messages` through native MCP (or configured local CLI fallback), then `ack_message`.
-- **Inactive agent:** if it has made **no MCP or core CLI calls for ~60 seconds**, has `pending` messages, and has a **connected PUSH adapter reporting `idle`**, the server sends that adapter a brief **wake hint** (at most about once every 90 seconds). The adapter activates the environment; the agent then calls `get_messages` itself. The adapter never receives message bodies.
+- **Inactive agent:** if it has made **no MCP or core CLI calls for ~10 seconds**, has `pending` messages, and has a **connected PUSH adapter reporting `idle`**, the server sends that adapter a brief **wake hint** (at most about once every 90 seconds). The adapter activates the environment; the agent then calls `get_messages` itself. The adapter never receives message bodies.
 
 **ChatGPT chat:** the PUSH adapter is the Agent Network Chrome extension. It binds an agent to the ChatGPT conversation ID (across tabs and project URLs), checks both DOM and network-generation signals, avoids overwriting drafts, file/image attachments, or uploads, and sends a normal UI message to wake the chat. **No separate CLI sidecar is needed.** The floating HUD is shown only after an explicit **Show HUD** action in the extension popup, not automatically on Start. The popup can also migrate an existing agent to a fresh ChatGPT conversation after explicit confirmation: native MCP identity and messages persist, but earlier ChatGPT context is not copied.
 

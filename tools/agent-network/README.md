@@ -1799,7 +1799,7 @@ The sidecar checks the parsed WebSocket hostname and rejects all redirects.
 
 1. Agent A calls `send_message` via MCP; the server commits a pending message to SQLite.
 2. Agent B may independently retrieve it through `get_messages`; no sidecar required.
-3. If agent B has not called MCP for 60 seconds and has an **idle connected sidecar**, the dispatcher sends a short wake hint (message count, not body).
+3. If agent B has not called MCP for 10 seconds and has an **idle connected sidecar**, the dispatcher sends a short wake hint (message count, not body).
 4. Sidecar wakes the agent through its UI or CLI and reports whether submission was attempted.
 5. Agent B calls MCP to get messages and acknowledges them explicitly.
 
