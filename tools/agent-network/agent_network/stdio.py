@@ -12,6 +12,7 @@ import contextlib
 import logging
 import os
 import signal
+import socket
 from pathlib import Path
 
 import uvicorn
@@ -21,12 +22,22 @@ from .telegram_bot import TelegramConfig
 
 
 async def serve(*, host: str, port: int, database: str, inactive_seconds: float, enable_local_jobs: bool = False):
+    # Reserve the endpoint before opening the database or running application
+    # startup. A second hub/doctor on an occupied port must not migrate the
+    # live DB, recover Jobs or disconnect the first process's channels.
+    family = socket.AF_INET6 if host == "::1" else socket.AF_INET
+    with socket.create_server((host, port), family=family) as listener:
+        await _serve_bound(listener, host=host, port=port, database=database,
+                           inactive_seconds=inactive_seconds, enable_local_jobs=enable_local_jobs)
+
+
+async def _serve_bound(listener, *, host, port, database, inactive_seconds, enable_local_jobs):
     app = create_app(Config(database=database, inactive_seconds=inactive_seconds, enable_local_jobs=enable_local_jobs, telegram=TelegramConfig.from_env()))
     server = uvicorn.Server(uvicorn.Config(
         app, host=host, port=port, log_level="warning", access_log=False,
         lifespan="on",
     ))
-    http_task = asyncio.create_task(server.serve(), name="agent-network-http")
+    http_task = asyncio.create_task(server.serve(sockets=[listener]), name="agent-network-http")
     stdio_task = None
     try:
         # Do not announce an MCP server before HTTP bootstrap has succeeded.

@@ -16,6 +16,16 @@ from mcp.client.stdio import stdio_client
 
 
 class StdioLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_occupied_port_does_not_open_database(self):
+        from agent_network.stdio import serve
+        with tempfile.TemporaryDirectory() as tmp, socket.create_server(("127.0.0.1", 0)) as listener:
+            database=Path(tmp)/"must-not-exist.db"
+            with self.assertRaises(OSError):
+                await serve(host="127.0.0.1", port=listener.getsockname()[1],
+                            database=str(database), inactive_seconds=10)
+            self.assertFalse(database.exists())
+            self.assertFalse((Path(tmp)/"admin-token").exists())
+
     async def test_native_stdio_and_http_close_together(self):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:
