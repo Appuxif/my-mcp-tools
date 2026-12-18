@@ -116,6 +116,42 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.attempt())
         self.session.rpc.request.assert_awaited_once()
 
+    async def test_rejection_without_compact_lifecycle_rearms_on_real_work(self):
+        self.usage()
+        self.now += 1800
+        self.session.rpc.request.side_effect = CodexRPCError("rejected")
+        self.assertFalse(await self.attempt())
+        self.session.rpc.request.side_effect = None
+        self.event("turn/started", turn={"id":"ordinary"})
+        self.event("item/completed", item={"type":"userMessage"}, turnId="ordinary")
+        self.usage(70, tid="ordinary")
+        self.session.set_state("idle")
+        self.now += 1800
+        self.assertTrue(await self.attempt())
+
+    async def test_mixed_turn_can_report_fresh_usage_after_native_compact(self):
+        self.event("turn/started",turn={"id":"mixed"})
+        self.usage(90, tid="mixed")
+        self.event("item/started",item={"type":"contextCompaction"},turnId="mixed")
+        self.event("item/completed",item={"type":"contextCompaction"},turnId="mixed")
+        self.usage(70, tid="mixed")  # standalone compact telemetry is not enough
+        self.assertIsNone(self.session.idle_compact.usage)
+        self.event("item/started",item={"type":"reasoning"},turnId="mixed")
+        self.usage(80, tid="mixed")
+        self.session.set_state("idle")
+        self.now += 1800
+        self.assertTrue(await self.attempt())
+
+    async def test_late_token_event_from_consumed_or_other_turn_is_ignored(self):
+        self.usage()
+        self.now += 1800
+        self.assertTrue(await self.attempt())
+        self.event("turn/started",turn={"id":"ordinary"})
+        self.event("item/started",item={"type":"agentMessage"},turnId="ordinary")
+        self.usage(40,tid="ordinary")
+        self.usage(99,tid="t1")
+        self.assertEqual(self.session.idle_compact.usage,("ordinary",40,100))
+
     async def test_root_change_discards_previous_usage(self):
         self.usage()
         self.now += 1800
