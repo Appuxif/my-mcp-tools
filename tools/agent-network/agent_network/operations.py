@@ -164,12 +164,15 @@ def build_operations(store, broker):
 
     @registry.add
     def update_task(agent_id: str, token: AgentCredential, task: str, status: str,
-                    rename_current: bool = False) -> dict:
+                    rename_current: bool = False, parent_id: str | None = None,
+                    task_id: str | None = None, description: str | None = None) -> dict:
         """Set task/status. Unfinished TODOs block done and task replacement.
         Use rename_current=True to rename the same unfinished task. Returns task_id;
         completed/archived records persist. A terminal report can rename the
-        current unfinished task when all required TODOs are complete."""
-        return store.update_task(agent_id, token, task, status, rename_current)
+        current unfinished task when all required TODOs are complete.
+        Use parent_id to create a nested subtask, or task_id to update an existing
+        subtask; root remains current. Optional description (max 4000)."""
+        return store.update_task(agent_id, token, task, status, rename_current, parent_id, task_id, description)
 
     @registry.add
     def list_tasks(agent_id: str, token: AgentCredential, before: int | None = None,
@@ -194,26 +197,33 @@ def build_operations(store, broker):
         return store.get_task_history(agent_id,token,task_id,before,after,limit)
 
     @registry.add
-    def add_todo(agent_id: str, token: AgentCredential, items: list[dict[str,str]]) -> dict:
-        """Add 1–32 checklist items to your current task: title, optional description.
-        Maximum 64 items. Inspect list_todos before retrying an ambiguous add."""
-        return store.add_todo(agent_id,token,items)
+    def add_todo(agent_id: str, token: AgentCredential, items: list[dict[str,str]],
+                 task_id: str | None = None) -> dict:
+        """Add 1–32 checklist items: title, optional description and parent_id (TODO ID).
+        Optional task_id targets a subtask; otherwise parent or current root.
+        Maximum 64 items per active tree. Inspect list_todos before retrying."""
+        return store.add_todo(agent_id,token,items,task_id)
 
     @registry.add
     def list_todos(agent_id: str, token: AgentCredential) -> dict:
-        """Read your current task's ordered TODOs and progress; no peer access."""
+        """Read current task tree, TODOs, progress and next_work (first unblocked step).
+        Once nested work is complete, next_work may be the root (root=true);
+        finalize via update_task without task_id after goal verification."""
         return store.list_todos(agent_id,token)
 
     @registry.add
     def update_todo(agent_id: str, token: AgentCredential, todo_id: str,
-                    title: str | None = None, description: str | None = None) -> dict:
-        """Edit one checklist item. Omitted fields remain unchanged."""
-        return store.update_todo(agent_id,token,todo_id,title,description)
+                    title: str | None = None, description: str | None = None,
+                    status: str | None = None, block_reason: str | None = None) -> dict:
+        """Edit TODO. Status: pending, in_progress, blocked (requires block_reason),
+        done. Reopen with pending. Omitted fields remain unchanged."""
+        return store.update_todo(agent_id,token,todo_id,title,description,status,block_reason)
 
     @registry.add
     def complete_todo(agent_id: str, token: AgentCredential, todo_id: str,
                       done: bool = True) -> dict:
-        """Set TODO completion idempotently; done=false reopens an item in an open task."""
+        """Set completion idempotently; done=false reopens a completed item in an open
+        task. Already unfinished items keep their status; use update_todo to unblock."""
         return store.complete_todo(agent_id,token,todo_id,done)
 
     @registry.add

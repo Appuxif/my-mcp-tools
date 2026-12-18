@@ -114,7 +114,7 @@ async function refresh(){
     $('chat-owner').textContent=own?'Переписки '+own.name+' · 24 ч':'Открой привязанный ChatGPT-чат';
     $('jobs-owner').textContent=own?'Jobs и TODO · '+own.name:'Открой привязанный ChatGPT-чат';
     AgentNetworkStatus.renderActiveJobs($('jobs-list'),own?.status?.jobs,own?.status?.serverNow??Date.now()/1000,document);
-    AgentNetworkStatus.renderTodos($('todo-list'),own?.status?.todos,document);
+    AgentNetworkStatus.renderTodos($('todo-list'),own?.status?.todos,document,own?.status?.workTree);
     selectOptions($('history-agent'),[['','Выбери агента'],...items.map(a=>[a.agentId,a.name])],$('history-agent').value);
     $('history-agent').disabled=!data.historyAvailable;
     renderAgents();

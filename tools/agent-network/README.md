@@ -684,8 +684,8 @@ messages; restore the pre-upgrade backup if rollback is necessary.
 ## Current-task TODO checklist
 
 Five owner-only tools (native MCP and generic CLI): add_todo (batch
-of 1–32 title/description objects), list_todos, update_todo,
-complete_todo (done=true or false), remove_todo. Maximum 64 per task,
+of 1–32 title/description/optional parent_id objects), list_todos, update_todo,
+complete_todo (done=true or false), remove_todo. Maximum 64 per active tree,
 200-character title and 1000-character description. Entries persist in
 SQLite under the existing agent identity and a permanent task ID. No
 deadline, priority or scheduling mechanism. Unfinished items prevent
@@ -696,6 +696,32 @@ A later reopen of a completed task starts a new task ID and checklist.
 Reporting a terminal status for currently nonterminal work preserves
 its ID, even with a changed final title. A blank terminal report records
 the outcome and clears the current task. Failed work can resume in place.
+Nested work uses the existing tools (no additional workflow engine):
+- update_task(task, status, parent_id=<task ID>, description=...) creates
+  a subtask without replacing the root. update_task(task, status,
+  task_id=<subtask ID>) updates it. Optional description is at most 4000
+  characters. Up to 64 active tasks including the root; nesting depth 8.
+- add_todo(items, task_id=<task ID>) targets a subtask or root. An item's
+  optional parent_id points to another TODO in the same task; omit task_id
+  to infer it from the parent. TODO nesting depth is 8.
+- update_todo(todo_id, status=blocked, block_reason=...) blocks the item
+  and its descendants; status=pending unblocks, in_progress tracks work.
+  Status=done and complete_todo are equivalent. A legacy complete_todo(done=false)
+  reopens completed items only; use status=pending to unblock. A parent cannot be
+  completed before its children, and a completed ancestor must be
+  reopened first. Remove leaf TODOs only.
+- list_todos returns the active tasks, all TODO items, ordered work_tree
+  and next_work: first actionable TODO or subtask, or null. Completed,
+  failed/blocked task branches and blocked TODO branches are skipped.
+  Tasks and TODOs at the same level are ordered by creation time. A subtask
+  can itself be actionable after its children complete. For nested work the
+  root becomes the final verification item (root=true) once all descendants
+  are done. Flat root-only empty/completed checklists retain legacy behavior
+  and never trigger a reminder.
+- The root cannot complete or be replaced with unfinished descendants.
+  Every task retains its own events and checklist; archiving the root
+  archives its subtree. Old clients may omit all new parameters.
+
 The prior unfinished-TODO guards are retained. Task state, checklist
 mutations and corresponding events commit atomically under the Store lock.
 
@@ -704,10 +730,19 @@ details/progress; the token-scoped HUD and popup show only the bound
 agent's list. Text and reference URLs are displayed as plain text.
 
 Automatic reminders are **Chrome adapter responsibility**. On the
-existing ~20-second idle heartbeat the active owner fetches its own HUD
-metadata. An unfinished checklist with five minutes of observed idle
-can trigger a local guarded wake, with at least five minutes between
-attempts. No server-side reminder rows, messages or wake hints.
+independent 5-second TODO check the active owner fetches its own HUD
+metadata while idle. An unfinished checklist with 20 seconds of observed idle
+can trigger a local guarded wake for the first actionable work item, with
+at least 20 seconds between attempts. The normal 20-second WebSocket heartbeat
+and inbox retry timing are unchanged. The prompt contains its title and
+description as data and an explicit call to execute the next step, update
+status, decompose if necessary, or mark blocked and switch to another item.
+The popup checkbox can disable these reminders without disabling ordinary
+inbox PUSH. Existing bindings default to enabled. Three submitted reminders
+without a tree/status change pause reminders for the current connection;
+an observed tree/status change, manual toggle or reconnection resets the
+limit. The popup shows when this limit is reached. No server-side reminder
+rows, messages or wake hints.
 Pending inbox work, running Jobs, blocked/failed tasks, busy/draft/unknown
 UI, deferred queues, changed task/MCP activity and stale observations
 suppress/reset the timer. Navigation/reload/reconnect discard observations.
@@ -737,7 +772,12 @@ Agent Network skill describes recovery from these records after migration,
 including when no compact summary exists. History is not a transcript
 of the original conversation and records self-reported work progress.
 
-The transactional startup migration task_history_v1 creates agent_tasks
+The additive nested_work_v1 migration adds parent links, task descriptions
+and TODO status/blocker fields. Existing records remain root/flat; completion
+timestamps retain their meaning. Storage guards enforce immutable parent
+links and same-owner/same-task parentage, also on already upgraded databases.
+The transactional startup migration
+task_history_v1 creates agent_tasks
 and agent_task_events and replaces the checklist table with a task/owner
 foreign key. It imports the surviving legacy task and TODOs, preserving
 their contents and TODO timestamps; original task creation/completion
@@ -935,7 +975,7 @@ no files, native Telegram group chats, Telegram-side history database or new tea
 
 ## ChatGPT extension
 
-Version **0.10.5** recovers orphaned generation observations after sustained positive idle-composer evidence, resets old network state on same-URL reloads, and exposes the stale-network PUSH blocker in the HUD. Version **0.10.4** retries unacknowledged counter observations when unchanged tail metadata remains available. Version **0.10.3** restores ChatGPT message counting for the new conversation selection-target transcript while retaining the legacy rail layout. It also prevents a definitively rejected, still-owned regular PUSH draft from blocking subsequent wake attempts, while preserving ambiguous or user-owned drafts. Version **0.10.2** remembers explicitly opened HUDs, closes the HUD completely with ×, and shows active Job badges and an Overview job card. Version **0.10.1** synchronizes the global extension theme across all surfaces. Version **0.10.0** adds UI/UX V2: overview-first popup, tabbed configurable HUD, native Chrome Side Panel, event-driven metadata refresh, toolbar badge and keyboard commands. Version **0.9.12** adds operator-confirmed bidirectional ChatGPT/Codex runtime migration. Version **0.9.11** keeps the floating HUD within the viewport, with a scrollable body and always-visible header/footer controls. Version **0.9.10** adds current-task TODO lists and local idle reminders. Version **0.9.9** shows group conversations, member counts and group delivery activity in the HUD. Version **0.9.8.1** replaces the native agent-name datalist with a visible scrollable picker, shows the catalog count and preserves selection of stopped agents for migration. Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
+Version **0.10.6** adds nested work, blocked TODOs and focused autonomous reminders. Version **0.10.5** recovers orphaned generation observations after sustained positive idle-composer evidence, resets old network state on same-URL reloads, and exposes the stale-network PUSH blocker in the HUD. Version **0.10.4** retries unacknowledged counter observations when unchanged tail metadata remains available. Version **0.10.3** restores ChatGPT message counting for the new conversation selection-target transcript while retaining the legacy rail layout. It also prevents a definitively rejected, still-owned regular PUSH draft from blocking subsequent wake attempts, while preserving ambiguous or user-owned drafts. Version **0.10.2** remembers explicitly opened HUDs, closes the HUD completely with ×, and shows active Job badges and an Overview job card. Version **0.10.1** synchronizes the global extension theme across all surfaces. Version **0.10.0** adds UI/UX V2: overview-first popup, tabbed configurable HUD, native Chrome Side Panel, event-driven metadata refresh, toolbar badge and keyboard commands. Version **0.9.12** adds operator-confirmed bidirectional ChatGPT/Codex runtime migration. Version **0.9.11** keeps the floating HUD within the viewport, with a scrollable body and always-visible header/footer controls. Version **0.9.10** adds current-task TODO lists and local idle reminders. Version **0.9.9** shows group conversations, member counts and group delivery activity in the HUD. Version **0.9.8.1** replaces the native agent-name datalist with a visible scrollable picker, shows the catalog count and preserves selection of stopped agents for migration. Version **0.9.8** retries a stuck, extension-owned PUSH draft when the send control becomes available, and checks for actual submission instead of assuming a click succeeded. Version **0.9.7** displays sequential Job chain progress and recent terminal chains with individual step status indicators. Version **0.9.6** supports the current virtualized ChatGPT transcript, using accepted prompt IDs and assistant response IDs; older chat layouts remain supported. Version **0.9.5** adds local per-conversation ChatGPT message counters in the HUD and popup, distinct from Agent Network inbox statistics. Version **0.9.4** automatically stops the bound agent when a visible conversation-length alert or an HTTP 413 on a ChatGPT completion POST is observed. The stopped binding and reason survive extension restarts; migrate the existing identity to a new chat to continue. Explicit Start is allowed after the alert disappears (a 413 is a conservative stop signal, not access to the response JSON). Pending Agent Network messages and schedules are preserved. Version **0.9.3** adds local CLI fallback guidance to identity and wake prompts. Version **0.9.2** shows only active jobs in separate cards in the popup and HUD. Version **0.9.1** adds job launch time, elapsed duration, configured timeout and nominal deadline to the Jobs views. Version **0.9.0** adds copying agent instructions to the clipboard, per-tab deferred message queues, and local command Job status in the popup and HUD.
 
 ### UI/UX V2 — popup, floating HUD and Workspace
 

@@ -29,14 +29,14 @@ availability, never to bypass a denied operation or safety decision.
 | `get_conversation_history` | `agent_id`, `token`, `conversation_id`; optional `before` or `after` (integer sequence), `limit=30` (1–50) | Ordered retained history, own ACK / outgoing aggregate delivery status, `has_more`, `next_cursor`. |
 | `send_conversation_message` | `agent_id`, `token`, `conversation_id`, `text`; optional `task_id`, `client_message_id` | One shared `message_id`, room ID, sequence, duplicate flag; independent deliveries. |
 
-| `update_task` | `agent_id`, `token`, `task`, `status`; optional `rename_current=false` | Updated agent entry with nullable task_id. Unfinished TODOs guard completion/replacement. Explicit rename and terminal reports preserve task identity. |
-| `add_todo` | `agent_id`, `token`, `items` (array of title and optional description objects) | Adds 1–32 items, max 64 in current task. Returns items with todo_id, title, description, created_at, completed_at, done. |
-| `list_todos` | `agent_id`, `token` | Owner-only task, task_status, nullable task_id, ordered items, total, done. |
-| `update_todo` | `agent_id`, `token`, `todo_id`; optional title, description | Edited item. |
-| `complete_todo` | `agent_id`, `token`, `todo_id`; optional done=true | Updated item; idempotent completion/reopen. Reopening requires an open task. |
-| `remove_todo` | `agent_id`, `token`, `todo_id` | Removes obsolete item from checklist; records its prior contents in task events. Returns todo_id and removed=true. |
+| `update_task` | `agent_id`, `token`, `task`, `status`; optional `rename_current=false`, `parent_id`, `task_id`, `description` | Updated root agent entry or subtask record. parent_id creates a subtask; task_id updates one. Unfinished TODOs guard completion/replacement. Explicit rename and terminal reports preserve task identity. |
+| `add_todo` | `agent_id`, `token`, `items` (array of title, optional description and parent_id objects), optional `task_id` | Adds 1–32 items, max 64 across active tree. Returns items with todo_id, title, description, created_at, completed_at, done, status, block_reason, parent_id, task_id. |
+| `list_todos` | `agent_id`, `token` | Owner-only task, task_status, nullable task_id, ordered items, total, done, tasks, work_tree, next_work. |
+| `update_todo` | `agent_id`, `token`, `todo_id`; optional title, description, status, block_reason | Edited item; blocked requires reason; complete only after all children. |
+| `complete_todo` | `agent_id`, `token`, `todo_id`; optional done=true | Updated item; idempotent completion/reopen. Reopening requires an open task; already unfinished items retain their status. |
+| `remove_todo` | `agent_id`, `token`, `todo_id` | Removes obsolete leaf item from checklist; records its prior contents in task events. Returns todo_id and removed=true. |
 | `list_tasks` | owner credentials; optional before, limit=20 | Newest-created owned tasks; current_task_id and paginated items. |
-| `get_task` | owner credentials; optional task_id="" | Current or archived task and its retained TODOs (up to 64). |
+| `get_task` | owner credentials; optional task_id="" | Current or archived task and its retained TODOs and direct subtasks. |
 | `get_task_history` | owner credentials, task_id; optional before, after, limit=30 | Chronological events in the selected page, including removed TODO snapshots. |
 | `heartbeat` | `agent_id`, `token` | `{"ok": true}`; updates MCP activity, not actual process or UI state. |
 | `save_context` | `agent_id`, `token`, `context` | Overwrites the caller's persistent compact summary (max 128 KiB UTF-8). `saved`, `updated_at`, `bytes`. Only on **explicit user request**. |

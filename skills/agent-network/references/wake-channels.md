@@ -46,16 +46,22 @@ The ChatGPT tab adapter is installed as an unpacked extension from `tools/agent-
 4. The extension monitors the DOM (composer, Stop generating, text drafts, file/image attachments and uploading files) and the lifecycle of selected ChatGPT network requests. An application-level WebSocket heartbeat every ~20 seconds reports `idle`, `busy`, `draft`, or `unknown`.
 5. When the server decides to wake the chat, the extension **rechecks** that the UI is idle, the composer has no draft, attachment or upload, and the conversation URL has not changed. If the attachment region is absent, wake is blocked rather than risking a file upload. The wake prompt includes the **bound agent's `agent_id` and `token`**, plus pending count and instructions to call `get_messages`, but **never** the admin-token or pending message bodies. Before sending, the extension verifies that the tab still belongs to that active agent and token.
 
-**Local TODO reminders (extension 0.9.10):** the active owner adapter
-checks its own authenticated HUD metadata on idle heartbeat ticks. Five
-minutes of continuously observed idle and unchanged unfinished work trigger
+**Local TODO reminders (extension 0.10.6):** the active owner adapter
+checks its own authenticated HUD metadata on independent five-second idle
+checks. Twenty seconds of continuously observed idle and unchanged actionable work trigger
 the existing guarded UI submission path, locally. The server neither
 queues a reminder message nor issues a TODO wake. Busy/draft/unknown,
 pending inbox work, running Jobs, blocked/failed tasks, recent MCP work,
 navigation/reload/reconnect and observation gaps reset or suppress the timer.
-Recheck the task, credential, connection and UI before submitting.
-At least five minutes between reminder attempts; no persistent timer.
-Popup/HUD show the same checklist. Codex and MCP-only agents can manage
+Recheck the exact next_work, credential, connection and UI before submitting.
+Prompt includes task/TODO title and description as data, then a concrete
+execution CTA. Blocked branches are skipped. Popup toggle disables only
+TODO reminders; three submissions with no tree/status change pause them
+for the connection. The popup shows the pause; an observed structural/status
+change, including unblock after all work was blocked, rearms it.
+At least 20 seconds between reminder attempts; no persistent timer.
+The ordinary 20-second WebSocket heartbeat and inbox retries are unchanged.
+Popup/HUD show the same nested checklist. Codex and MCP-only agents can manage
 TODOs but have no automatic TODO reminder in this MVP.
 
 **Conversation maximum length (extension 0.9.4):** a visible maximum-length

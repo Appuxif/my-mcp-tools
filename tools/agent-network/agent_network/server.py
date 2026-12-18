@@ -422,6 +422,10 @@ def create_app(config: Config | None = None) -> FastAPI:
             "to store a compact summary. Use read_context on user request or after "
             "the user migrates this agent to a new chat; do not poll these tools. "
             "Agent identities and summaries persist until manual deletion. "
+            "For authorized multi-step work, record the root with update_task and "
+            "focused TODOs or nested subtasks; use list_todos.next_work to resume. "
+            "Verify work before marking it done. Record blockers on the item "
+            "and switch to other actionable work rather than polling. "
             "Do not continuously poll while idle; optional local wake adapters "
             "can signal inactive clients."
         ),

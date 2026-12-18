@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
+import sqlite3
 import unittest
 
 from agent_network.store import Store
@@ -104,6 +105,145 @@ class TodoTests(unittest.TestCase):
             results=list(pool.map(add,range(4)))
         self.assertEqual(sum(x is not None for x in results),2)
         self.assertEqual(self.store.list_todos(*self.a)["total"],64)
+
+    def test_nested_todo_blocking_completion_and_owner(self):
+        self.start()
+        parent,other=self.add({"title":"Implement"},{"title":"Review"})
+        pid,oid=parent["todo_id"],other["todo_id"]
+        child,sibling=self.add({"title":"Investigate","parent_id":pid},
+                               {"title":"Test","parent_id":pid})
+        cid,sid=child["todo_id"],sibling["todo_id"]
+        self.assertEqual(self.store.list_todos(*self.a)["next_work"]["todo_id"],cid)
+        with self.assertRaisesRegex(ValueError,"unfinished children"):
+            self.store.complete_todo(*self.a,pid)
+        with self.assertRaises(ValueError):
+            self.store.remove_todo(*self.a,pid)
+        with self.assertRaises(ValueError):
+            self.store.update_todo(*self.a,cid,status="blocked")
+        self.store.update_todo(*self.a,cid,status="blocked",block_reason="Await review")
+        view=self.store.list_todos(*self.a)
+        self.assertEqual(view["next_work"]["todo_id"],sid)
+        self.assertEqual(view["work_tree"][1]["depth"],1)
+        self.store.update_todo(*self.a,pid,status="blocked",block_reason="Dependency")
+        self.assertEqual(self.store.list_todos(*self.a)["next_work"]["todo_id"],oid)
+        self.store.update_todo(*self.a,pid,status="pending")
+        self.store.complete_todo(*self.a,sid)
+        self.store.update_todo(*self.a,cid,status="pending")
+        self.store.complete_todo(*self.a,cid)
+        self.assertEqual(self.store.list_todos(*self.a)["next_work"]["todo_id"],pid)
+        self.store.complete_todo(*self.a,pid)
+        with self.assertRaises(ValueError):
+            self.store.complete_todo(*self.a,cid,False)
+        with self.assertRaises(ValueError):
+            self.add({"title":"Late","parent_id":pid})
+        self.store.update_task(*self.b,"Foreign","working")
+        with self.assertRaises(ValueError):
+            self.store.add_todo(*self.b,[{"title":"No","parent_id":pid}])
+        self.store.complete_todo(*self.a,oid)
+        final=self.store.list_todos(*self.a)["next_work"]
+        self.assertTrue(final["root"])
+        self.assertEqual(final["kind"],"task")
+        self.store.update_task(*self.a,"Implement","done")
+        self.assertIsNone(self.store.list_todos(*self.a)["next_work"])
+        self.assertEqual(self.store.list_todos(*self.a)["done"],4)
+
+    def test_nested_tasks_with_todos_and_persistence(self):
+        root=self.store.update_task(*self.a,"Root","working",description="Goal")["task_id"]
+        child=self.store.update_task(*self.a,"Analysis","working",parent_id=root,
+                                     description="Find cause")["task_id"]
+        grand=self.store.update_task(*self.a,"Reproduce","working",parent_id=child)["task_id"]
+        independent=self.store.update_task(*self.a,"Review","working",parent_id=root)["task_id"]
+        todo=self.store.add_todo(*self.a,[{"title":"Run tests"}],task_id=grand)["items"][0]
+        self.assertEqual(self.store.list_tasks(*self.a)["current_task_id"],root)
+        self.assertEqual(self.store.get_task(*self.a,child)["parent_id"],root)
+        self.assertEqual(self.store.list_todos(*self.a)["next_work"]["todo_id"],todo["todo_id"])
+        with self.assertRaises(ValueError):
+            self.store.update_task(*self.a,"Analysis","done",task_id=child)
+        with self.assertRaises(ValueError):
+            self.store.update_task(*self.a,"Root","done")
+        with self.assertRaises(ValueError):
+            self.store.update_task(*self.b,"Foreign","working",parent_id=root)
+        self.store.update_task(*self.a,"Analysis","blocked",task_id=child)
+        self.assertEqual(self.store.list_todos(*self.a)["next_work"]["task_id"],independent)
+        self.store.update_task(*self.a,"Review","done",task_id=independent)
+        self.assertIsNone(self.store.list_todos(*self.a)["next_work"])
+        self.store.update_task(*self.a,"Analysis","working",task_id=child)
+        self.store.complete_todo(*self.a,todo["todo_id"])
+        self.assertEqual(self.store.list_todos(*self.a)["next_work"]["task_id"],grand)
+        self.store.update_task(*self.a,"Reproduce","done",task_id=grand)
+        self.store.update_task(*self.a,"Analysis","done",task_id=child)
+        final=self.store.list_todos(*self.a)["next_work"]
+        self.assertTrue(final["root"])
+        self.assertEqual(final["task_id"],root)
+        with self.assertRaises(ValueError):
+            self.store.update_task(*self.a,"Reproduce","working",task_id=grand)
+        self.store.update_task(*self.a,"Root","done")
+        self.store.close()
+        self.store=Store(self.path)
+        self.assertEqual(self.store.get_task(*self.a,child)["description"],"Find cause")
+        self.assertEqual(self.store.list_todos(*self.a)["done"],1)
+        self.store.update_task(*self.a,"Next","working")
+        self.assertEqual(self.store.list_todos(*self.a)["tasks"][0]["task"],"Next")
+        self.assertIsNotNone(self.store.get_task(*self.a,grand)["archived_at"])
+        with self.assertRaises(ValueError):
+            self.store.update_task(*self.a,"Analysis","working",task_id=child)
+        self.store.delete_agent(self.a[0])
+        self.assertEqual(list(self.store.db.execute("PRAGMA foreign_key_check")),[])
+
+    def test_mixed_sibling_creation_order_and_flat_legacy_completion(self):
+        root=self.store.update_task(*self.a,"Root","working")["task_id"]
+        child=self.store.update_task(*self.a,"Analysis","working",parent_id=root)["task_id"]
+        todo=self.add({"title":"Review"})[0]["todo_id"]
+        self.assertEqual(self.store.list_todos(*self.a)["next_work"]["task_id"],child)
+        self.store.update_task(*self.a,"Analysis","done",task_id=child)
+        self.assertEqual(self.store.list_todos(*self.a)["next_work"]["todo_id"],todo)
+        self.store.complete_todo(*self.a,todo)
+        self.assertTrue(self.store.list_todos(*self.a)["next_work"]["root"])
+        self.store.update_task(*self.a,"Root","done")
+        self.store.update_task(*self.a,"Flat","working")
+        flat=self.add({"title":"One"})[0]["todo_id"]
+        self.store.complete_todo(*self.a,flat)
+        self.assertIsNone(self.store.list_todos(*self.a)["next_work"])
+
+    def test_legacy_not_done_report_keeps_blocker_and_in_progress(self):
+        self.start()
+        item=self.add({"title":"Wait"})[0]["todo_id"]
+        self.store.update_todo(*self.a,item,status="blocked",block_reason="Review")
+        unchanged=self.store.complete_todo(*self.a,item,False)
+        self.assertEqual((unchanged["status"],unchanged["block_reason"]),("blocked","Review"))
+        self.assertIsNone(self.store.list_todos(*self.a)["next_work"])
+        self.store.update_todo(*self.a,item,status="in_progress")
+        self.assertEqual(self.store.complete_todo(*self.a,item,False)["status"],"in_progress")
+
+    def test_parent_integrity_guards_also_install_on_existing_database(self):
+        a=self.store.update_task(*self.a,"Private","working")["task_id"]
+        b=self.store.update_task(*self.b,"Peer","working")["task_id"]
+        one=self.add({"title":"Parent"})[0]["todo_id"]
+        two=self.store.add_todo(*self.b,[{"title":"Peer todo"}])["items"][0]["todo_id"]
+        child=self.store.update_task(*self.a,"Nested","working",parent_id=a)["task_id"]
+        # Simulate a database already upgraded by the original MVP.
+        with self.store.db:
+            for table in ("agent_tasks","agent_todos"):
+                for suffix in ("parent_insert","parent_update"):
+                    self.store.db.execute(f"DROP TRIGGER {table}_{suffix}")
+        self.store.close()
+        self.store=Store(self.path)
+        with self.assertRaises(sqlite3.IntegrityError), self.store.db:
+            self.store.db.execute("INSERT INTO agent_tasks(seq,task_id,agent_id,task,task_status,updated_at,parent_id) "
+                                  "VALUES(99,'cross',?,'Cross','working',0,?)",(self.b[0],a))
+        with self.assertRaises(sqlite3.IntegrityError), self.store.db:
+            self.store.db.execute("INSERT INTO agent_todos(todo_id,agent_id,task_id,title,created_at,parent_id) "
+                                  "VALUES('cross',?,?,'Cross',0,?)",(self.b[0],b,one))
+        with self.assertRaises(sqlite3.IntegrityError), self.store.db:
+            self.store.db.execute("INSERT INTO agent_todos(todo_id,agent_id,task_id,title,created_at,parent_id) "
+                                  "VALUES('cross',?,?,'Cross',0,?)",(self.a[0],child,one))
+        with self.assertRaises(sqlite3.IntegrityError), self.store.db:
+            self.store.db.execute("UPDATE agent_tasks SET parent_id=? WHERE task_id=?",(child,a))
+        with self.assertRaises(sqlite3.IntegrityError), self.store.db:
+            self.store.db.execute("UPDATE agent_todos SET parent_id=? WHERE todo_id=?",(two,one))
+        self.assertEqual(self.store.get_task(*self.a,a)["subtasks"][0]["task_id"],child)
+        self.store.delete_agent(self.a[0])
+        self.assertEqual(list(self.store.db.execute("PRAGMA foreign_key_check")),[])
 
     def test_concurrent_close_and_add_cannot_leave_done_with_pending(self):
         self.start()

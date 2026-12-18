@@ -342,6 +342,7 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
         self._init_conversations()
         self._init_todos()
         self._init_tasks()
+        self._init_nested_work()
         self._init_quota_recovery()
         init_ui_revisions(self)
         # Enable incremental compaction on new and existing file-backed DBs.
@@ -558,6 +559,7 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
                 agent["pending_messages"] = pending.get(agent["agent_id"], 0)
                 agent["job_counts"] = job_counts.get(agent["agent_id"], {"total": 0, "running": 0})
                 agent["todos"] = todo_lists.get(agent["agent_id"], [])
+                agent.update(self._work_view(agent["agent_id"], agent["todos"]))
 
             channels = [dict(r) for r in self.db.execute(
                 "SELECT c.channel_id, c.agent_id, a.name AS agent_name, c.kind,"
@@ -610,6 +612,7 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
             result = self._public(own, present=agent_id in (present_ids or set()))
             result["jobs"] = self.jobs_for_owner(agent_id)
             result["todos"] = self._todo_items(agent_id)
+            result.update(self._work_view(agent_id, result["todos"]))
             result["pending_messages"] = self.db.execute(
                  "SELECT count(*) FROM eligible_deliveries WHERE recipient_id=? "
                 "AND status='pending' AND created_at>?",
@@ -2191,16 +2194,22 @@ class Store(JobsMixin, ConversationsMixin, TodosMixin, TasksMixin, RuntimeMigrat
                     "updated_at": row["updated_at"]}
 
     def update_task(self, agent_id: str, token: AgentCredential, task: str, status: str,
-                    rename_current: bool = False) -> dict:
+                    rename_current: bool = False, parent_id: str | None = None,
+                    task_id: str | None = None, description: str | None = None) -> dict:
         with self.lock:
             self.touch_mcp(agent_id, token)
             if (not isinstance(task,str) or len(task)>1000
                     or status not in ("idle","working","blocked","done","failed")
-                    or not isinstance(rename_current,bool)):
+                    or not isinstance(rename_current,bool)
+                    or (description is not None and (not isinstance(description,str) or len(description)>4000))):
                 raise ValueError("Invalid task or status")
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
-                self._transition_task(agent_id,task,status,rename_current)
+                if parent_id is not None or task_id is not None:
+                    if rename_current or not all(isinstance(i,str) and i for i in (parent_id,task_id) if i is not None):
+                        raise ValueError("Invalid subtask identifier or rename_current")
+                    return self._subtask_update(agent_id,task,status,parent_id,task_id,description)
+                self._transition_task(agent_id,task,status,rename_current,description)
                 self.db.execute(
                     "UPDATE agents SET current_task=?,task_status=?,updated_at=? WHERE agent_id=?",
                     (task,status,now(),agent_id))

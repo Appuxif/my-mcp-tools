@@ -3,7 +3,7 @@ name: agent-network
 description: "Coordinate ChatGPT, Codex CLI and other agents through native agent-network MCP tools or the configured local CLI fallback: credential-scoped communication, team-scoped messaging, task status, 48-hour Notes for structured handoffs, and user-directed saved context. Optional Chrome/Codex PUSH adapters, admin-managed teams and Dashboard context viewer. Use when collaborating across agents, reviewing changes, restoring migrated context, debugging delivery or waking idle agents."
 compatibility: agent-network MCP accessible directly or through My MCP Tools; optional ChatGPT Chrome extension or managed Codex App Server.
 metadata:
-  version: "1.8.23"
+  version: "1.8.24"
 ---
 
 # Agent Network — inter-agent coordination
@@ -210,15 +210,31 @@ or a substitute for detailed requirements. Use a title and optional short
 description (e.g. a file path or a reference URL), not credentials.
 
 - `add_todo(items=[{"title":"...", "description":"..."}])`: add 1–32
-  items in order, up to 64 per current task. Title <=200 characters,
+  items in order, up to 64 per active task tree. Optional item parent_id
+  creates a child TODO; optional task_id targets a subtask (inferred from
+  parent if omitted). Title <=200 characters,
   description <=1000. After an ambiguous add, inspect the list before retry.
 - `list_todos`: read your own items and completion counts, including after
-  a restart or migration. Other agents cannot read or mutate your list.
-- `update_todo(todo_id, title?, description?)`: edit the item.
+  a restart or migration. Includes tasks, work_tree and next_work (null
+  if every remaining branch is blocked or complete). Other agents cannot
+  read or mutate your list.
+- `update_todo(todo_id, title?, description?, status?, block_reason?)`: edit
+  the item. Status pending, in_progress, blocked (requires reason), done.
+  Use pending to unblock or reopen; never reopen beneath a completed parent.
 - `complete_todo(todo_id, done=true)`: mark done only after verifying the
-  corresponding work. Use done=false to reopen an item in an open task.
+  corresponding work. Use done=false to reopen a completed item in an open
+  task; it does not unblock an already unfinished item.
 - `remove_todo(todo_id)`: remove an obsolete item, not as a shortcut to
-  reporting unfinished work as done.
+  reporting unfinished work as done. Remove children first.
+
+For larger work, create nested tasks with `update_task(task, status,
+parent_id=<task ID>, description=...)`. Update a subtask via its task_id
+(without parent_id), leaving the current root undisturbed. Use the root
+for the overall goal, child tasks for analysis, planning, focused changes,
+review and verification. Add nested TODOs only as needed. Maximum 64 active
+tasks including the root, 64 TODOs across the tree, depth 8 each. Complete
+parents only after all children and checks are complete. Blocked branches
+are skipped, not silently completed. Unblock when dependency is resolved.
 
 Update the checklist as you work. Unfinished TODOs prevent `update_task`
 from setting done or replacing the current task. Keep its task string
@@ -237,12 +253,22 @@ with the same title. Previous tasks are archived read-only, not deleted.
 No task or TODO history has a message TTL.
 
 On a local TODO reminder, check your inbox and then call `list_todos`
-using your existing identity. Continue only authorized outstanding work;
-do not duplicate completed actions. The active Chrome adapter may remind
-after five minutes of observed idle with outstanding TODOs; blocked/failed,
+using your existing identity. Confirm next_work is still actionable,
+determine the next concrete step and execute it, not just describe a plan.
+If blocked, record the reason on the TODO (or block the subtask) and switch
+to another actionable item. When the dependency resolves, explicitly reopen
+the blocked item. Mark the root done only after verifying the original goal. After finishing
+nested work, next_work may be the root itself (root=true); finalize it with
+update_task using its exact title and no task_id.
+Continue only authorized work. Do not duplicate completed actions.
+The active Chrome adapter checks every five seconds and may remind after 20 seconds of observed idle
+with actionable work; blocked/failed,
 running Jobs, pending inbox work, drafts, unknown/busy state, and queue
 activity suppress reminders. No server-generated reminder message exists.
-No separate scheduler is needed and Codex has no TODO reminders in this MVP.
+The popup can disable autonomous TODO reminders independently of inbox PUSH.
+Three submitted reminders without structural/status progress pause them for
+the connection. Observed status/tree changes rearm even after all work was
+blocked; the popup shows the pause and allows manual reset. No new scheduler; Codex has no TODO reminders in this MVP.
 
 ## Task history and migration recovery
 
@@ -259,7 +285,8 @@ creation is introduced.
   Use `next_before` for older pages (1–50 records). A null current ID
   means no named current task, not an empty history.
 - `get_task(task_id="")`: the current task when omitted, otherwise the
-  specified owned task, with its complete retained checklist (max 64).
+  specified owned task, with its retained checklist and direct subtasks.
+  Use list_todos for the entire current tree, including descendants.
   Historical tasks cannot be mutated by the existing TODO tools.
 - `get_task_history(task_id, before?, after?, limit=30)`: events with
   sequence, timestamp, kind and before/after values. Latest page by

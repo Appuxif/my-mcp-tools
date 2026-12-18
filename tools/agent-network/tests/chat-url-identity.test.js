@@ -23,7 +23,7 @@ function networkHarness({
   registrationDelay=0,transferCommitDelay=0,sendDelay=0,socketStartsOpen=true,noAdmin=false,
   rotatedToken=null,remoteAgentIds=null,remoteProfiles=[],registryFails=false,networkDown=false,
   runtimeMigrationLostResponse=false,remoteBindConflict=false,queueSupport=false,realTraffic=false,countSupport=false,initialTranscripts={},wakeResponses=null,
-  todoMeta=null, fakeTime=false, beforeTodoAuthorize=null,
+  todoMeta=null, fakeTime=false, beforeTodoAuthorize=null, beforeHud=null,
 }={}) {
   const data = {
     agentsByChat:initial || {},
@@ -379,6 +379,7 @@ function networkHarness({
     }
     if(url.endsWith('/api/v1/agents/hud')){
       hudRequests++;
+      await beforeHud?.();
       if(bindForeignDuringLegacyHud && hudRequests>=2)
         foreignLease={agent_id:'uuid-identity-1',
           token_id:'new-external-token-C',
@@ -408,7 +409,7 @@ function networkHarness({
     ...(queueSupport?{AgentNetworkMessageQueue:require('../extension/message-queue.js')}:{}),
     ...(countSupport?{AgentNetworkChatCounts:require('../extension/chat-counts.js')}:{}),
     Promise,setTimeout,importScripts(){},
-    setInterval(fn){const id=nextIntervalId++;intervals.set(id,fn);return id;},
+    setInterval(fn,ms){const id=nextIntervalId++;intervals.set(id,{fn,ms});return id;},
     clearInterval(id){intervals.delete(id);},
     AgentNetworkTraffic:realTraffic?{
       ...require('../extension/network-state.js'),
@@ -458,7 +459,8 @@ function networkHarness({
       listeners.updated(tabId,{url});await tick();
     },
     alarm:async()=>{listeners.alarm({name:'agent-network-resume'});await tick();},
-    ping:async()=>{for(const fn of intervals.values())fn();await tick();},
+    ping:async()=>{for(const {fn,ms} of intervals.values())if(ms===20000)fn();await tick();},
+    todoTick:async()=>{for(const {fn,ms} of intervals.values())if(ms===5000)fn();await tick();},
     advance:ms=>{clock+=ms;},
     holdNextProbe(){
       let entered,release;
@@ -3025,31 +3027,177 @@ async function todoHarness(overrides={}, options={}) {
   const h=networkHarness({urls:[PLAIN],todoMeta,fakeTime:true,realTraffic:true,
     wakeResponses:[],socketStartsOpen:false,...options});
   await h.start(10);h.sockets[0].open();await h.tick();
-  const advance=async(n=1)=>{for(let i=0;i<n;i++){h.advance(20000);await h.ping();}};
+  const advance=async(n=1)=>{for(let i=0;i<n;i++){h.advance(5000);await h.todoTick();}};
   const sends=()=>h.events.filter(e=>e.type==='agent:send'&&e.body.text.includes('[Agent Network TODO reminder]'));
   return {h,todoMeta,advance,sends};
 }
-test('local TODO wake requires five minutes of observed idle and never sends server wake_result',async()=>{
+test('local TODO wake requires 20 seconds of observed idle and never sends server wake_result',async()=>{
   const {h,advance,sends}=await todoHarness();
-  await advance(15);assert.equal(sends().length,0);
-  await advance(1);assert.equal(sends().length,1);
+  await advance(4);assert.equal(sends().length,0);
+  h.advance(4999);await h.todoTick();assert.equal(sends().length,0);
+  h.advance(1);await h.todoTick();assert.equal(sends().length,1);
   assert.match(sends()[0].body.text,/list_todos/);
   assert.equal(h.events.some(e=>e.payload?.type==='wake_result'),false);
-  await advance(15);assert.equal(sends().length,1);
+  await advance(4);assert.equal(sends().length,1);
   await advance(1);assert.equal(sends().length,2);
 });
+test('fast TODO checks leave heartbeat cadence independent and stop on disconnect',async()=>{
+  const {h,advance,sends}=await todoHarness();
+  const pings=()=>h.events.filter(e=>e.payload?.type==='ping');
+  await advance(3);
+  assert.equal(pings().length,0);
+  h.advance(5000);await Promise.all([h.todoTick(),h.ping()]);
+  assert.equal(pings().length,1);
+  assert.equal(sends().length,0);
+  await advance();assert.equal(sends().length,1);
+  assert.equal(pings().length,1);
+  h.sockets[0].fail();await h.tick();
+  const probes=()=>h.events.filter(e=>e.type==='agent:probe').length;
+  const before=probes();
+  await advance(10);await h.ping();
+  assert.equal(probes(),before);
+  assert.equal(sends().length,1);
+  assert.equal(pings().length,1);
+});
+test('overlapping TODO ticks cannot start another check while a DOM probe is pending',async()=>{
+  const {h,advance,sends}=await todoHarness();
+  await advance(3);
+  h.tabs.get(10).probeState='idle';
+  const gate=h.holdNextProbe();
+  h.advance(5000);await h.todoTick();await gate.started;
+  const probes=()=>h.events.filter(e=>e.type==='agent:probe').length;
+  const before=probes();
+  h.advance(5001);await h.todoTick();
+  assert.equal(probes(),before);
+  gate.release();await h.tick();
+  assert.equal(sends().length,0);
+  await advance(4);assert.equal(sends().length,0);
+  await advance();assert.equal(sends().length,1);
+});
+test('a policy change during a pending probe cannot seed a new idle window',async()=>{
+  const {h,advance,sends}=await todoHarness();
+  h.tabs.get(10).probeState='idle';
+  const gate=h.holdNextProbe();
+  h.advance(5000);await h.todoTick();await gate.started;
+  const expectedAgentId=h.data.agentsByChat[PLAIN].agentId;
+  await h.popupRequest(10,'network:todo-autonomy',{expectedAgentId,enabled:false});
+  await h.popupRequest(10,'network:todo-autonomy',{expectedAgentId,enabled:true});
+  gate.release();await h.tick();
+  await advance(4);assert.equal(sends().length,0);
+  await advance();assert.equal(sends().length,1);
+});
+test('slow HUD response cannot extend an expired DOM idle observation',async()=>{
+  let release,hold=false;
+  const {h,advance,sends}=await todoHarness({},{
+    beforeHud:()=>hold?new Promise(resolve=>{release=resolve;}):undefined
+  });
+  await advance(3);
+  hold=true;h.advance(5000);await h.todoTick();
+  assert.equal(typeof release,'function');
+  h.advance(6000);hold=false;release();await h.tick();
+  await advance(4);assert.equal(sends().length,0);
+  await advance();assert.equal(sends().length,1);
+});
+test('heartbeat busy observation invalidates TODO idle between fast ticks',async()=>{
+  const {h,advance,sends}=await todoHarness();
+  await advance(3);
+  h.tabs.get(10).todoState='busy';await h.ping();
+  h.tabs.get(10).todoState='idle';
+  await advance(4);assert.equal(sends().length,0);
+  await advance();assert.equal(sends().length,1);
+});
+test('TODO wake includes exact selected item and stops after three submissions without progress',async()=>{
+  const next={kind:'todo',todo_id:'leaf',task_id:'sub',title:'Fix race',description:'Reproduce then test',status:'pending',done:false};
+  const {todoMeta,advance,sends}=await todoHarness({next_work:next,
+    work_tree:[{kind:'todo',todo_id:'parent',status:'blocked'},next]});
+  await advance(5);assert.equal(sends().length,1);
+  assert.match(sends()[0].body.text,/Fix race/);
+  assert.match(sends()[0].body.text,/Reproduce then test/);
+  assert.match(sends()[0].body.text,/next concrete step.*execute it now/);
+  assert.match(sends()[0].body.text,/block_reason/);
+  await advance(5);await advance(5);assert.equal(sends().length,3);
+  todoMeta.last_mcp_activity=99;await advance(10);assert.equal(sends().length,3);
+  next.status='in_progress';await advance(5);assert.equal(sends().length,4);
+});
+test('no-progress pause rearms after an observed fully blocked tree is unblocked',async()=>{
+  const leaf={kind:'todo',todo_id:'leaf',title:'Work',status:'pending',done:false};
+  const {h,todoMeta,advance,sends}=await todoHarness({next_work:leaf,work_tree:[leaf]});
+  await advance(15);assert.equal(sends().length,3);
+  const before=await h.popupRequest(10,'network:status');
+  assert.equal(before.entry.todoPaused,true);
+  leaf.status='blocked';todoMeta.next_work=null;
+  await advance(2);assert.equal(sends().length,3);
+  leaf.status='pending';todoMeta.next_work=leaf;
+  await advance(5);assert.equal(sends().length,4);
+  const after=await h.popupRequest(10,'network:status');
+  assert.equal(after.entry.todoPaused,false);
+});
+test('root status transition rearms pause without losing flat TODO state',async()=>{
+  const {todoMeta,advance,sends}=await todoHarness();
+  await advance(15);assert.equal(sends().length,3);
+  todoMeta.task_status='blocked';await advance(2);
+  todoMeta.task_status='working';await advance(5);
+  assert.equal(sends().length,4);
+});
+test('root finalization reminder identifies root, not a subtask update',async()=>{
+  const root={kind:'task',task_id:'root-id',root:true,title:'Verify goal',description:'Original goal',status:'working'};
+  const {advance,sends}=await todoHarness({next_work:root,work_tree:[],todos:[]});
+  await advance(5);assert.equal(sends().length,1);
+  assert.match(sends()[0].body.text,/"root": true/);
+  assert.match(sends()[0].body.text,/without task_id/);
+});
+test('TODO wake skips fully blocked tree and revalidates exact candidate before submit',async()=>{
+  const none=await todoHarness({next_work:null});
+  await none.advance(20);assert.equal(none.sends().length,0);
+  const next={kind:'todo',todo_id:'leaf',title:'Old',description:'before',status:'pending'};
+  const {h,advance,sends}=await todoHarness({next_work:next,work_tree:[next]},{
+    beforeTodoAuthorize:meta=>{meta.next_work.description='changed';}
+  });
+  await advance(5);assert.equal(sends().length,1);
+  assert.ok(h.events.some(e=>e.kind==='wakeAuthorization'&&e.allowed===false&&e.discardTodo===true));
+});
+
+test('popup TODO autonomy switch is independent of ordinary inbox PUSH',async()=>{
+  const {h,advance,sends}=await todoHarness();
+  const expectedAgentId=h.data.agentsByChat[PLAIN].agentId;
+  assert.equal((await h.popupRequest(10,'network:todo-autonomy',{expectedAgentId,enabled:false})).ok,true);
+  await advance(20);assert.equal(sends().length,0);
+  h.sockets[0].receive({type:'wake',wake_id:'normal-inbox',pending_count:1});await h.tick();
+  assert.ok(h.events.some(e=>e.payload?.wake_id==='normal-inbox'&&e.payload.status==='submitted'));
+  assert.equal((await h.popupRequest(10,'network:todo-autonomy',{expectedAgentId,enabled:true})).ok,true);
+  await advance(6);assert.equal(sends().length,1);
+});
+
+test('disabling and reenabling TODO autonomy invalidates an already prepared reminder',async()=>{
+  let h,switched=false;
+  const harness=await todoHarness({},{
+    beforeTodoAuthorize:async()=>{
+      if(switched)return;
+      switched=true;
+      const expectedAgentId=h.data.agentsByChat[PLAIN].agentId;
+      await h.popupRequest(10,'network:todo-autonomy',{expectedAgentId,enabled:false});
+      await h.popupRequest(10,'network:todo-autonomy',{expectedAgentId,enabled:true});
+    }
+  });
+  ({h}=harness);
+  await harness.advance(5);
+  assert.ok(h.events.some(e=>e.kind==='wakeAuthorization'&&e.allowed===false&&e.discardTodo===true));
+  await harness.advance(4);assert.equal(harness.sends().length,1);
+  await harness.advance(1);assert.equal(harness.sends().length,2);
+});
+
 test('TODO timer resets for busy, user edits, new MCP activity, reload and observation gaps',async()=>{
   for(const reset of [
     async(h,m,advance)=>{h.tabs.get(10).todoState='busy';await advance();h.tabs.get(10).todoState='idle';},
     async(h)=>{h.tabs.get(10).composerActivityAt=123;},
     async(h,m)=>{m.last_mcp_activity=11;},
     async(h)=>{await h.reload(10);},
-    async(h)=>{h.advance(60000);},
+    async(h)=>{h.advance(11000);}, // next 5s tick is >15s after the last observation
   ]){
     const {h,todoMeta,advance,sends}=await todoHarness();
-    await advance(14);await reset(h,todoMeta,advance);await advance(2);
+    await advance(3);await reset(h,todoMeta,advance);await advance(2);
     assert.equal(sends().length,0);
-    await advance(14);assert.equal(sends().length,1);
+    await advance(3);assert.equal(sends().length,1);
   }
 });
 test('TODO wake suppressed with completed/paused lists, running jobs, inbox work and drafts',async()=>{
@@ -3062,14 +3210,14 @@ test('TODO wake suppressed with completed/paused lists, running jobs, inbox work
   }
   const {h,advance,sends}=await todoHarness();
   h.tabs.get(10).todoState='draft';await advance(20);assert.equal(sends().length,0);
-  h.tabs.get(10).todoState='idle';await advance(16);assert.equal(sends().length,1);
+  h.tabs.get(10).todoState='idle';await advance(5);assert.equal(sends().length,1);
 });
 
 test('inbox arriving after TODO insertion denies local submit and requests safe draft cleanup',async()=>{
   const {h,advance,sends}=await todoHarness({},{
     beforeTodoAuthorize:meta=>{meta.pending_messages=1;}
   });
-  await advance(16);
+  await advance(5);
   assert.equal(sends().length,1);
   const id=sends()[0].body.wakeId;
   assert.ok(h.events.some(e=>e.kind==='wakeAuthorization'&&e.wakeId===id&&e.allowed===false&&e.discardTodo===true));
@@ -3082,11 +3230,11 @@ test('pending local reminder cancelled when inbox arrives; ambiguous submission 
     const {h,todoMeta,advance,sends}=await todoHarness({},{
       wakeResponses:[{ok:false,retryableWake:true,notSubmitted}]
     });
-    await advance(16);
+    await advance(5);
     assert.equal(sends().length,1);
     const id=sends()[0].body.wakeId;
     todoMeta.pending_messages=1;
-    await advance();
+    await h.ping();
     assert.ok(h.events.some(e=>e.type==='agent:forget-wake'&&e.body.wakeId===id&&e.body.discardTodo===notSubmitted));
     assert.equal(h.events.filter(e=>e.type==='agent:retry-wake').length,0);
   }

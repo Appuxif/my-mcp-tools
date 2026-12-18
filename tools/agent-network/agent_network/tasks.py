@@ -73,10 +73,99 @@ class TasksMixin:
             self.db.execute("CREATE INDEX agent_todos_owner ON agent_todos(agent_id,task_id)")
             self.db.execute("INSERT INTO migrations(name) VALUES('task_history_v1')")
 
+    def _init_nested_work(self):
+        """Additive migration; the existing current root and all history survive."""
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if "parent_id" not in {row["name"] for row in self.db.execute("PRAGMA table_info(agent_tasks)")}:
+                self.db.execute("ALTER TABLE agent_tasks ADD COLUMN parent_id TEXT REFERENCES agent_tasks(task_id)")
+                self.db.execute("ALTER TABLE agent_tasks ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+                self.db.execute("DROP INDEX agent_tasks_current")
+                self.db.execute("CREATE UNIQUE INDEX agent_tasks_current ON agent_tasks(agent_id) "
+                                "WHERE archived_at IS NULL AND parent_id IS NULL")
+                self.db.execute("CREATE INDEX agent_tasks_parent ON agent_tasks(parent_id)")
+                self.db.execute("ALTER TABLE agent_todos ADD COLUMN parent_id TEXT REFERENCES agent_todos(todo_id)")
+                self.db.execute("ALTER TABLE agent_todos ADD COLUMN work_status TEXT NOT NULL DEFAULT 'pending'")
+                self.db.execute("ALTER TABLE agent_todos ADD COLUMN block_reason TEXT NOT NULL DEFAULT ''")
+                self.db.execute("CREATE INDEX agent_todos_parent ON agent_todos(parent_id)")
+                self.db.execute("INSERT OR IGNORE INTO migrations(name) VALUES('nested_work_v1')")
+            # Parentage is immutable through the public API. Enforce the
+            # same owner/task boundaries at the storage layer, including
+            # already migrated databases. An immutable parent prevents cycles.
+            for table, identity, owner_match, immutable in (
+                ("agent_tasks", "task_id", "p.agent_id=NEW.agent_id",
+                 ("parent_id", "agent_id")),
+                ("agent_todos", "todo_id", "p.agent_id=NEW.agent_id AND p.task_id=NEW.task_id",
+                 ("parent_id", "agent_id", "task_id")),
+            ):
+                self.db.execute(f"""CREATE TRIGGER IF NOT EXISTS {table}_parent_insert
+                    BEFORE INSERT ON {table}
+                    WHEN NEW.parent_id IS NOT NULL AND
+                        (NEW.parent_id=NEW.{identity} OR NOT EXISTS (
+                            SELECT 1 FROM {table} p WHERE p.{identity}=NEW.parent_id AND {owner_match}
+                        ))
+                    BEGIN SELECT RAISE(ABORT,'Invalid work parent'); END""")
+                changed = " OR ".join(f"NEW.{column} IS NOT OLD.{column}" for column in immutable)
+                self.db.execute(f"""CREATE TRIGGER IF NOT EXISTS {table}_parent_update
+                    BEFORE UPDATE OF {','.join(immutable)} ON {table}
+                    WHEN {changed}
+                    BEGIN SELECT RAISE(ABORT,'Work parent and owner are immutable'); END""")
+
+    def _active_tasks(self, agent_id):
+        return self.db.execute("SELECT * FROM agent_tasks WHERE agent_id=? AND archived_at IS NULL "
+                               "ORDER BY seq", (agent_id,)).fetchall()
+
+    def _task_children(self, agent_id, task_id):
+        return self.db.execute("SELECT * FROM agent_tasks WHERE agent_id=? AND parent_id=? ORDER BY seq",
+                               (agent_id,task_id)).fetchall()
+
+    def _require_open_branch(self, row):
+        """Do not add or reopen work beneath a completed/failed task."""
+        while row is not None:
+            if row["archived_at"] is not None or row["task_status"] in TERMINAL_TASK_STATES:
+                raise ValueError("Task branch is closed; resume it first")
+            row = self._task_by_id(row["agent_id"], row["parent_id"]) if row["parent_id"] else None
+
+    def _subtask_update(self, agent_id, task, status, parent_id, task_id, description):
+        if not task.strip() or status not in ("idle", "working", "blocked", "done", "failed"):
+            raise ValueError("Subtask requires a title and valid status")
+        if parent_id and task_id:
+            raise ValueError("Specify parent_id to create or task_id to update, not both")
+        stamp = self._conversation_now()
+        if parent_id:
+            parent = self._task_by_id(agent_id, parent_id)
+            self._require_open_branch(parent)
+            if len(self._active_tasks(agent_id)) >= 64:
+                raise ValueError("At most 64 active tasks including the root")
+            depth, ancestor = 1, parent
+            while ancestor["parent_id"]:
+                depth += 1
+                ancestor = self._task_by_id(agent_id, ancestor["parent_id"])
+            if depth > 8:
+                raise ValueError("Maximum subtask depth is 8")
+            if status in TERMINAL_TASK_STATES:
+                raise ValueError("Create subtasks in an open state")
+            task_id = self._create_task(agent_id, task, status, stamp,
+                                        parent_id=parent_id, description=description or "")
+        else:
+            row = self._task_by_id(agent_id, task_id)
+            if row["archived_at"] is not None or not row["parent_id"]:
+                raise ValueError("Only active subtasks can be updated by task_id")
+            self._require_open_branch(self._task_by_id(agent_id, row["parent_id"]))
+            if status == "done":
+                unfinished = self.db.execute("SELECT count(*) FROM agent_todos "
+                    "WHERE task_id=? AND completed_at IS NULL", (task_id,)).fetchone()[0]
+                if unfinished or any(c["task_status"] != "done" for c in self._task_children(agent_id,task_id)):
+                    raise ValueError("Cannot complete subtask with unfinished TODOs or subtasks")
+            self._change_task(row, task, status, stamp, description=description)
+        return self._task_item(self._task_by_id(agent_id, task_id))
+
     @staticmethod
     def _task_item(row):
         result = {key: row[key] for key in ("seq", "task_id", "task", "task_status", "created_at",
                                            "updated_at", "finished_at", "archived_at")}
+        result["parent_id"] = row["parent_id"] if "parent_id" in row.keys() else None
+        result["description"] = row["description"] if "description" in row.keys() else ""
         result["imported"] = bool(row["imported"])
         result["current"] = row["archived_at"] is None
         return result
@@ -88,7 +177,7 @@ class TasksMixin:
             (task_id,task_id,event,stamp,json.dumps(data,ensure_ascii=False,separators=(",",":"))))
 
     def _current_task(self, agent_id):
-        return self.db.execute("SELECT * FROM agent_tasks WHERE agent_id=? AND archived_at IS NULL",
+        return self.db.execute("SELECT * FROM agent_tasks WHERE agent_id=? AND archived_at IS NULL AND parent_id IS NULL",
                                (agent_id,)).fetchone()
 
     def _task_by_id(self, agent_id, task_id):
@@ -98,19 +187,24 @@ class TasksMixin:
             raise ValueError("Task not found")
         return row
 
-    def _create_task(self, agent_id, task, status, stamp, *, imported=False):
+    def _create_task(self, agent_id, task, status, stamp, *, imported=False, parent_id=None, description=""):
         task_id = str(uuid.uuid4())
-        self.db.execute(
-            "INSERT INTO agent_tasks(task_id,agent_id,seq,task,task_status,created_at,updated_at,finished_at,imported) "
-            "VALUES(?,?,(SELECT coalesce(max(seq),0)+1 FROM agent_tasks WHERE agent_id=?),?,?,?,?,?,?)",
-            (task_id,agent_id,agent_id,task,status,None if imported else stamp,stamp,
-             stamp if not imported and status in TERMINAL_TASK_STATES else None,int(imported)))
+        fields = "task_id,agent_id,seq,task,task_status,created_at,updated_at,finished_at,imported"
+        placeholders = "?,?,(SELECT coalesce(max(seq),0)+1 FROM agent_tasks WHERE agent_id=?),?,?,?,?,?,?"
+        args = (task_id,agent_id,agent_id,task,status,None if imported else stamp,stamp,
+                stamp if not imported and status in TERMINAL_TASK_STATES else None,int(imported))
+        if not imported:
+            fields += ",parent_id,description"
+            placeholders += ",?,?"
+            args += (parent_id,description)
+        self.db.execute(f"INSERT INTO agent_tasks({fields}) VALUES({placeholders})", args)
         self._task_event(task_id,"task_imported" if imported else "task_created",
                          {"after": self._task_item(self._task_by_id(agent_id,task_id))},stamp)
         return task_id
 
-    def _change_task(self, row, task, status, stamp):
-        if task == row["task"] and status == row["task_status"]:
+    def _change_task(self, row, task, status, stamp, description=None):
+        description = row["description"] if description is None else description
+        if task == row["task"] and status == row["task_status"] and description == row["description"]:
             return
         if status not in TERMINAL_TASK_STATES:
             finished = None
@@ -118,20 +212,22 @@ class TasksMixin:
             finished = row["finished_at"]
         else:
             finished = stamp
-        self.db.execute("UPDATE agent_tasks SET task=?,task_status=?,updated_at=?,finished_at=? WHERE task_id=?",
-                        (task,status,stamp,finished,row["task_id"]))
+        self.db.execute("UPDATE agent_tasks SET task=?,task_status=?,updated_at=?,finished_at=?,description=? WHERE task_id=?",
+                        (task,status,stamp,finished,description,row["task_id"]))
         self._task_event(row["task_id"],"task_updated",
                          {"before":self._task_item(row),
                           "after":self._task_item(self._task_by_id(row["agent_id"],row["task_id"]))},stamp)
 
     def _archive_task(self, row, stamp):
+        for child in self._task_children(row["agent_id"],row["task_id"]):
+            self._archive_task(child, stamp)
         self.db.execute("UPDATE agent_tasks SET archived_at=?,updated_at=? WHERE task_id=?",
                         (stamp,stamp,row["task_id"]))
         self._task_event(row["task_id"],"task_archived",
                          {"before":self._task_item(row),
                           "after":self._task_item(self._task_by_id(row["agent_id"],row["task_id"]))},stamp)
 
-    def _transition_task(self, agent_id, task, status, rename_current):
+    def _transition_task(self, agent_id, task, status, rename_current, description=None):
         """Current-task mirror and archive transition, inside caller's transaction."""
         old = self._agent(agent_id)
         current = self._current_task(agent_id)
@@ -139,6 +235,10 @@ class TasksMixin:
         changed = task != old["current_task"]
         if status == "done" and pending:
             raise ValueError(f"Cannot complete task: {pending} unfinished TODO(s)")
+        unfinished_children = any(r["parent_id"] and r["task_status"] != "done"
+                                  for r in self._active_tasks(agent_id))
+        if unfinished_children and (status == "done" or (changed and not rename_current)):
+            raise ValueError("Current task has unfinished subtasks")
         if rename_current:
             if not task.strip() or not old["current_task"].strip() or old["task_status"] == "done":
                 raise ValueError("Only an unfinished named task can be renamed")
@@ -161,9 +261,9 @@ class TasksMixin:
             current = None
         if task.strip():
             if current is None:
-                self._create_task(agent_id,task,status,stamp)
+                self._create_task(agent_id,task,status,stamp,description=description or "")
             else:
-                self._change_task(current,task,status,stamp)
+                self._change_task(current,task,status,stamp,description=description)
 
     @staticmethod
     def _history_page_args(before, after, limit):
@@ -205,7 +305,8 @@ class TasksMixin:
             items = [self._todo_item(t) for t in self.db.execute(
                 "SELECT * FROM agent_todos WHERE task_id=? ORDER BY created_at,rowid", (row["task_id"],))]
             return {**self._task_item(row),"todos":items,"total":len(items),
-                    "done":sum(t["done"] for t in items)}
+                    "done":sum(t["done"] for t in items),
+                    "subtasks":[self._task_item(c) for c in self._task_children(row["agent_id"],row["task_id"])]}
 
     def get_task_history(self, agent_id, token, task_id, before=None, after=None, limit=30):
         with self.lock:

@@ -58,8 +58,9 @@
       taskStatus: agent.task_status || 'idle',
       todos: Array.isArray(agent.todos) ? agent.todos.map(t=>({
         id:String(t.todo_id||''),title:String(t.title||''),description:String(t.description||''),
-        done:t.done===true,
+        done:t.done===true,status:t.status,block_reason:t.block_reason,
       })) : null,
+      workTree:Array.isArray(agent.work_tree)?agent.work_tree:null,
       jobs: visibleJobs(agent.jobs).map(j=>({
         name:j.name,status:j.status,exitCode:j.exit_code,
         createdAt:j.created_at,finishedAt:j.finished_at,
@@ -259,9 +260,9 @@
   }
 
   // Shared read-only list; descriptions/paths/URLs are plain untrusted text.
-  function renderTodos(container, todos, doc) {
+  function renderTodos(container, todos, doc, workTree=null) {
     const items=Array.isArray(todos)?todos:[];
-    const signature=JSON.stringify(todos??null);
+    const signature=JSON.stringify([todos??null,workTree]);
     if(container.dataset?.todoSignature===signature)return items.length;
     if(container.dataset)container.dataset.todoSignature=signature;
     container.replaceChildren();
@@ -272,10 +273,13 @@
       append(container,'div','todo-count','TODO недоступны');return 0;
     }
     append(container,'div','todo-count',items.filter(t=>t.done===true).length+' / '+items.length+' выполнено');
-    if(!items.length)return 0;
-    for(const t of items){
+    if(!items.length&&!workTree?.length)return 0;
+    for(const t of workTree||items){
       const row=append(container,'div','todo-item'+(t.done?' done':''),'');
-      append(row,'div','todo-title',(t.done?'✓ ':'○ ')+String(t.title||''));
+      if(Number(t.depth)>0 && row.style)row.style.marginInlineStart=Math.min(12,Number(t.depth))*12+'px';
+      const marker=t.done?'✓ ':t.status==='blocked'?'⏸ ':t.status==='in_progress'||t.status==='working'?'◐ ':t.status==='failed'?'! ':'○ ';
+      append(row,'div','todo-title',marker+(t.kind==='task'?'Task: ':'')+String(t.title||''));
+      if(t.block_reason)append(row,'div','todo-description','Блокер: '+String(t.block_reason));
       if(t.description){
         const details=append(row,'details','todo-description','');
         append(details,'summary','','Описание');

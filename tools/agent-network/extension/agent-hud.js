@@ -740,9 +740,9 @@
     message('in',status?.lastInbound);
     text('task',status?.task || 'Нет задачи',status?.task || '');
     text('task-state',status ? labels[status.taskStatus] || status.taskStatus : '—');
-    AgentNetworkStatus.renderTodos(el('todos'),status?.todos,document);
-    el('todo-row').hidden=!status?.todos?.length;
-    el('todos-empty').hidden=!!status?.todos?.length;
+    AgentNetworkStatus.renderTodos(el('todos'),status?.todos,document,status?.workTree);
+    el('todo-row').hidden=!(status?.todos?.length||status?.workTree?.length);
+    el('todos-empty').hidden=!!(status?.todos?.length||status?.workTree?.length);
     text('todos-empty',Array.isArray(status?.todos)?'Нет TODO':'TODO недоступны');
     const count=AgentNetworkStatus.renderActiveJobs(el('jobs'),status?.jobs,
       status?.serverNow??Date.now()/1000,document);

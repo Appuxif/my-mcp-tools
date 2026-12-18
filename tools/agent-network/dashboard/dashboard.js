@@ -295,14 +295,17 @@
   }
   function updateTodos(view,agent) {
     const items=agent.todos;
-    const signature=JSON.stringify(items??null);
+    const signature=JSON.stringify([items??null,agent.work_tree]);
     if(view.signature===signature)return;
     view.signature=signature;
     view.container.replaceChildren();
     add(view.container,'p','todo-count',Array.isArray(items)?todoProgress(agent)+' выполнено':'TODO недоступны');
-    for(const item of items||[]) {
+    for(const item of agent.work_tree||items||[]) {
       const row=add(view.container,'div','todo-item'+(item.done?' done':''));
-      add(row,'div','todo-title',(item.done?'✓ ':'○ ')+item.title);
+      if(Number(item.depth)>0)row.style.marginInlineStart=Math.min(12,Number(item.depth))*12+'px';
+      const marker=item.done?'✓ ':item.status==='blocked'?'⏸ ':item.status==='in_progress'||item.status==='working'?'◐ ':item.status==='failed'?'! ':'○ ';
+      add(row,'div','todo-title',marker+(item.kind==='task'?'Task: ':'')+item.title);
+      if(item.block_reason)add(row,'div','todo-description','Блокер: '+item.block_reason);
       if(item.description) {
         const detail=add(row,'details','todo-description');
         add(detail,'summary','','Описание');

@@ -209,7 +209,8 @@ button:focus-visible{outline-color:var(--ui-accent)}
 
 <details class="section" id="todo-section" hidden><summary>Текущая задача · TODO</summary>
   <div id="todo-list" class="todo-list" role="status">Загрузка…</div>
-  <small class="hint">Напоминания после 5 минут простоя активного агента.</small>
+  <label class="schedule-toggle"><input id="todo-autonomy" type="checkbox" checked> Автономное продолжение TODO</label>
+  <small id="todo-autonomy-hint" class="hint">После 20 секунд простоя; не более 3 пробуждений без прогресса за подключение.</small>
 </details>
 <details class="section" id="jobs-section" hidden><summary>Jobs · активные и последние</summary>
   <div id="jobs-list" class="job-list" role="status">Загрузка…</div>

@@ -31,6 +31,11 @@ function drawOverview(){
   $('overview-progress').max=model.progress?.total||1;
   $('overview-progress').value=model.progress?.done||0;
   $('overview-progress').hidden=!model.progress?.total;
+  $('todo-autonomy-hint').textContent=entry?.todoAutonomy===false
+    ? 'Автономность выключена. Входящие сообщения работают.'
+    : entry?.todoPaused
+      ? 'Приостановлено: три пробуждения без прогресса. Измени статус задачи или выключи и включи автономность.'
+      : 'После 20 секунд простоя; не более 3 пробуждений без прогресса за подключение.';
 }
 
 const nameKey = name => name.trim().toLocaleLowerCase();
@@ -176,7 +181,7 @@ async function refreshJobs() {
     const r=await request('network:jobs');
     if(generation!==jobsRequest||ownAgent?.agentId!==aid)return;
     overviewStatus=r.status||{todos:r.todos,jobs:r.jobs};drawOverview();
-    AgentNetworkStatus.renderTodos($('todo-list'),r.todos,document);
+    AgentNetworkStatus.renderTodos($('todo-list'),r.todos,document,r.status?.workTree);
     const list=$('jobs-list');
     const count=AgentNetworkStatus.renderActiveJobs(list,r.jobs,
       r.serverNow??Date.now()/1000,document);
@@ -224,6 +229,8 @@ async function refresh() {
     $('agent-token-row').hidden = !s.entry;
     $('agent-id').value = s.entry?.agentId || '';
     ownAgent=s.entry||null;
+    $('todo-autonomy').checked=ownAgent?.todoAutonomy!==false;
+    $('todo-autonomy').disabled=!ownAgent;
     const identity=ownAgent?.agentId||null;
     if(identity!==overviewIdentity){overviewIdentity=identity;overviewStatus=null;$('agent-settings').open=!ownAgent;}
     if(s.pendingTransfer||s.deferredBinding)$('agent-settings').open=true;
@@ -706,6 +713,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   $('stop').addEventListener('click', async () => {
     try { await request('network:stop'); await refresh(); }
     catch (e) { show(String(e.message || e)); }
+  });
+  $('todo-autonomy').addEventListener('change',async()=>{
+    const input=$('todo-autonomy');input.disabled=true;
+    try {
+      await request('network:todo-autonomy',{enabled:input.checked,expectedAgentId:ownAgent?.agentId});
+      await refresh();
+    } catch(error){show(String(error.message||error));input.checked=ownAgent?.todoAutonomy!==false;}
+    finally{input.disabled=!ownAgent;}
   });
   if (!tab?.url?.startsWith('https://chatgpt.com/')) $('start').disabled = true;
   await refresh();
